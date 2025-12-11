@@ -7,19 +7,22 @@ CONFIG_DIR="$HOME/.dsm_shares"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 mkdir -p "$CONFIG_DIR" "$SYSTEMD_DIR"
 
+# Absolute path to this script (for systemd ExecStart)
+SCRIPT_PATH="$(readlink -f "$0")"
+
 # ---------------- Auto-Installer ----------------
 install_dependencies() {
     echo "Checking required packages..."
     DEPS=(cifs-utils libsecret-tools)
     MISSING=()
     for pkg in "${DEPS[@]}"; do
-        if ! command -v $pkg >/dev/null 2>&1; then
-            MISSING+=($pkg)
+        if ! command -v "$pkg" >/dev/null 2>&1; then
+            MISSING+=("$pkg")
         fi
     done
 
     if [ ${#MISSING[@]} -gt 0 ]; then
-        echo "Installing missing packages: ${MISSING[@]}"
+        echo "Installing missing packages: ${MISSING[*]}"
         if command -v apt >/dev/null 2>&1; then
             sudo apt update && sudo apt install -y "${MISSING[@]}"
         elif command -v pacman >/dev/null 2>&1; then
@@ -27,7 +30,7 @@ install_dependencies() {
         elif command -v dnf >/dev/null 2>&1; then
             sudo dnf install -y "${MISSING[@]}"
         else
-            echo "Unsupported package manager. Please install: ${MISSING[@]}"
+            echo "Unsupported package manager. Please install: ${MISSING[*]}"
             exit 1
         fi
     fi
@@ -39,8 +42,11 @@ install_dependencies() {
 add_share() {
     read -p "Enter DSM IP or hostname: " DSM_IP
     read -p "Enter share name: " SHARE_NAME
+    # Trim spaces around share name
+    SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
+
     read -p "Enter mount point (full path, e.g., $HOME/mnt/$SHARE_NAME): " MOUNT_POINT
-    MOUNT_POINT=${MOUNT_POINT:-$HOME/mnt/$SHARE_NAME}
+    MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
     read -p "Enter DSM username: " USERNAME
     read -s -p "Enter DSM password: " PASSWORD
     echo
@@ -48,13 +54,15 @@ add_share() {
     mkdir -p "$MOUNT_POINT"
 
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
-    chmod 600 "$CONFIG_FILE"
+
     cat <<EOF > "$CONFIG_FILE"
 DSM_IP=$DSM_IP
 SHARE_NAME=$SHARE_NAME
 MOUNT_POINT=$MOUNT_POINT
 USERNAME=$USERNAME
 EOF
+
+    chmod 600 "$CONFIG_FILE"
 
     # Store password securely in keyring
     secret-tool store --label="DSM SMB3 share $SHARE_NAME" dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME" <<<"$PASSWORD"
@@ -71,7 +79,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$PWD/dsm_smb3_manager.sh mount "$SHARE_NAME"
+ExecStart=$SCRIPT_PATH mount $SHARE_NAME
 RemainAfterExit=yes
 
 [Install]
@@ -89,9 +97,12 @@ remove_share() {
     echo "Configured shares:"
     ls "$CONFIG_DIR"
     read -p "Enter share name to remove: " SHARE_NAME
+    SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
+
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
     if [[ -f "$CONFIG_FILE" ]]; then
+        # shellcheck source=/dev/null
         source "$CONFIG_FILE"
         # Remove password from keyring
         secret-tool clear dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME"
@@ -114,26 +125,34 @@ mount_share() {
         echo "Configured shares:"
         ls "$CONFIG_DIR"
         read -p "Enter share name to mount: " SHARE_NAME
+        SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
     fi
+
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
     if [[ -f "$CONFIG_FILE" ]]; then
+        # shellcheck source=/dev/null
         source "$CONFIG_FILE"
-        MOUNT_POINT=${MOUNT_POINT:-$HOME/mnt/$SHARE_NAME}
+        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
         mkdir -p "$MOUNT_POINT"
+
         # Retrieve password from keyring
         PASSWORD=$(secret-tool lookup dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME")
         if [ -z "$PASSWORD" ]; then
-            echo "Password not found in keyring. Run add share again."
+            echo "Password not found in keyring. Run 'Add share' again."
             return
         fi
+
         CRED_FILE=$(mktemp)
         chmod 600 "$CRED_FILE"
         cat <<EOF > "$CRED_FILE"
 username=$USERNAME
 password=$PASSWORD
 EOF
-        sudo mount -t cifs //$DSM_IP/$SHARE_NAME "$MOUNT_POINT" -o credentials=$CRED_FILE,uid=$(id -u),gid=$(id -g),iocharset=utf8,vers=3.0
+
+        sudo mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" \
+            -o credentials="$CRED_FILE",uid="$(id -u)",gid="$(id -g)",iocharset=utf8,vers=3.0
         rm -f "$CRED_FILE"
+
         echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT"
     else
         echo "Share '$SHARE_NAME' not found."
@@ -144,8 +163,11 @@ unmount_share() {
     echo "Configured shares:"
     ls "$CONFIG_DIR"
     read -p "Enter share name to unmount: " SHARE_NAME
+    SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
+
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
     if [[ -f "$CONFIG_FILE" ]]; then
+        # shellcheck source=/dev/null
         source "$CONFIG_FILE"
         sudo umount "$MOUNT_POINT"
         echo "Share '$SHARE_NAME' unmounted."
@@ -162,6 +184,7 @@ list_shares() {
 # ---------------- MAIN ----------------
 install_dependencies
 
+# Called from systemd: share_manager.sh mount <SHARE_NAME>
 if [[ "$1" == "mount" && -n "$2" ]]; then
     mount_share "$2"
     exit 0
