@@ -1,13 +1,38 @@
 #!/bin/bash
 # ========================================================
-# Portable DSM SMB3 Share Manager
-# Fully plug-and-play for any Linux user account
-# Only SMB3, no domain/workgroup
+# Portable DSM SMB3 Share Manager with Auto-Installer & Secure Keyring
 # ========================================================
 
 CONFIG_DIR="$HOME/.dsm_shares"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 mkdir -p "$CONFIG_DIR" "$SYSTEMD_DIR"
+
+# ---------------- Auto-Installer ----------------
+install_dependencies() {
+    echo "Checking required packages..."
+    DEPS=(cifs-utils libsecret-tools)
+    MISSING=()
+    for pkg in "${DEPS[@]}"; do
+        if ! command -v $pkg >/dev/null 2>&1; then
+            MISSING+=($pkg)
+        fi
+    done
+
+    if [ ${#MISSING[@]} -gt 0 ]; then
+        echo "Installing missing packages: ${MISSING[@]}"
+        if command -v apt >/dev/null 2>&1; then
+            sudo apt update && sudo apt install -y "${MISSING[@]}"
+        elif command -v pacman >/dev/null 2>&1; then
+            sudo pacman -S --needed "${MISSING[@]}"
+        elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y "${MISSING[@]}"
+        else
+            echo "Unsupported package manager. Please install: ${MISSING[@]}"
+            exit 1
+        fi
+    fi
+    echo "All dependencies installed."
+}
 
 # ---------------- FUNCTIONS ----------------
 
@@ -29,12 +54,14 @@ DSM_IP=$DSM_IP
 SHARE_NAME=$SHARE_NAME
 MOUNT_POINT=$MOUNT_POINT
 USERNAME=$USERNAME
-PASSWORD=$PASSWORD
 EOF
+
+    # Store password securely in keyring
+    secret-tool store --label="DSM SMB3 share $SHARE_NAME" dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME" <<<"$PASSWORD"
 
     echo "Share '$SHARE_NAME' added."
 
-    # --- Create per-user systemd service ---
+    # --- Create systemd service ---
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
     cat <<EOF > "$SERVICE_FILE"
 [Unit]
@@ -66,6 +93,8 @@ remove_share() {
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
     if [[ -f "$CONFIG_FILE" ]]; then
         source "$CONFIG_FILE"
+        # Remove password from keyring
+        secret-tool clear dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME"
         sudo umount "$MOUNT_POINT" 2>/dev/null
         rm -f "$CONFIG_FILE"
         echo "Share '$SHARE_NAME' removed."
@@ -89,7 +118,14 @@ mount_share() {
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
     if [[ -f "$CONFIG_FILE" ]]; then
         source "$CONFIG_FILE"
+        MOUNT_POINT=${MOUNT_POINT:-$HOME/mnt/$SHARE_NAME}
         mkdir -p "$MOUNT_POINT"
+        # Retrieve password from keyring
+        PASSWORD=$(secret-tool lookup dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME")
+        if [ -z "$PASSWORD" ]; then
+            echo "Password not found in keyring. Run add share again."
+            return
+        fi
         CRED_FILE=$(mktemp)
         chmod 600 "$CRED_FILE"
         cat <<EOF > "$CRED_FILE"
@@ -124,6 +160,8 @@ list_shares() {
 }
 
 # ---------------- MAIN ----------------
+install_dependencies
+
 if [[ "$1" == "mount" && -n "$2" ]]; then
     mount_share "$2"
     exit 0
@@ -131,7 +169,7 @@ fi
 
 while true; do
     echo "=============================="
-    echo " Portable DSM SMB3 Share Manager"
+    echo " DSM SMB3 Share Manager (Secure)"
     echo "=============================="
     echo "1) Add share"
     echo "2) Remove share"
