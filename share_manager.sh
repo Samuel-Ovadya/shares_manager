@@ -55,35 +55,61 @@ install_dependencies() {
     echo "All dependencies installed."
 }
 
-# ---------------- Helper: kill processes using a mountpoint ----------------
+# ---------------- Helper: kill a cached list of PIDs ----------------
+# New flow: we call fuser BEFORE umount, cache PIDs, then pass them here.
 kill_mount_users() {
-    local MP="$1"
-    echo "Locating processes using $MP..."
-    # fuser -m <mountpoint> prints PIDs of processes using that filesystem
-    local PIDS
-    PIDS=$(sudo fuser -m "$MP" 2>/dev/null)
-    echo $PIDS
-    return 0
-    if [ -z "$PIDS" ]; then
-        echo "No processes are using $MP."
+    # $@ = list of PIDs that had handles on the share before umount
+    local PIDS=("$@")
+
+    if [ ${#PIDS[@]} -eq 0 ]; then
+        echo "No cached PIDs to kill."
         return 0
     fi
 
-    echo "Processes using $MP: $PIDS"
-    echo "Sending SIGTERM to them..."
-    sudo kill -TERM $PIDS 2>/dev/null || true
+    # Filter to PIDs that are still running
+    local ALIVE=()
+    for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            ALIVE+=("$pid")
+        fi
+    done
+
+    if [ ${#ALIVE[@]} -eq 0 ]; then
+        echo "Cached PIDs are no longer running. Nothing to kill."
+        return 0
+    fi
+
+    echo "Processes (still alive) that used the share before unmount: ${ALIVE[*]}"
+    echo "Sending SIGTERM..."
+    kill -TERM "${ALIVE[@]}" 2>/dev/null || true
     sleep 2
 
-    PIDS=$(sudo fuser -m "$MP" 2>/dev/null)
-    if [ -n "$PIDS" ]; then
-        echo "Processes still alive, sending SIGKILL: $PIDS"
-        sudo kill -KILL $PIDS 2>/dev/null || true
+    # Check again after TERM
+    local STILL_ALIVE=()
+    for pid in "${ALIVE[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            STILL_ALIVE+=("$pid")
+        fi
+    done
+
+    if [ ${#STILL_ALIVE[@]} -gt 0 ]; then
+        echo "Processes still alive after SIGTERM, sending SIGKILL: ${STILL_ALIVE[*]}"
+        kill -KILL "${STILL_ALIVE[@]}" 2>/dev/null || true
         sleep 1
     else
         echo "All processes exited after SIGTERM."
     fi
 }
 
+# Helper: collect user-owned PIDs that currently use a mountpoint
+get_mount_pids() {
+    local MP="$1"
+    # No sudo here: we only care about our own processes
+    fuser -m "$MP" 2>/dev/null \
+        | tr ' ' '\n' \
+        | grep -E '^[0-9]+$' \
+        | sort -u
+}
 
 # ---------------- FUNCTIONS ----------------
 
@@ -161,6 +187,11 @@ remove_share() {
 
         # Only try to unmount if it is actually mounted
         if mountpoint -q "$MOUNT_POINT"; then
+            # 1) Get the real processes using the share BEFORE unmount
+            echo "Collecting processes using $MOUNT_POINT before unmount..."
+            mapfile -t PRE_PIDS < <(get_mount_pids "$MOUNT_POINT")
+            echo "Cached PIDs: ${PRE_PIDS[*]:-"<none>"}"
+
             echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
             local success=0
 
@@ -175,19 +206,12 @@ remove_share() {
                 success=1
             fi
 
-            # After unmount sequence, always check for residual processes and kill if needed.
-            local RESIDUAL
-            RESIDUAL=$(sudo fuser -m "$MOUNT_POINT" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' || true)
-            if [ -n "$RESIDUAL" ]; then
-                echo "Processes still referencing $MOUNT_POINT after unmount sequence: $RESIDUAL"
-                echo "Killing them..."
-                kill_mount_users "$MOUNT_POINT"
-
-                # If it's still a mountpoint after killing, try one last forced unmount
-                if mountpoint -q "$MOUNT_POINT"; then
-                    echo "Mountpoint still active after killing processes, trying final umount -lf..."
-                    sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Final forced unmount succeeded."
-                fi
+            # 2) Kill only the processes that had handles BEFORE unmount and are still alive
+            if [ ${#PRE_PIDS[@]} -gt 0 ]; then
+                echo "Cleaning up processes that had handles on $MOUNT_POINT before unmount..."
+                kill_mount_users "${PRE_PIDS[@]}"
+            else
+                echo "No cached PIDs to clean up after unmount."
             fi
 
             if [ "$success" -eq 0 ]; then
@@ -295,6 +319,12 @@ unmount_share() {
             return 0
         fi
 
+        # --- NEW FLOW ---
+        # Collect PIDs BEFORE unmount
+        echo "Collecting processes using $MOUNT_POINT before unmount..."
+        mapfile -t PRE_PIDS < <(get_mount_pids "$MOUNT_POINT")
+        echo "Cached PIDs: ${PRE_PIDS[*]:-"<none>"}"
+
         echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
         local success=0
 
@@ -309,19 +339,12 @@ unmount_share() {
             success=1
         fi
 
-        # After unmount sequence, always check for residual processes and kill if needed.
-        local RESIDUAL
-        RESIDUAL=$(sudo fuser -m "$MOUNT_POINT" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' || true)
-        if [ -n "$RESIDUAL" ]; then
-            echo "Processes still referencing $MOUNT_POINT after unmount sequence: $RESIDUAL"
-            echo "Killing them..."
-            kill_mount_users "$MOUNT_POINT"
-
-            # If it's still a mountpoint after killing, try one last forced unmount
-            if mountpoint -q "$MOUNT_POINT"; then
-                echo "Mountpoint still active after killing processes, trying final umount -lf..."
-                sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Final forced unmount succeeded."
-            fi
+        # Kill only the previously-cached PIDs that are still alive
+        if [ ${#PRE_PIDS[@]} -gt 0 ]; then
+            echo "Cleaning up processes that had handles on $MOUNT_POINT before unmount..."
+            kill_mount_users "${PRE_PIDS[@]}"
+        else
+            echo "No cached PIDs to clean up after unmount."
         fi
 
         if [ "$success" -eq 0 ]; then
@@ -355,7 +378,7 @@ while true; do
     echo "1) Add share"
     echo "2) Remove share"
     echo "3) Mount share (interactive, uses sudo)"
-    echo "4) Unmount share (interactive, killer-aware)"
+    echo "4) Unmount share (interactive, cached-PID killer)"
     echo "5) List shares"
     echo "6) Exit"
     read -p "Choose an option [1-6]: " OPTION
