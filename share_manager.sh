@@ -13,29 +13,77 @@ SCRIPT_PATH="$(readlink -f "$0")"
 # ---------------- Auto-Installer ----------------
 install_dependencies() {
     echo "Checking required packages..."
-    DEPS=(cifs-utils libsecret-tools)
-    MISSING=()
-    for pkg in "${DEPS[@]}"; do
-        if ! command -v "$pkg" >/dev/null 2>&1; then
-            MISSING+=("$pkg")
+    # We check for commands, then map to package names
+    DEPS_CMDS=(mount.cifs secret-tool fuser)
+    MISSING_PKGS=()
+
+    for cmd in "${DEPS_CMDS[@]}"; do
+        found=0
+
+        # First try normal PATH lookup
+        if command -v "$cmd" >/dev/null 2>&1; then
+            found=1
+        else
+            # Also look in common sbin locations (for mount.cifs, fuser, etc.)
+            if [ -x "/sbin/$cmd" ] || [ -x "/usr/sbin/$cmd" ]; then
+                found=1
+            fi
+        fi
+
+        if [ "$found" -eq 0 ]; then
+            case "$cmd" in
+                mount.cifs)   MISSING_PKGS+=("cifs-utils") ;;
+                secret-tool)  MISSING_PKGS+=("libsecret-tools") ;;
+                fuser)        MISSING_PKGS+=("psmisc") ;;
+            esac
         fi
     done
 
-    if [ ${#MISSING[@]} -gt 0 ]; then
-        echo "Installing missing packages: ${MISSING[*]}"
+    if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
+        echo "Installing missing packages: ${MISSING_PKGS[*]}"
         if command -v apt >/dev/null 2>&1; then
-            sudo apt update && sudo apt install -y "${MISSING[@]}"
+            sudo apt update && sudo apt install -y "${MISSING_PKGS[@]}"
         elif command -v pacman >/dev/null 2>&1; then
-            sudo pacman -S --needed "${MISSING[@]}"
+            sudo pacman -S --needed "${MISSING_PKGS[@]}"
         elif command -v dnf >/dev/null 2>&1; then
-            sudo dnf install -y "${MISSING[@]}"
+            sudo dnf install -y "${MISSING_PKGS[@]}"
         else
-            echo "Unsupported package manager. Please install: ${MISSING[*]}"
+            echo "Unsupported package manager. Please install: ${MISSING_PKGS[*]}"
             exit 1
         fi
     fi
     echo "All dependencies installed."
 }
+
+# ---------------- Helper: kill processes using a mountpoint ----------------
+kill_mount_users() {
+    local MP="$1"
+    echo "Locating processes using $MP..."
+    # fuser -m <mountpoint> prints PIDs of processes using that filesystem
+    local PIDS
+    PIDS=$(sudo fuser -m "$MP" 2>/dev/null)
+    echo $PIDS
+    return 0
+    if [ -z "$PIDS" ]; then
+        echo "No processes are using $MP."
+        return 0
+    fi
+
+    echo "Processes using $MP: $PIDS"
+    echo "Sending SIGTERM to them..."
+    sudo kill -TERM $PIDS 2>/dev/null || true
+    sleep 2
+
+    PIDS=$(sudo fuser -m "$MP" 2>/dev/null)
+    if [ -n "$PIDS" ]; then
+        echo "Processes still alive, sending SIGKILL: $PIDS"
+        sudo kill -KILL $PIDS 2>/dev/null || true
+        sleep 1
+    else
+        echo "All processes exited after SIGTERM."
+    fi
+}
+
 
 # ---------------- FUNCTIONS ----------------
 
@@ -55,12 +103,12 @@ add_share() {
 
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
 
-    cat <<EOF > "$CONFIG_FILE"
+    cat <<EOF_CONF > "$CONFIG_FILE"
 DSM_IP=$DSM_IP
 SHARE_NAME=$SHARE_NAME
 MOUNT_POINT=$MOUNT_POINT
 USERNAME=$USERNAME
-EOF
+EOF_CONF
 
     chmod 600 "$CONFIG_FILE"
 
@@ -69,9 +117,9 @@ EOF
 
     echo "Share '$SHARE_NAME' added."
 
-    # --- Create systemd service ---
+    # --- Create systemd service (user unit) ---
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
-    cat <<EOF > "$SERVICE_FILE"
+    cat <<EOF_SVC > "$SERVICE_FILE"
 [Unit]
 Description=Mount DSM share $SHARE_NAME
 After=network-online.target
@@ -84,13 +132,14 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=default.target
-EOF
+EOF_SVC
 
     systemctl --user daemon-reload
     systemctl --user enable "mount_dsm_$SHARE_NAME.service"
     systemctl --user start "mount_dsm_$SHARE_NAME.service"
 
-    echo "Auto-mount enabled for '$SHARE_NAME'."
+    echo "Auto-mount enabled for '$SHARE_NAME' (systemd --user)."
+    echo "Remember to configure /etc/fstab for $MOUNT_POINT if not already done."
 }
 
 remove_share() {
@@ -101,14 +150,56 @@ remove_share() {
 
     CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
+
     if [[ -f "$CONFIG_FILE" ]]; then
         # shellcheck source=/dev/null
         source "$CONFIG_FILE"
+        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
+
         # Remove password from keyring
         secret-tool clear dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME"
-        sudo umount "$MOUNT_POINT" 2>/dev/null
+
+        # Only try to unmount if it is actually mounted
+        if mountpoint -q "$MOUNT_POINT"; then
+            echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
+            local success=0
+
+            if sudo umount "$MOUNT_POINT" 2>/dev/null; then
+                echo "Normal unmount succeeded."
+                success=1
+            else
+                echo "Normal unmount failed. Doing lazy unmount (umount -l)..."
+                sudo umount -l "$MOUNT_POINT" 2>/dev/null && echo "Lazy unmount requested."
+                echo "Immediately doing forced+lazy unmount (umount -lf)..."
+                sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Forced+lazy unmount requested."
+                success=1
+            fi
+
+            # After unmount sequence, always check for residual processes and kill if needed.
+            local RESIDUAL
+            RESIDUAL=$(sudo fuser -m "$MOUNT_POINT" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' || true)
+            if [ -n "$RESIDUAL" ]; then
+                echo "Processes still referencing $MOUNT_POINT after unmount sequence: $RESIDUAL"
+                echo "Killing them..."
+                kill_mount_users "$MOUNT_POINT"
+
+                # If it's still a mountpoint after killing, try one last forced unmount
+                if mountpoint -q "$MOUNT_POINT"; then
+                    echo "Mountpoint still active after killing processes, trying final umount -lf..."
+                    sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Final forced unmount succeeded."
+                fi
+            fi
+
+            if [ "$success" -eq 0 ]; then
+                echo "Warning: unmount of '$SHARE_NAME' may not have completed cleanly."
+            fi
+        else
+            echo "Share '$SHARE_NAME' is not mounted at $MOUNT_POINT. Skipping unmount."
+        fi
+
         rm -f "$CONFIG_FILE"
-        echo "Share '$SHARE_NAME' removed."
+        echo "Share '$SHARE_NAME' removed from configuration."
+
         if [[ -f "$SERVICE_FILE" ]]; then
             systemctl --user disable "mount_dsm_$SHARE_NAME.service"
             rm -f "$SERVICE_FILE"
@@ -119,6 +210,7 @@ remove_share() {
     fi
 }
 
+# Interactive mount (uses sudo, no need for /etc/fstab)
 mount_share() {
     SHARE_NAME="$1"
     if [[ -z "$SHARE_NAME" ]]; then
@@ -144,19 +236,45 @@ mount_share() {
 
         CRED_FILE=$(mktemp)
         chmod 600 "$CRED_FILE"
-        cat <<EOF > "$CRED_FILE"
+        cat <<EOF_CRED > "$CRED_FILE"
 username=$USERNAME
 password=$PASSWORD
-EOF
+EOF_CRED
 
-        sudo mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" \
-            -o credentials="$CRED_FILE",uid="$(id -u)",gid="$(id -g)",iocharset=utf8,vers=3.0
+        if sudo mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" \
+            -o credentials="$CRED_FILE",uid="$(id -u)",gid="$(id -g)",iocharset=utf8,vers=3.0; then
+            echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT"
+        else
+            echo "Failed to mount '$SHARE_NAME' at $MOUNT_POINT"
+        fi
+
         rm -f "$CRED_FILE"
-
-        echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT"
     else
         echo "Share '$SHARE_NAME' not found."
     fi
+}
+
+# Systemd mount (no sudo; relies on /etc/fstab)
+mount_share_systemd() {
+    SHARE_NAME="$1"
+    CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
+
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo "Share '$SHARE_NAME' not found."
+        return 1
+    fi
+
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
+    mkdir -p "$MOUNT_POINT"
+
+    if ! mount "$MOUNT_POINT"; then
+        echo "Failed to mount '$SHARE_NAME' at $MOUNT_POINT (check /etc/fstab and permissions)."
+        return 1
+    fi
+
+    echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT (systemd --user, no sudo)."
 }
 
 unmount_share() {
@@ -169,8 +287,46 @@ unmount_share() {
     if [[ -f "$CONFIG_FILE" ]]; then
         # shellcheck source=/dev/null
         source "$CONFIG_FILE"
-        sudo umount "$MOUNT_POINT"
-        echo "Share '$SHARE_NAME' unmounted."
+        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
+
+        # 1) Is it actually a mountpoint?
+        if ! mountpoint -q "$MOUNT_POINT"; then
+            echo "Share '$SHARE_NAME' is not mounted at $MOUNT_POINT. Nothing to unmount."
+            return 0
+        fi
+
+        echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
+        local success=0
+
+        if sudo umount "$MOUNT_POINT"; then
+            echo "Normal unmount succeeded."
+            success=1
+        else
+            echo "Normal unmount failed. Doing lazy unmount (umount -l)..."
+            sudo umount -l "$MOUNT_POINT" 2>/dev/null && echo "Lazy unmount requested."
+            echo "Immediately doing forced+lazy unmount (umount -lf)..."
+            sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Forced+lazy unmount requested."
+            success=1
+        fi
+
+        # After unmount sequence, always check for residual processes and kill if needed.
+        local RESIDUAL
+        RESIDUAL=$(sudo fuser -m "$MOUNT_POINT" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' || true)
+        if [ -n "$RESIDUAL" ]; then
+            echo "Processes still referencing $MOUNT_POINT after unmount sequence: $RESIDUAL"
+            echo "Killing them..."
+            kill_mount_users "$MOUNT_POINT"
+
+            # If it's still a mountpoint after killing, try one last forced unmount
+            if mountpoint -q "$MOUNT_POINT"; then
+                echo "Mountpoint still active after killing processes, trying final umount -lf..."
+                sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Final forced unmount succeeded."
+            fi
+        fi
+
+        if [ "$success" -eq 0 ]; then
+            echo "Warning: unmount of '$SHARE_NAME' may not have completed cleanly."
+        fi
     else
         echo "Share '$SHARE_NAME' not found."
     fi
@@ -182,13 +338,15 @@ list_shares() {
 }
 
 # ---------------- MAIN ----------------
-install_dependencies
 
-# Called from systemd: share_manager.sh mount <SHARE_NAME>
+# 1) Systemd mode: share_manager.sh mount <SHARE_NAME>
 if [[ "$1" == "mount" && -n "$2" ]]; then
-    mount_share "$2"
+    mount_share_systemd "$2"
     exit 0
 fi
+
+# 2) Interactive mode: menu-based, with auto-install and sudo as needed
+install_dependencies
 
 while true; do
     echo "=============================="
@@ -196,8 +354,8 @@ while true; do
     echo "=============================="
     echo "1) Add share"
     echo "2) Remove share"
-    echo "3) Mount share"
-    echo "4) Unmount share"
+    echo "3) Mount share (interactive, uses sudo)"
+    echo "4) Unmount share (interactive, killer-aware)"
     echo "5) List shares"
     echo "6) Exit"
     read -p "Choose an option [1-6]: " OPTION
