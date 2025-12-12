@@ -10,6 +10,9 @@ mkdir -p "$CONFIG_DIR" "$SYSTEMD_DIR"
 # Absolute path to this script (for systemd ExecStart)
 SCRIPT_PATH="$(readlink -f "$0")"
 
+# Flag: 0 = normal sudo, 1 = use sudo -A (askpass)
+USE_ASKPASS=0
+
 # ---------------- Auto-Installer ----------------
 install_dependencies() {
     echo "Checking required packages..."
@@ -55,8 +58,30 @@ install_dependencies() {
     echo "All dependencies installed."
 }
 
-# ---------------- Helper: kill a cached list of PIDs ----------------
-# New flow: we call fuser BEFORE umount, cache PIDs, then pass them here.
+# ---------------- Sudo helper ----------------
+
+run_sudo() {
+    # usage: run_sudo <cmd> [args...]
+    if [[ "$USE_ASKPASS" -eq 1 ]]; then
+        sudo -A "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# ---------------- Helpers for PID handling ----------------
+
+# Collect user-owned PIDs that currently use a mountpoint
+get_mount_pids() {
+    local MP="$1"
+    # No sudo here: as non-root, fuser will only list our own processes
+    fuser -m "$MP" 2>/dev/null \
+        | tr ' ' '\n' \
+        | grep -E '^[0-9]+$' \
+        | sort -u
+}
+
+# Kill a cached list of PIDs (that had handles before umount)
 kill_mount_users() {
     # $@ = list of PIDs that had handles on the share before umount
     local PIDS=("$@")
@@ -101,17 +126,113 @@ kill_mount_users() {
     fi
 }
 
-# Helper: collect user-owned PIDs that currently use a mountpoint
-get_mount_pids() {
-    local MP="$1"
-    # No sudo here: we only care about our own processes
-    fuser -m "$MP" 2>/dev/null \
-        | tr ' ' '\n' \
-        | grep -E '^[0-9]+$' \
-        | sort -u
+# ---------------- Core CIFS helpers (no prompts) ----------------
+
+mount_share_core() {
+    local SHARE_NAME="$1"
+    local CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
+
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo "Share '$SHARE_NAME' not found (config $CONFIG_FILE missing)."
+        return 1
+    fi
+
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    local MOUNT_POINT="${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}"
+    mkdir -p "$MOUNT_POINT"
+
+    # Retrieve password from keyring
+    local PASSWORD
+    PASSWORD=$(secret-tool lookup dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME")
+    if [ -z "$PASSWORD" ]; then
+        echo "Password not found in keyring for '$SHARE_NAME'. Run 'Add share' again."
+        return 1
+    fi
+
+    local CRED_FILE
+    CRED_FILE=$(mktemp)
+    chmod 600 "$CRED_FILE"
+    cat <<EOF_CRED > "$CRED_FILE"
+username=$USERNAME
+password=$PASSWORD
+EOF_CRED
+
+    echo "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
+
+    if run_sudo mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" \
+        -o credentials="$CRED_FILE",uid="$(id -u)",gid="$(id -g)",iocharset=utf8,vers=3.0; then
+        echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT."
+        rm -f "$CRED_FILE"
+        return 0
+    else
+        echo "Failed to mount '$SHARE_NAME' at $MOUNT_POINT."
+        rm -f "$CRED_FILE"
+        return 1
+    fi
 }
 
-# ---------------- FUNCTIONS ----------------
+unmount_share_core() {
+    local SHARE_NAME="$1"
+    local CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
+
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo "Share '$SHARE_NAME' not found (config $CONFIG_FILE missing)."
+        return 1
+    fi
+
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    local MOUNT_POINT="${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}"
+
+    # Is it actually a mountpoint?
+    if ! mountpoint -q "$MOUNT_POINT"; then
+        echo "Share '$SHARE_NAME' is not mounted at $MOUNT_POINT. Nothing to unmount."
+        return 0
+    fi
+
+    # 1) Get the real processes using the share BEFORE unmount (user-owned only)
+    echo "Collecting processes using $MOUNT_POINT before unmount..."
+    mapfile -t PRE_PIDS < <(get_mount_pids "$MOUNT_POINT")
+    echo "Cached PIDs: ${PRE_PIDS[*]:-"<none>"}"
+
+    # 2) Attempt unmount
+    echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
+    local success=0
+
+    if run_sudo umount "$MOUNT_POINT" 2>/dev/null; then
+        echo "Normal unmount succeeded."
+        success=1
+    else
+        echo "Normal unmount failed. Doing lazy unmount (umount -l)..."
+        run_sudo umount -l "$MOUNT_POINT" 2>/dev/null && echo "Lazy unmount requested."
+        echo "Immediately doing forced+lazy unmount (umount -lf)..."
+        run_sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Forced+lazy unmount requested."
+        success=1
+    fi
+
+    # 3) Kill only the processes that had handles BEFORE unmount and are still alive
+    if [ ${#PRE_PIDS[@]} -gt 0 ]; then
+        echo "Cleaning up processes that had handles on $MOUNT_POINT before unmount..."
+        kill_mount_users "${PRE_PIDS[@]}"
+    else
+        echo "No cached PIDs to clean up after unmount."
+    fi
+
+    # 4) Final safety: if still a mountpoint, try once more
+    if mountpoint -q "$MOUNT_POINT"; then
+        echo "Mountpoint still active after cleanup, trying final umount -lf..."
+        run_sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Final forced unmount requested."
+    fi
+
+    if [ "$success" -eq 0 ]; then
+        echo "Warning: unmount of '$SHARE_NAME' may not have completed cleanly."
+    fi
+
+    return 0
+}
+
+# ---------------- High-level FUNCTIONS ----------------
 
 add_share() {
     read -p "Enter DSM IP or hostname: " DSM_IP
@@ -143,7 +264,7 @@ EOF_CONF
 
     echo "Share '$SHARE_NAME' added."
 
-    # --- Create systemd service (user unit) ---
+    # --- Create systemd service (user unit) with dynamic script path ---
     SERVICE_FILE="$SYSTEMD_DIR/mount_dsm_$SHARE_NAME.service"
     cat <<EOF_SVC > "$SERVICE_FILE"
 [Unit]
@@ -164,8 +285,7 @@ EOF_SVC
     systemctl --user enable "mount_dsm_$SHARE_NAME.service"
     systemctl --user start "mount_dsm_$SHARE_NAME.service"
 
-    echo "Auto-mount enabled for '$SHARE_NAME' (systemd --user)."
-    echo "Remember to configure /etc/fstab for $MOUNT_POINT if not already done."
+    echo "Auto-mount enabled for '$SHARE_NAME' (systemd --user, using $SCRIPT_PATH)."
 }
 
 remove_share() {
@@ -180,52 +300,26 @@ remove_share() {
     if [[ -f "$CONFIG_FILE" ]]; then
         # shellcheck source=/dev/null
         source "$CONFIG_FILE"
-        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
+        local MP="${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}"
+
+        # Stop systemd user service if it exists
+        if systemctl --user list-unit-files | grep -q "mount_dsm_$SHARE_NAME.service"; then
+            systemctl --user stop "mount_dsm_$SHARE_NAME.service" 2>/dev/null || true
+            systemctl --user disable "mount_dsm_$SHARE_NAME.service" 2>/dev/null || true
+        fi
 
         # Remove password from keyring
         secret-tool clear dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME"
 
-        # Only try to unmount if it is actually mounted
-        if mountpoint -q "$MOUNT_POINT"; then
-            # 1) Get the real processes using the share BEFORE unmount
-            echo "Collecting processes using $MOUNT_POINT before unmount..."
-            mapfile -t PRE_PIDS < <(get_mount_pids "$MOUNT_POINT")
-            echo "Cached PIDs: ${PRE_PIDS[*]:-"<none>"}"
-
-            echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
-            local success=0
-
-            if sudo umount "$MOUNT_POINT" 2>/dev/null; then
-                echo "Normal unmount succeeded."
-                success=1
-            else
-                echo "Normal unmount failed. Doing lazy unmount (umount -l)..."
-                sudo umount -l "$MOUNT_POINT" 2>/dev/null && echo "Lazy unmount requested."
-                echo "Immediately doing forced+lazy unmount (umount -lf)..."
-                sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Forced+lazy unmount requested."
-                success=1
-            fi
-
-            # 2) Kill only the processes that had handles BEFORE unmount and are still alive
-            if [ ${#PRE_PIDS[@]} -gt 0 ]; then
-                echo "Cleaning up processes that had handles on $MOUNT_POINT before unmount..."
-                kill_mount_users "${PRE_PIDS[@]}"
-            else
-                echo "No cached PIDs to clean up after unmount."
-            fi
-
-            if [ "$success" -eq 0 ]; then
-                echo "Warning: unmount of '$SHARE_NAME' may not have completed cleanly."
-            fi
-        else
-            echo "Share '$SHARE_NAME' is not mounted at $MOUNT_POINT. Skipping unmount."
+        # Try to unmount cleanly
+        if mountpoint -q "$MP"; then
+            unmount_share_core "$SHARE_NAME"
         fi
 
         rm -f "$CONFIG_FILE"
         echo "Share '$SHARE_NAME' removed from configuration."
 
         if [[ -f "$SERVICE_FILE" ]]; then
-            systemctl --user disable "mount_dsm_$SHARE_NAME.service"
             rm -f "$SERVICE_FILE"
             systemctl --user daemon-reload
         fi
@@ -234,9 +328,9 @@ remove_share() {
     fi
 }
 
-# Interactive mount (uses sudo, no need for /etc/fstab)
+# Interactive mount (uses sudo, per-share)
 mount_share() {
-    SHARE_NAME="$1"
+    local SHARE_NAME="$1"
     if [[ -z "$SHARE_NAME" ]]; then
         echo "Configured shares:"
         ls "$CONFIG_DIR"
@@ -244,61 +338,34 @@ mount_share() {
         SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
     fi
 
-    CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
-    if [[ -f "$CONFIG_FILE" ]]; then
-        # shellcheck source=/dev/null
-        source "$CONFIG_FILE"
-        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
-        mkdir -p "$MOUNT_POINT"
-
-        # Retrieve password from keyring
-        PASSWORD=$(secret-tool lookup dsm-ip "$DSM_IP" share "$SHARE_NAME" username "$USERNAME")
-        if [ -z "$PASSWORD" ]; then
-            echo "Password not found in keyring. Run 'Add share' again."
-            return
-        fi
-
-        CRED_FILE=$(mktemp)
-        chmod 600 "$CRED_FILE"
-        cat <<EOF_CRED > "$CRED_FILE"
-username=$USERNAME
-password=$PASSWORD
-EOF_CRED
-
-        if sudo mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" \
-            -o credentials="$CRED_FILE",uid="$(id -u)",gid="$(id -g)",iocharset=utf8,vers=3.0; then
-            echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT"
-        else
-            echo "Failed to mount '$SHARE_NAME' at $MOUNT_POINT"
-        fi
-
-        rm -f "$CRED_FILE"
-    else
-        echo "Share '$SHARE_NAME' not found."
-    fi
+    mount_share_core "$SHARE_NAME"
 }
 
-# Systemd mount (no sudo; relies on /etc/fstab)
+# Systemd / non-interactive mount: one share
 mount_share_systemd() {
-    SHARE_NAME="$1"
-    CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
+    local SHARE_NAME="$1"
+    mount_share_core "$SHARE_NAME"
+}
 
-    if [[ ! -f "$CONFIG_FILE" ]]; then
-        echo "Share '$SHARE_NAME' not found."
-        return 1
+# Systemd / non-interactive mount: all shares
+mount_all_shares() {
+    echo "Mounting all configured shares for user $USER..."
+    shopt -s nullglob
+    local cfg
+    local any=0
+
+    for cfg in "$CONFIG_DIR"/*.conf; do
+        [[ -f "$cfg" ]] || continue
+        any=1
+        local SHARE_NAME
+        SHARE_NAME="$(basename "$cfg" .conf)"
+        echo "----"
+        mount_share_systemd "$SHARE_NAME"
+    done
+
+    if [ "$any" -eq 0 ]; then
+        echo "No shares found in $CONFIG_DIR."
     fi
-
-    # shellcheck source=/dev/null
-    source "$CONFIG_FILE"
-    MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
-    mkdir -p "$MOUNT_POINT"
-
-    if ! mount "$MOUNT_POINT"; then
-        echo "Failed to mount '$SHARE_NAME' at $MOUNT_POINT (check /etc/fstab and permissions)."
-        return 1
-    fi
-
-    echo "Share '$SHARE_NAME' mounted at $MOUNT_POINT (systemd --user, no sudo)."
 }
 
 unmount_share() {
@@ -307,52 +374,7 @@ unmount_share() {
     read -p "Enter share name to unmount: " SHARE_NAME
     SHARE_NAME="$(echo "$SHARE_NAME" | xargs)"
 
-    CONFIG_FILE="$CONFIG_DIR/$SHARE_NAME.conf"
-    if [[ -f "$CONFIG_FILE" ]]; then
-        # shellcheck source=/dev/null
-        source "$CONFIG_FILE"
-        MOUNT_POINT=${MOUNT_POINT:-"$HOME/mnt/$SHARE_NAME"}
-
-        # 1) Is it actually a mountpoint?
-        if ! mountpoint -q "$MOUNT_POINT"; then
-            echo "Share '$SHARE_NAME' is not mounted at $MOUNT_POINT. Nothing to unmount."
-            return 0
-        fi
-
-        # --- NEW FLOW ---
-        # Collect PIDs BEFORE unmount
-        echo "Collecting processes using $MOUNT_POINT before unmount..."
-        mapfile -t PRE_PIDS < <(get_mount_pids "$MOUNT_POINT")
-        echo "Cached PIDs: ${PRE_PIDS[*]:-"<none>"}"
-
-        echo "Attempting normal unmount of '$SHARE_NAME' from $MOUNT_POINT..."
-        local success=0
-
-        if sudo umount "$MOUNT_POINT"; then
-            echo "Normal unmount succeeded."
-            success=1
-        else
-            echo "Normal unmount failed. Doing lazy unmount (umount -l)..."
-            sudo umount -l "$MOUNT_POINT" 2>/dev/null && echo "Lazy unmount requested."
-            echo "Immediately doing forced+lazy unmount (umount -lf)..."
-            sudo umount -lf "$MOUNT_POINT" 2>/dev/null && echo "Forced+lazy unmount requested."
-            success=1
-        fi
-
-        # Kill only the previously-cached PIDs that are still alive
-        if [ ${#PRE_PIDS[@]} -gt 0 ]; then
-            echo "Cleaning up processes that had handles on $MOUNT_POINT before unmount..."
-            kill_mount_users "${PRE_PIDS[@]}"
-        else
-            echo "No cached PIDs to clean up after unmount."
-        fi
-
-        if [ "$success" -eq 0 ]; then
-            echo "Warning: unmount of '$SHARE_NAME' may not have completed cleanly."
-        fi
-    else
-        echo "Share '$SHARE_NAME' not found."
-    fi
+    unmount_share_core "$SHARE_NAME"
 }
 
 list_shares() {
@@ -362,9 +384,26 @@ list_shares() {
 
 # ---------------- MAIN ----------------
 
-# 1) Systemd mode: share_manager.sh mount <SHARE_NAME>
-if [[ "$1" == "mount" && -n "$2" ]]; then
-    mount_share_systemd "$2"
+# 1) Systemd / non-interactive mode:
+#    - share_manager.sh mount           -> mount all shares
+#    - share_manager.sh mount <SHARE>   -> mount one share
+if [[ "$1" == "mount" ]]; then
+    # Service mode → enable askpass if available
+    USE_ASKPASS=1
+    if [ -z "$SUDO_ASKPASS" ]; then
+        if command -v ssh-askpass >/dev/null 2>&1; then
+            export SUDO_ASKPASS="$(command -v ssh-askpass)"
+        else
+            echo "Warning: SUDO_ASKPASS is not set and 'ssh-askpass' not found."
+            echo "sudo may still fail under systemd if it cannot prompt for a password."
+        fi
+    fi
+
+    if [[ -n "$2" ]]; then
+        mount_share_systemd "$2"
+    else
+        mount_all_shares
+    fi
     exit 0
 fi
 
