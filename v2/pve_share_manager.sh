@@ -32,11 +32,11 @@ require_root() {
 }
 
 initialize_directories() {
-    install -d -o root -g root -m 700 /etc/share_manager
-    install -d -o root -g root -m 700 "$CONFIG_DIR" "$CREDENTIALS_DIR"
-    install -d -o root -g root -m 755 "$MOUNT_BASE"
+    install -d -o root -g root -m 700 /etc/share_manager || return 1
+    install -d -o root -g root -m 700 "$CONFIG_DIR" "$CREDENTIALS_DIR" || return 1
+    install -d -o root -g root -m 755 "$MOUNT_BASE" || return 1
     # /etc/pve is pmxcfs: create directories without chmod/chown.
-    mkdir -p "$ATTACHMENTS_DIR"
+    mkdir -p "$ATTACHMENTS_DIR" || return 1
     install -d -o root -g root -m 700 "$LOCK_DIR"
 }
 
@@ -72,12 +72,13 @@ validate_share_name() {
 
 validate_host() {
     local host="${1:-}"
-    [[ -n "$host" && "$host" != *"/"* && "$host" != *[$'\n\r\t ']* ]]
+    [[ -n $host && $host != */* && $host != *[[:cntrl:][:space:]]* ]]
 }
 
 validate_mount_point() {
     local path="${1:-}"
-    [[ "$path" == /* && "$path" != "/" && "$path" != *$'\n'* && "$path" != *$'\r'* ]]
+    [[ $path == /* && $path != / && $path != *,* && $path != *[[:cntrl:]]* &&
+       $path != *//* && $path != */ && "/$path/" != */../* && "/$path/" != */./* ]]
 }
 
 # SHARE_ID is a generated UUID, independent of DSM address and share name.
@@ -131,6 +132,57 @@ prompt_secret() {
 # Configuration and status
 # ------------------------------------------------------------
 
+# Parse the simple assignments emitted by printf %q without executing files.
+# Unsupported quoting fails closed. Bash strings containing control bytes are invalid.
+read_record() {
+    local file=$1 kind=$2 line key raw value
+    local -A seen=()
+    [[ -f $file && ! -L $file ]] || return 1
+    if [[ $kind == share ]]; then
+        unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
+    else
+        unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -z $line || $line == \#* ]] && continue
+        [[ $line == *=* ]] || return 1
+        key=${line%%=*}
+        raw=${line#*=}
+        case "$kind:$key" in
+            share:DSM_IP|share:MOUNT_POINT|share:USERNAME|share:SHARE_ID|share:SHARE_NAME|\
+            attachment:ATTACHMENT_ID|attachment:TYPE|attachment:VMID|attachment:SHARE_NAME|\
+            attachment:SHARE_ID|attachment:SUBDIR|attachment:GUEST_PATH|attachment:HOST_PATH|\
+            attachment:ATTACHED|attachment:SLOT|attachment:DIRID|attachment:TAG) ;;
+            *) return 1 ;;
+        esac
+        [[ ! ${seen[$key]+x} && $raw != *[[:cntrl:]]* && $raw != \$\'* ]] || return 1
+        seen[$key]=1
+        if [[ ${#raw} -ge 2 && ( $raw == \"*\" || $raw == \'*\' ) ]]; then
+            value=${raw:1:${#raw}-2}
+        else
+            value=
+            while [[ -n $raw ]]; do
+                if [[ ${raw:0:1} == \\ ]]; then
+                    raw=${raw:1}
+                    [[ -n $raw ]] || return 1
+                fi
+                value+=${raw:0:1}
+                raw=${raw:1}
+            done
+        fi
+        printf -v "$key" '%s' "$value"
+    done < "$file" || return 1
+    if [[ $kind == share ]]; then
+        local base=${file##*/}
+        SHARE_ID=${SHARE_ID:-${base%.conf}}
+        [[ $base == "$SHARE_ID.conf" && -n $USERNAME && $SHARE_ID != --* ]] &&
+            valid_share_name "$SHARE_ID" && valid_share_name "$SHARE_NAME" &&
+            validate_host "$DSM_IP" && validate_mount_point "$MOUNT_POINT"
+    else
+        valid_share_name "$SHARE_ID" && [[ $TYPE =~ ^(lxc|vm)$ && $VMID =~ ^[1-9][0-9]{0,8}$ ]]
+    fi
+}
+
 load_share_config() {
     local requested="$1" config_file candidate matches=0 exact_matches=0 matched_file="" exact_file="" candidate_id
     SHARE_ID=""
@@ -141,8 +193,7 @@ load_share_config() {
     for candidate in "$CONFIG_DIR"/*.conf; do
         [[ -f "$candidate" && ! -L "$candidate" ]] || continue
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
-        # shellcheck source=/dev/null
-        source "$candidate"
+        read_record "$candidate" share || continue
         candidate_id="${SHARE_ID:-$(basename "$candidate" .conf)}"
         if [[ "$candidate_id" == "$requested" ]]; then
             ((exact_matches+=1))
@@ -168,8 +219,7 @@ load_share_config() {
         return 1
     fi
 
-    # shellcheck source=/dev/null
-    source "$config_file"
+    read_record "$config_file" share || return 1
     SHARE_ID="${SHARE_ID:-$(basename "$config_file" .conf)}" # Legacy configs use their old filename as ID.
     if [[ -z "${SHARE_NAME:-}" || -z "${DSM_IP:-}" || -z "${USERNAME:-}" ]] || ! validate_host "${DSM_IP:-}" || ! validate_mount_point "${MOUNT_POINT:-}"; then
         err "Invalid configuration for '$requested'."
@@ -184,43 +234,12 @@ list_shares_text() {
     for cfg in "$CONFIG_DIR"/*.conf; do
         found=1
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
-        # shellcheck source=/dev/null
-        source "$cfg"
+        read_record "$cfg" share || { err "Invalid share record $cfg"; return 1; }
         id="${SHARE_ID:-$(basename "$cfg" .conf)}"
         printf '%s | id=%s | dsm=%s | mount=%s\n' "${SHARE_NAME:-unknown}" "$id" "${DSM_IP:-unknown}" "${MOUNT_POINT:-unknown}"
     done
     shopt -u nullglob
     ((found)) || log "No configured shares."
-}
-
-is_mounted_fast() {
-    local target="$1"
-    local line mount_path
-
-    while IFS= read -r line; do
-        read -r _ _ _ _ mount_path _ <<< "$line"
-
-        # Decode mountinfo escaped characters
-        mount_path="${mount_path//\\040/ }"
-        mount_path="${mount_path//\\011/$'\t'}"
-        mount_path="${mount_path//\\012/$'\n'}"
-        mount_path="${mount_path//\\134/\\}"
-
-        if [[ "$mount_path" == "$target" ]]; then
-            return 0
-        fi
-    done < /proc/self/mountinfo
-
-    return 1
-}
-
-is_smb_reachable() {
-    local host="$1"
-
-    # Probe SMB TCP port 445 with a strict timeout. Use this share's
-    # configured DSM_IP; different shares may live on different servers.
-    command -v timeout >/dev/null 2>&1 || return 1
-    timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/445"' _ "$host" >/dev/null 2>&1
 }
 
 verify_share_mount() {
@@ -242,39 +261,176 @@ verify_share_mount() {
     return 0
 }
 
-list_shares_json() {
-    local check_connectivity="${1:-0}"
-    command -v python3 >/dev/null 2>&1 || { err "python3 is required for JSON output."; return 1; }
-    local -a rows=()
-    local cfg name reachable
+# Pass only public fields, using NUL separators so paths survive intact.
+inventory_records() (
     shopt -s nullglob
+    local cfg
+    if [[ -e $CONFIG_DIR && ( ! -d $CONFIG_DIR || ! -r $CONFIG_DIR ) ]]; then
+        printf '%s\0' E "Share directory unavailable"
+    fi
     for cfg in "$CONFIG_DIR"/*.conf; do
-        name="$(basename "$cfg" .conf)"
-        if load_share_config "$name" >/dev/null 2>&1; then
-            reachable="unknown"
-            if [[ "$check_connectivity" == "1" ]]; then
-                if is_smb_reachable "$DSM_IP"; then reachable="true"; else reachable="false"; fi
-            fi
-            rows+=("$SHARE_NAME"$'\t'"$SHARE_ID"$'\t'"$DSM_IP"$'\t'"$MOUNT_POINT"$'\t'"$(is_mounted_fast "$MOUNT_POINT" && echo true || echo false)"$'\t'"$(systemctl is-enabled "$(share_service_name "$SHARE_ID")" >/dev/null 2>&1 && echo true || echo false)"$'\t'"$reachable")
+        if read_record "$cfg" share; then
+            printf '%s\0' S "$SHARE_ID" "$SHARE_NAME" "$DSM_IP" "$MOUNT_POINT"
+        else
+            printf '%s\0' E "Invalid share: ${cfg##*/}"
         fi
     done
-    printf '%s\n' "${rows[@]}" | python3 -c '
-import json,sys
-items=[]
-for line in sys.stdin:
-    line=line.rstrip("\n")
-    if not line: continue
-    name,share_id,host,mount,mounted,enabled,reachable=line.split("\t",6)
-    items.append({
-        "name":name,
-        "id":share_id,
-        "dsm_ip":host,
-        "mount_point":mount,
-        "mounted":mounted=="true",
-        "service_enabled":enabled=="true",
-        "nas_reachable": None if reachable=="unknown" else reachable=="true"
-    })
-print(json.dumps({"ok":True,"shares":items},separators=(",",":")))'
+    [[ $1 != list ]] || return 0
+    if [[ ! -d $ATTACHMENTS_DIR || ! -r $ATTACHMENTS_DIR ]]; then
+        printf '%s\0' E "Attachment directory unavailable"
+    fi
+    for cfg in "$ATTACHMENTS_DIR"/*.conf; do
+        local record_id=${cfg##*/}
+        if load_attachment "${record_id%.conf}" 2>/dev/null; then
+            printf '%s\0' A "$ATTACHMENT_ID" "$TYPE" "$VMID" "$SHARE_ID" "$SUBDIR" "$GUEST_PATH" "$SLOT" "$DIRID" "$ATTACHED"
+        else
+            printf '%s\0' E "Invalid or legacy attachment: ${cfg##*/}"
+        fi
+    done
+)
+
+live_inventory() {
+    inventory_records "$1" | python3 /dev/fd/3 "$1" "${2:-0}" "$(get_local_pve_node)" "${3:-0}" 3<<'PY'
+import datetime, functools, json, os, posixpath, re, socket, subprocess, sys
+
+mode, connectivity, node, vm_probe = sys.argv[1:]
+errors=[]
+shares={}
+attachments=[]
+
+@functools.lru_cache(None)
+def probe(*args):
+    try:
+        p=subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, timeout=4, text=True, errors="replace")
+        if p.returncode == 0 or (args[0]=="systemctl" and p.stdout.strip() in
+                ("disabled","masked","inactive","failed","static","masked-runtime")):
+            return p.stdout.strip()
+    except (OSError,subprocess.TimeoutExpired):
+        pass
+    errors.append("Probe unavailable: "+" ".join(args))
+    return None
+
+def service(unit):
+    enabled=probe("systemctl","is-enabled",unit)
+    active=probe("systemctl","is-active",unit)
+    return dict(service_enabled=True if enabled=="enabled" else
+                False if enabled in ("masked","static","disabled","masked-runtime") else None,
+                unit_file_state=enabled, service_active=active)
+
+def mounts(text):
+    if text is None:
+        return None
+    def decode(field):
+        return re.sub(r"\\([0-7]{3})",lambda m: chr(int(m[1],8)),field)
+    result={}
+    try:
+        for line in text.splitlines():
+            left,right=line.split(" - ",1)
+            fields=left.split()
+            fs,src=right.split()[:2]
+            result.setdefault(decode(fields[4]),[]).append((fs,decode(src),decode(fields[3])))
+        return result or None
+    except (ValueError,IndexError):
+        return None
+
+try:
+    with open("/proc/self/mountinfo",errors="replace") as stream:
+        host=mounts(stream.read())
+except OSError:
+    host=None
+if host is None:
+    errors.append("Host mount table unavailable")
+
+@functools.lru_cache(None)
+def reachable(server):
+    if connectivity!="1": return None
+    try:
+        with socket.create_connection((server,445),timeout=1): return True
+    except OSError: return False
+
+def inspect(table,path,identity):
+    if table is None or identity is None: return "unknown"
+    if path not in table: return "absent"
+    return "matching" if table[path]==[identity] else "conflict"
+
+def mapping(tag,path):
+    raw=probe("pvesh","get","/cluster/mapping/dir/"+tag,"--output-format","json")
+    if raw is None: return None
+    try:
+        rows=json.loads(raw)["map"]
+        rows=[dict(x.split("=",1) for x in r.split(",")) if isinstance(r,str) else r for r in rows]
+        return [r["path"] for r in rows if r["node"]==node]==[path]
+    except (KeyError,TypeError,ValueError):
+        errors.append("Unreadable mapping "+tag)
+        return None
+
+def guest(a):
+    ct=a["type"]=="lxc"
+    vmid=a["vmid"]
+    share=shares.get(a["share_id"])
+    path=posixpath.normpath(posixpath.join(share["mount_point"],a["subdir"])) if share else None
+    tag=a["dirid"] or "sm"+a["id"][:12]
+    cfg=probe("pct" if ct else "qm","config",vmid)
+    prefix="mp" if ct else "virtiofs"
+    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None)
+    if cfg is not None and path:
+        matches=[]
+        conflict=False
+        for index,value in re.findall("^"+prefix+r"(\d+):\s*([^\n]+)",cfg,re.M):
+            parts=value.split(",")
+            if ct:
+                exact=parts[0].removeprefix("volume=")==path and "mp="+a["guest_path"] in parts
+            else:
+                exact=parts[0].removeprefix("dirid=")==tag
+            if exact: matches.append(index)
+            elif index==a["recorded_slot"] or (ct and "mp="+a["guest_path"] in parts):
+                conflict=True
+        a["configured"]=len(matches)==1
+        if len(matches)==1:
+            a["observed_slot"]=matches[0]
+            if not ct: a["mapping_matches"]=mapping(tag,path)
+        a["slot_conflict"]=conflict or len(matches)>1
+    if ct and share and a["guest_path"]:
+        table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
+        identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
+        a["runtime"]=inspect(table,a["guest_path"],identity)
+    elif not ct and vm_probe=="1" and a["guest_path"]:
+        raw=probe("qm","guest","exec",vmid,"--timeout","3","--","/bin/cat","/proc/self/mountinfo")
+        try:
+            reply=json.loads(raw)
+            if (reply.get("exitcode")!=0 or reply.get("out-truncated") or
+                    not isinstance(reply.get("out-data"),str)):
+                raise ValueError()
+            a["runtime"]=inspect(mounts(reply["out-data"]),a["guest_path"],("virtiofs",tag,"/"))
+        except (AttributeError,TypeError,ValueError):
+            a["runtime_reason"]="Guest agent returned no usable mount table"
+    elif not ct:
+        a["runtime_reason"]="Use --probe-vms with a trusted guest agent and a known mount path"
+    a["attached"]=a["configured"]
+    if not ct and a["configured"]: a["attached"]=a["mapping_matches"]
+    a.update(service("share-attachment@"+a["id"]+".service"))
+
+fields=iter(sys.stdin.buffer.read().decode(errors="replace").split("\0"))
+for kind in fields:
+    if kind=="E": errors.append(next(fields))
+    if kind=="S":
+        sid,name,server,path=[next(fields) for _ in range(4)]
+        state=inspect(host,path,("cifs","//"+server+"/"+name,"/"))
+        shares[sid]=dict(id=sid,name=name,dsm_ip=server,mount_point=path,mount_state=state,
+                         mounted=None if state=="unknown" else state=="matching",
+                         nas_reachable=reachable(server),**service("share-manager@"+sid+".service"))
+    if kind=="A":
+        row=dict(zip(("id","type","vmid","share_id","subdir","guest_path","recorded_slot","dirid","recorded_attached"),
+                     [next(fields) for _ in range(9)]))
+        row["recorded_attached"]=row["recorded_attached"]=="1"
+        guest(row)
+        attachments.append(row)
+out=dict(schema_version=1,node=node,observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),errors=errors)
+if mode!="attachments": out["shares"]=list(shares.values())
+if mode!="list": out["attachments"]=attachments
+print(json.dumps(out,separators=(",",":")))
+PY
 }
 
 # ------------------------------------------------------------
@@ -290,11 +446,14 @@ mount_share_core() {
         err "Credentials missing for '$name'."
         return 1
     fi
-    install -d -m 755 "$MOUNT_POINT" || {
+    [[ -d $MOUNT_POINT ]] || install -d -m 755 "$MOUNT_POINT" || {
         err "Could not create mount point '$MOUNT_POINT'."
         return 1
     }
-    if mountpoint -q "$MOUNT_POINT"; then
+    local mount_rc=0
+    mountpoint -q "$MOUNT_POINT" || mount_rc=$?
+    ((mount_rc == 0 || mount_rc == 32)) || { err "Mount inspection failed."; return 1; }
+    if ((mount_rc == 0)); then
         verify_share_mount || return 1
         log "Already mounted and verified: $MOUNT_POINT"
         return 0
@@ -346,11 +505,20 @@ terminate_mount_users_interactive() {
     fi
 }
 
+confirm_unmounted() {
+    local rc=0
+    mountpoint -q "$MOUNT_POINT" || rc=$?
+    ((rc == 32)) || { err "Could not verify unmount."; return 1; }
+}
+
 unmount_share_core() {
     local name="$1" allow_lazy="${2:-0}"
     local -a pids=()
     load_share_config "$name" || return 1
-    if ! mountpoint -q "$MOUNT_POINT"; then
+    local rc=0
+    mountpoint -q "$MOUNT_POINT" || rc=$?
+    if ((rc != 0)); then
+        ((rc == 32)) || { err "Mount inspection failed."; return 1; }
         log "Share '$name' is not mounted."
         return 0
     fi
@@ -360,6 +528,7 @@ unmount_share_core() {
     }
     log "Attempting normal unmount: $MOUNT_POINT"
     if umount "$MOUNT_POINT"; then
+        confirm_unmounted || return 1
         log "Normal unmount succeeded."
         return 0
     fi
@@ -368,6 +537,7 @@ unmount_share_core() {
     if ((${#pids[@]})); then
         if [[ -t 0 ]] && terminate_mount_users_interactive "${pids[@]}"; then
             if umount "$MOUNT_POINT"; then
+                    confirm_unmounted || return 1
                 log "Unmount succeeded after process cleanup."
                 return 0
             fi
@@ -379,6 +549,7 @@ unmount_share_core() {
     if [[ "$allow_lazy" == "1" ]]; then
         log "Attempting explicitly requested lazy unmount..."
         if umount -l "$MOUNT_POINT"; then
+            confirm_unmounted || return 1
             log "Lazy unmount requested."
             return 0
         fi
@@ -441,22 +612,41 @@ UNIT
 
 enable_systemd_service() {
     local name="$1" service
-    service="$(share_service_name "$SHARE_ID")"
+    service="$(share_service_name "$name")"
     systemctl enable "$service" || return 1
-    systemctl start "$service"
+    systemctl start "$service" || return 1
+    load_share_config "$name" && verify_share_mount
+}
+
+disable_unit_policy() {
+    local unit="$1" state
+    state="$(systemctl is-enabled "$unit" 2>/dev/null)" || :
+    case "$state" in
+        enabled|enabled-runtime|linked|linked-runtime) systemctl disable "$unit" ;;
+        disabled|static|masked|masked-runtime) return 0 ;;
+        not-found) [[ ! -e "$SYSTEMD_DIR/$unit" ]] ;;
+        *)
+            if [[ ! -e "$SYSTEMD_DIR/$unit" && $(systemctl show "$unit" -p LoadState --value 2>/dev/null) == not-found ]]; then
+                return 0
+            fi
+            err "Could not establish startup policy for $unit."; return 1 ;;
+
+    esac
 }
 
 disable_systemd_service() {
     local name="$1" service
-    service="$(share_service_name "$SHARE_ID")"
+    service="$(share_service_name "$name")"
     # Stop first so an unmount failure is visible and does not get hidden
     # by systemctl's combined disable --now operation.
-    if systemctl is-active --quiet "$service"; then
-        systemctl stop "$service" || return 1
-    fi
-    if systemctl is-enabled "$service" >/dev/null 2>&1; then
-        systemctl disable "$service" || return 1
-    fi
+    local unit_rc=0
+    systemctl is-active --quiet "$service" || unit_rc=$?
+    case "$unit_rc" in
+        0) systemctl stop "$service" || return 1 ;;
+        3|4) ;;
+        *) err "Could not establish activity of $service."; return 1 ;;
+    esac
+    disable_unit_policy "$service" || return 1
     return 0
 }
 
@@ -464,7 +654,10 @@ disable_systemd_service() {
 # Add and remove
 # ------------------------------------------------------------
 
-add_share() {
+add_share() (
+    local registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0
     local do_mount=0 do_enable=0 do_unmount=0 do_disable=0
     local config_file cred_file tmp_config tmp_cred backup_config="" backup_cred="" old_mount_point="" definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
@@ -499,8 +692,7 @@ add_share() {
     for cfg in "$CONFIG_DIR"/*.conf; do
         [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
-        # shellcheck source=/dev/null
-        source "$cfg"
+        read_record "$cfg" share || { err "Invalid share record $cfg"; return 1; }
         candidate_name="${SHARE_NAME:-}"
         candidate_host="${DSM_IP:-}"
         candidate_id="${SHARE_ID:-$(basename "$cfg" .conf)}"
@@ -530,10 +722,10 @@ add_share() {
         existing=1
         # Resolve the selected config's stored ID (legacy configs use filename).
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
-        # shellcheck source=/dev/null
-        source "$config_file"
+        read_record "$config_file" share || return 1
         share_id="${SHARE_ID:-$(basename "$config_file" .conf)}"
         old_mount_point="${MOUNT_POINT:-}"
+        name="$SHARE_NAME"
     elif ((!definition_requested && (do_mount || do_unmount || do_enable || do_disable))); then
         err "Share '$name' is not configured."
         return 1
@@ -571,8 +763,7 @@ add_share() {
         if [[ -z "$mount_point" ]]; then
             if ((existing)); then
                 # Keep the current mount point unless explicitly changed.
-                # shellcheck source=/dev/null
-                source "$config_file"
+                read_record "$config_file" share || return 1
                 mount_point="$MOUNT_POINT"
             else
                 mount_point="$MOUNT_BASE/${name}-${share_id}"
@@ -582,12 +773,13 @@ add_share() {
             fi
         fi
         validate_mount_point "$mount_point" || { err "Mount point must be an absolute non-root path without newlines."; return 2; }
-        if ((existing)) && [[ -n "$old_mount_point" && "$mount_point" != "$old_mount_point" ]] && mountpoint -q "$old_mount_point"; then
-            err "Cannot change mount point while the existing share is mounted at '$old_mount_point'. Unmount it first."
-            return 1
+        if ((existing)) && [[ $mount_point != "$old_mount_point" || $dsm_ip != "$DSM_IP" ]]; then
+            local check_rc=0
+            mountpoint -q "$old_mount_point" || check_rc=$?
+            ((check_rc == 32)) || { err "Existing path is mounted or cannot be verified."; return 1; }
         fi
         [[ -n "$username" ]] || prompt_value "Enter DSM username: " username || return 2
-        [[ -n "$username" && "$username" != *$'\n'* && "$username" != *$'\r'* ]] || { err "Invalid username."; return 2; }
+        [[ $username != *[[:cntrl:]]* && -n "$username" && "$username" != *$'\n'* && "$username" != *$'\r'* ]] || { err "Invalid username."; return 2; }
 
         if ((password_stdin)); then
             IFS= read -r password || { err "Could not read password from stdin."; return 2; }
@@ -596,7 +788,17 @@ add_share() {
         fi
         [[ -n "$password" && "$password" != *$'\n'* && "$password" != *$'\r'* ]] || { unset password; err "Password must be non-empty and cannot contain newline characters."; return 2; }
 
-        install -d -m 755 "$mount_point" || { unset password; return 1; }
+        [[ $mount_point == "$(realpath -m -- "$mount_point")" && $mount_point != *,* ]] || {
+            err "Use a canonical path without symlinks or commas."; return 1;
+        }
+        for cfg in "$CONFIG_DIR"/*.conf; do
+            [[ -e $cfg ]] || continue
+            read_record "$cfg" share || return 1
+            if [[ $SHARE_ID != "$share_id" && ( $MOUNT_POINT == "$mount_point" || ( $DSM_IP == "$dsm_ip" && $SHARE_NAME == "$name" ) ) ]]; then
+                err "Mount path or endpoint already registered."; return 1
+            fi
+        done
+        [[ -d $mount_point ]] || install -d -m 755 "$mount_point" || return 1
         cred_file="$(share_credentials_path "$share_id")"
         tmp_config="$(mktemp "$CONFIG_DIR/.share.XXXXXX")" || { unset password; return 1; }
         tmp_cred="$(mktemp "$CREDENTIALS_DIR/.cred.XXXXXX")" || { rm -f "$tmp_config"; unset password; return 1; }
@@ -615,11 +817,11 @@ add_share() {
             printf 'SHARE_NAME=%q\n' "$name"
             printf 'MOUNT_POINT=%q\n' "$mount_point"
             printf 'USERNAME=%q\n' "$username"
-        } > "$tmp_config"
+        } > "$tmp_config" || return 1
         {
             printf 'username=%s\n' "$username"
             printf 'password=%s\n' "$password"
-        } > "$tmp_cred"
+        } > "$tmp_cred" || return 1
         unset password
         chmod 600 "$tmp_config" "$tmp_cred" || {
             rm -f "$tmp_config" "$tmp_cred"
@@ -637,12 +839,33 @@ add_share() {
             err "Credential installation failed; previous share configuration was restored."
             return 1
         fi
-        rm -f -- "$backup_config" "$backup_cred"
-
+        local unit="$SYSTEMD_DIR/$(share_service_name "$share_id")" backup_unit=""
+        if [[ -e $unit ]]; then
+            backup_unit="$(mktemp "$SYSTEMD_DIR/.unit-backup.XXXXXX")" && cp -p "$unit" "$backup_unit" || {
+                err "Files committed but unit backup failed. Repair required for $share_id."; return 1;
+            }
+        fi
+        if ! create_systemd_service "$share_id"; then
+            local dest backup failed=0
+            for dest in "$unit" "$config_file" "$cred_file"; do
+                case "$dest" in
+                    "$unit") backup=$backup_unit ;;
+                    "$config_file") backup=$backup_config ;;
+                    *) backup=$backup_cred ;;
+                esac
+                if [[ -n $backup ]]; then mv -f -- "$backup" "$dest" || failed=1
+                else rm -f -- "$dest" || failed=1; fi
+            done
+            systemctl daemon-reload || failed=1
+            err "Service setup failed for $share_id. Rollback attempted."
+            ((failed == 0)) || err "Check restored files and systemd state manually."
+            return 1
+        fi
+        rm -f -- "$backup_config" "$backup_cred" "$backup_unit"
         log "Share '$name' configured (id=$share_id)."
-        create_systemd_service "$share_id" || { err "Failed to create systemd service."; return 1; }
     fi
 
+    exec {registration_fd}>&-
     # Apply requested state changes using the unique share ID.
     if [[ -n "$share_id" ]]; then
         name="$share_id"
@@ -669,7 +892,7 @@ add_share() {
         }
         log "Startup disabled and service stopped for '$name'."
     fi
-}
+)
 
 # ------------------------------------------------------------
 # Guest attachments
@@ -691,7 +914,7 @@ new_attachment_id() {
 acquire_attachment_lock() {
     local fd_var="$1" fd
     exec {fd}>"$LOCK_DIR/attachments.lock" || { err "Could not open attachment operation lock."; return 1; }
-    flock -x "$fd" || { eval "exec $fd>&-"; err "Could not acquire attachment operation lock."; return 1; }
+    flock -w 30 -x "$fd" || { eval "exec $fd>&-"; err "Could not acquire attachment operation lock."; return 1; }
     eval "$fd_var=$fd"
 }
 
@@ -710,12 +933,12 @@ validate_vmid() {
 
 validate_guest_path() {
     local path="${1:-}"
-    [[ "$path" == /* && "$path" != "/" && "$path" != *','* && "$path" != *$'\n'* && "$path" != *$'\r'* ]]
+    validate_mount_point "$path"
 }
 
 validate_subdir() {
     local path="${1:-}" part
-    [[ "$path" != /* && "$path" != *','* && "$path" != *$'\n'* && "$path" != *$'\r'* ]] || return 1
+    [[ $path != *[[:cntrl:]]* && "$path" != /* && "$path" != *','* && "$path" != *$'\n'* && "$path" != *$'\r'* ]] || return 1
     IFS='/' read -r -a _subdir_parts <<< "$path"
     for part in "${_subdir_parts[@]}"; do
         [[ "$part" != ".." ]] || return 1
@@ -755,7 +978,11 @@ load_attachment() {
     file="$(attachment_config_path "$id")"
     [[ -f "$file" && ! -L "$file" ]] || { err "Attachment '$id' is not configured."; return 1; }
     # Records are generated by this script and stored in the root-managed pmxcfs directory.
-    source "$file" || return 1
+    read_record "$file" attachment || return 1
+    validate_subdir "$SUBDIR" || return 1
+    if [[ $TYPE == lxc ]]; then validate_guest_path "$GUEST_PATH" || return 1; fi
+    [[ -z $DIRID || $DIRID =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    [[ $ATTACHED =~ ^[01]$ && ( $ATTACHED == 0 || $SLOT =~ ^[0-9]+$ ) ]] || return 1
     [[ "${ATTACHMENT_ID:-}" == "$id" && "${TYPE:-}" =~ ^(lxc|vm)$ && "${VMID:-}" =~ ^[1-9][0-9]{0,8}$ && -n "${SHARE_ID:-}" ]] || {
         err "Attachment record '$id' is invalid."
         return 1
@@ -793,13 +1020,22 @@ migrate_legacy_attachment_records() {
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SLOT GUEST_PATH DIRID TAG HOST_PATH
-        source "$cfg" || continue
+        read_record "$cfg" attachment || { err "Invalid attachment record $cfg"; return 1; }
         [[ -n "${ATTACHMENT_ID:-}" ]] && continue
+        if [[ $TYPE == lxc ]]; then validate_guest_path "$GUEST_PATH" || return 1; fi
         [[ "${TYPE:-}" =~ ^(lxc|vm)$ && "${VMID:-}" =~ ^[1-9][0-9]{0,8}$ && -n "${SHARE_ID:-}" && -n "${SLOT:-}" && -n "${HOST_PATH:-}" ]] || continue
         old_file="$cfg"
-        id="$(new_attachment_id)"
+        id="$(printf '%s' "legacy:${cfg##*/}" | sha256sum | cut -c1-32)" || return 1
+        if [[ -e $(attachment_config_path "$id") ]]; then
+            err "Migration target exists for $cfg. Compare records before cleanup."; return 1
+        fi
         ATTACHMENT_ID="$id"
-        SUBDIR=""
+        local old_share="$SHARE_ID" root
+        root="$(load_share_config "$old_share" && printf '%s' "$MOUNT_POINT")" || return 1
+        if [[ $HOST_PATH == "$root" ]]; then SUBDIR=""
+        elif [[ $HOST_PATH == "$root/"* ]]; then SUBDIR=${HOST_PATH#"$root/"}
+        else err "Cannot infer relative path for $cfg"; return 1; fi
+        validate_subdir "$SUBDIR" || return 1
         ATTACHED=1
         GUEST_PATH="${GUEST_PATH:-}"
         DIRID="${DIRID:-}"
@@ -811,11 +1047,13 @@ migrate_legacy_attachment_records() {
     shopt -u nullglob
 }
 
-configure_attachment() {
+configure_attachment() (
+    local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
+    local registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || return 1
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
-    trap 'release_attachment_lock "$lock_fd"' RETURN
-    local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
     while (($#)); do
         case "$1" in
             --share|--name) (($# >= 2)) || { err "$1 requires a value."; return 2; }; name="$2"; shift 2 ;;
@@ -834,6 +1072,10 @@ configure_attachment() {
         err "Subdirectory must be a relative path without '..' components, commas or newlines. Use an empty value for the share root."
         return 2
     }
+    [[ $subdir != . ]] || subdir=""
+    if [[ $type == vm && -n $guest_path ]]; then
+        validate_guest_path "$guest_path" || { err "Invalid VM guest path."; return 2; }
+    fi
     if [[ "$type" == lxc ]]; then
         [[ -n "$guest_path" ]] || prompt_value "Guest mount path (absolute): " guest_path || return 2
         validate_guest_path "$guest_path" || { err "Guest path must be absolute and cannot contain commas or newlines."; return 2; }
@@ -851,7 +1093,7 @@ configure_attachment() {
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
         [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
-        source "$cfg" || continue
+        read_record "$cfg" attachment || { err "Invalid attachment record $cfg"; return 1; }
         if [[ "${TYPE:-}" == "$type" && "${VMID:-}" == "$vmid" && "${SHARE_ID:-}" == "$target_share_id" && "${SUBDIR:-}" == "$subdir" && "${GUEST_PATH:-}" == "$guest_path" ]]; then
             shopt -u nullglob
             err "This exact attachment definition already exists (id=${ATTACHMENT_ID:-unknown})."
@@ -865,6 +1107,31 @@ configure_attachment() {
     SUBDIR="$subdir" GUEST_PATH="$guest_path" HOST_PATH="" ATTACHED=0 SLOT="" DIRID="" TAG=""
     save_attachment || return 1
     log "Attachment configured (id=$id). No guest mount/device has been created yet."
+)
+
+lxc_slot_matches() {
+    local value=${1#*: } host=$2 guest=$3 first
+    first=${value%%,*}
+    [[ ${first#volume=} == "$host" && ",$value," == *",mp=$guest,"* ]]
+}
+
+vm_slot_matches() {
+    local value=${1#*: }
+    [[ -n $2 && ( ${value%%,*} == "dirid=$2" || ${value%%,*} == "$2" ) ]]
+}
+
+# Only a single, matching local mapping may be removed by this node.
+verify_local_mapping() {
+    local tag=$1 path=$2 node
+    [[ $tag =~ ^[A-Za-z0-9._-]+$ && $tag != . && $tag != .. ]] || return 1
+    node="$(get_local_pve_node)" || return 1
+    pvesh get "/cluster/mapping/dir/$tag" --output-format json | python3 -c '
+import sys,json
+rows=json.load(sys.stdin)["map"]
+if len(rows)!=1: sys.exit(1)
+row=rows[0]
+if isinstance(row,str): row=dict(x.split("=",1) for x in row.split(","))
+sys.exit(0 if row["node"]==sys.argv[1] and row["path"]==sys.argv[2] else 1)' "$node" "$path"
 }
 
 attach_configured_attachment() {
@@ -888,11 +1155,12 @@ attach_configured_attachment() {
     [[ "$real_path" == "$real_mount" || "$real_path" == "$real_mount"/* ]] || { err "Subdirectory resolves outside the configured share; refusing attachment."; return 1; }
     host_path="$real_path"
 
+    [[ $host_path != *,* ]] || { err "Invalid host path."; return 1; }
     if [[ "$saved_type" == lxc ]]; then
         guest_config="$(pct config "$saved_vmid" 2>/dev/null)" || { err "LXC $saved_vmid does not exist or its configuration cannot be read."; return 1; }
         if [[ "${ATTACHED:-0}" == 1 ]]; then
             current="$(grep -E "^mp${SLOT}:" <<< "$guest_config" || true)"
-            [[ -n "$current" && "$current" == *"$host_path"* && "$current" == *"mp=$saved_guest_path"* ]] || { err "Attachment state says attached, but LXC slot mp${SLOT} does not match. Reconcile it manually."; return 1; }
+            lxc_slot_matches "$current" "$host_path" "$saved_guest_path" || { err "Attachment state says attached, but LXC slot mp${SLOT} does not match. Reconcile it manually."; return 1; }
             log "Attachment '$id' is already attached."
             return 0
         fi
@@ -910,10 +1178,10 @@ attach_configured_attachment() {
     else
         command -v pvesh >/dev/null 2>&1 && command -v qm >/dev/null 2>&1 || { err "pvesh and qm are required for VM VirtIO-FS attachments."; return 1; }
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "VM $saved_vmid does not exist or its configuration cannot be read."; return 1; }
-        dirid="sm${saved_id:0:12}"
+        dirid="${DIRID:-sm${saved_id:0:12}}"
         if [[ "${ATTACHED:-0}" == 1 ]]; then
             current="$(grep -E "^virtiofs${SLOT}:" <<< "$guest_config" || true)"
-            [[ -n "$current" && "$current" == *"dirid=$dirid"* ]] || { err "Attachment state says attached, but VM VirtIO-FS slot virtiofs${SLOT} does not match. Reconcile it manually."; return 1; }
+            vm_slot_matches "$current" "$dirid" && verify_local_mapping "$dirid" "$host_path" || { err "Attachment state says attached, but VM VirtIO-FS slot virtiofs${SLOT} does not match. Reconcile it manually."; return 1; }
             log "Attachment '$id' is already attached."
             return 0
         fi
@@ -928,19 +1196,31 @@ attach_configured_attachment() {
     else
         pvesh create /cluster/mapping/dir --id "$dirid" --description "Share Manager $SHARE_NAME for VM $saved_vmid" --map "node=$node,path=$host_path" || { err "Failed to create Proxmox directory mapping '$dirid'."; return 1; }
         qm set "$saved_vmid" "--virtiofs${slot}" "dirid=${dirid},cache=auto" || {
-            pvesh delete "/cluster/mapping/dir/$dirid" >/dev/null 2>&1 || true
+            err "Check mapping $dirid and guest configuration before retrying."
             err "Failed to add VirtIO-FS device to VM $saved_vmid."
             return 1
         }
         TAG="$dirid"
     fi
 
+    if [[ $saved_type == lxc ]]; then
+        guest_config="$(pct config "$saved_vmid")" &&
+            current="$(grep "^mp$slot:" <<< "$guest_config")" &&
+            lxc_slot_matches "$current" "$host_path" "$saved_guest_path" || {
+                err "LXC update unverified. Inspect mp$slot before retrying."; return 1;
+            }
+    else
+        guest_config="$(qm config "$saved_vmid")" &&
+            current="$(grep "^virtiofs$slot:" <<< "$guest_config")" &&
+            vm_slot_matches "$current" "$dirid" && verify_local_mapping "$dirid" "$host_path" || {
+                err "VM update unverified. Inspect virtiofs$slot and $dirid before retrying."; return 1;
+            }
+    fi
     ATTACHMENT_ID="$saved_id" TYPE="$saved_type" VMID="$saved_vmid" SHARE_ID="$saved_share_id"
     SHARE_NAME="$SHARE_NAME" SUBDIR="$saved_subdir" GUEST_PATH="$saved_guest_path"
     HOST_PATH="$host_path" ATTACHED=1 SLOT="$slot" DIRID="$dirid" TAG="${TAG:-}"
     save_attachment || {
-        if [[ "$saved_type" == lxc ]]; then pct set "$saved_vmid" --delete "mp$slot" >/dev/null 2>&1 || true
-        else qm set "$saved_vmid" --delete "virtiofs$slot" >/dev/null 2>&1 || true; pvesh delete "/cluster/mapping/dir/$dirid" >/dev/null 2>&1 || true; fi
+        err "Guest edit succeeded but record write failed. Inspect guest $saved_vmid slot $slot and mapping $dirid before retrying."
         return 1
     }
     log "Attachment '$id' attached to $saved_type guest $saved_vmid (slot=$slot, host-path=$host_path)."
@@ -951,9 +1231,23 @@ detach_configured_attachment() {
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
     trap 'release_attachment_lock "$lock_fd"' RETURN
-    local id="$1" guest_config="" current="" current_value="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
+    local id="$1" guest_config="" current="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
-    [[ "${ATTACHED:-0}" == 1 ]] || { log "Attachment '$id' is already detached."; return 0; }
+    if [[ ${ATTACHED:-0} != 1 ]]; then
+        if [[ $TYPE == lxc ]]; then
+            guest_config="$(pct config "$VMID")" || return 1
+            if grep -E '^mp[0-9]+:' <<< "$guest_config" | grep -F -- "mp=$GUEST_PATH" >/dev/null; then
+                err "Guest path still present. Reconcile before retrying."; return 1
+            fi
+        else
+            guest_config="$(qm config "$VMID")" || return 1
+            if grep -E '^virtiofs[0-9]+:' <<< "$guest_config" | grep -F -- "sm${id:0:12}" >/dev/null; then
+                err "VM device still present. Reconcile before retrying."; return 1
+            fi
+        fi
+        log "Attachment '$id' is already detached."
+        return 0
+    fi
     saved_id="$ATTACHMENT_ID"; saved_type="$TYPE"; saved_vmid="$VMID"; saved_slot="$SLOT"; saved_dirid="${DIRID:-}"; saved_host="$HOST_PATH"; saved_guest="${GUEST_PATH:-}"
     [[ "$saved_slot" =~ ^[0-9]+$ && -n "$saved_host" ]] || { err "Attachment state is invalid; refusing to modify guest configuration."; return 1; }
 
@@ -961,19 +1255,28 @@ detach_configured_attachment() {
         guest_config="$(pct config "$saved_vmid" 2>/dev/null)" || { err "Could not read LXC $saved_vmid configuration."; return 1; }
         current="$(grep -E "^mp${saved_slot}:" <<< "$guest_config" || true)"
         [[ -n "$current" ]] || { err "LXC mount slot mp$saved_slot is absent; refusing an unverified detach."; return 1; }
-        current_value="${current#*: }"
-        [[ ",$current_value," == *",$saved_host,"* && ",$current_value," == *",mp=$saved_guest,"* ]] || { err "LXC mount slot mp$saved_slot no longer matches this attachment."; return 1; }
+        lxc_slot_matches "$current" "$saved_host" "$saved_guest" || { err "LXC mount slot mp$saved_slot no longer matches this attachment."; return 1; }
         pct set "$saved_vmid" --delete "mp$saved_slot" || { err "Failed to remove LXC mount slot mp$saved_slot."; return 1; }
+        guest_config="$(pct config "$saved_vmid")" || return 1
+        if grep -q "^mp$saved_slot:" <<< "$guest_config"; then err "LXC slot remains present."; return 1; fi
     else
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "Could not read VM $saved_vmid configuration."; return 1; }
         current="$(grep -E "^virtiofs${saved_slot}:" <<< "$guest_config" || true)"
+        [[ -n $saved_dirid ]] || { err "Missing directory mapping identity."; return 1; }
         if [[ -n "$current" ]]; then
-            [[ "$current" == *"dirid=$saved_dirid"* ]] || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
+            vm_slot_matches "$current" "$saved_dirid" || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
+            verify_local_mapping "$saved_dirid" "$saved_host" || { err "Unverified or shared VM mapping."; return 1; }
             qm set "$saved_vmid" --delete "virtiofs$saved_slot" || { err "Failed to remove VM VirtIO-FS slot virtiofs$saved_slot."; return 1; }
         else
             log "VM VirtIO-FS device is already absent; reconciling attachment state and mapping."
         fi
         if [[ -n "$saved_dirid" ]]; then
+            guest_config="$(qm config "$saved_vmid")" || return 1
+            if grep -q "^virtiofs$saved_slot:" <<< "$guest_config" ||
+               grep -E '^virtiofs[0-9]+:' <<< "$guest_config" | grep -F -- "$saved_dirid" >/dev/null; then
+                err "VM device still present. Mapping retained."; return 1
+            fi
+            verify_local_mapping "$saved_dirid" "$saved_host" || { err "Mapping changed or unavailable."; return 1; }
             pvesh delete "/cluster/mapping/dir/$saved_dirid" || {
                 err "VirtIO-FS device is absent, but directory mapping '$saved_dirid' could not be removed. Retry detach after fixing the mapping."
                 return 1
@@ -1016,21 +1319,23 @@ enable_attachment_startup() {
     create_attachment_service "$id" || return 1
     service="$(attachment_service_name "$id")"
     systemctl enable "$service" || return 1
-    systemctl restart "$service"
+    systemctl start "$service" || return 1
+    attach_configured_attachment "$id"
 }
 
 disable_attachment_startup() {
     local id="$1" service
     load_attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
-    if systemctl is-active --quiet "$service"; then
-        systemctl stop "$service" || return 1
-    elif [[ "${ATTACHED:-0}" == 1 ]]; then
-        detach_configured_attachment "$id" || return 1
-    fi
-    if systemctl is-enabled "$service" >/dev/null 2>&1; then
-        systemctl disable "$service" || return 1
-    fi
+    local unit_rc=0
+    systemctl is-active --quiet "$service" || unit_rc=$?
+    case "$unit_rc" in
+        0) systemctl stop "$service" || return 1 ;;
+        3|4) ;;
+        *) err "Could not establish activity of $service."; return 1 ;;
+    esac
+    detach_configured_attachment "$id" || return 1
+    disable_unit_policy "$service" || return 1
     log "Startup disabled for attachment '$id'."
 }
 
@@ -1039,34 +1344,25 @@ remove_configured_attachment() {
     load_attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
     disable_attachment_startup "$id" || return 1
-    load_attachment "$id" || return 1
-    [[ "${ATTACHED:-0}" == 1 ]] && detach_configured_attachment "$id" || true
     rm -f -- "$(attachment_config_path "$id")" "$SYSTEMD_DIR/$service" || return 1
     systemctl daemon-reload || return 1
     log "Attachment '$id' configuration removed."
 }
 
 list_attachments() {
-    local cfg ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG found=0
-    shopt -s nullglob
-    for cfg in "$ATTACHMENTS_DIR"/*.conf; do
-        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
-        unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
-        source "$cfg" || continue
-        found=1
-        printf '%s | %s %s | share=%s | subdir=/%s | guest-path=%s | attached=%s | startup=%s' \
-            "${ATTACHMENT_ID:-legacy}" "${TYPE:-?}" "${VMID:-?}" "${SHARE_NAME:-?}" "${SUBDIR:-}" "${GUEST_PATH:-N/A}" \
-            "$([[ "${ATTACHED:-0}" == 1 ]] && echo yes || echo no)" \
-            "$(systemctl is-enabled "$(attachment_service_name "${ATTACHMENT_ID:-legacy}")" >/dev/null 2>&1 && echo enabled || echo disabled)"
-        [[ "${ATTACHED:-0}" != 1 ]] || printf ' | slot=%s' "${SLOT:-?}"
-        printf '\n'
-    done
-    shopt -u nullglob
-    ((found)) || log "No configured guest attachments."
+    live_inventory attachments | python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+for row in data["attachments"]:
+    print("{id} | {type} {vmid} | share={share_id} | subdir=/{subdir} | guest-path={guest_path} | configured={configured} | runtime={runtime} | startup={service_enabled}".format(**row))
+for issue in data["errors"]: print(issue,file=sys.stderr)
+if not data["attachments"]: print("No valid attachments.")'
 }
 
-remove_share() {
-    local name="" yes=0 lazy=0
+remove_share() (
+    local name="" yes=0 lazy=0 registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || return 1
     while (($#)); do
         case "$1" in
             --yes) yes=1; shift ;;
@@ -1089,7 +1385,7 @@ remove_share() {
     shopt -s nullglob
     for attachment in "$ATTACHMENTS_DIR"/*.conf; do
         unset SHARE_ID ATTACHMENT_ID
-        source "$attachment" || continue
+        read_record "$attachment" attachment || { err "Invalid attachment record $attachment"; return 1; }
         attached_share_id="${SHARE_ID:-}"
         attached_id="${ATTACHMENT_ID:-$(basename "$attachment" .conf)}"
         if [[ "$attached_share_id" == "$share_id" ]]; then
@@ -1111,12 +1407,10 @@ remove_share() {
         err "Could not stop/disable the share service. Configuration and credentials retained."
         return 1
     }
-    if mountpoint -q "$MOUNT_POINT"; then
-        unmount_share_core "$share_id" "$lazy" || {
-            err "Removal aborted: unmount failed. Configuration and credentials retained."
-            return 1
-        }
-    fi
+    unmount_share_core "$share_id" "$lazy" || {
+        err "Removal aborted: unmount failed. Configuration and credentials retained."
+        return 1
+    }
     rm -f -- "$(share_config_path "$share_id")" "$(share_credentials_path "$share_id")" "$SYSTEMD_DIR/$(share_service_name "$share_id")" || {
         err "Failed to remove one or more share files."
         return 1
@@ -1127,7 +1421,7 @@ remove_share() {
     }
     log "Share '$name' removed."
     log "Mount directory retained: $MOUNT_POINT"
-}
+)
 
 # ------------------------------------------------------------
 # Interactive menu
@@ -1221,6 +1515,9 @@ PVE DSM SMB3 Share Manager
 
 Usage:
   $0                                  Interactive menu
+  $0 status --json [--probe-vms]      Local inventory, optional Linux VM agent inspection
+  $0 list --json [--check-connectivity]
+  $0 migrate-attachments --apply       Explicit legacy conversion (back up first)
   $0 shares --name NAME [options]     Configure a share and optionally change its state
   $0 add [options]                    Alias for shares
   $0 remove [SHARE] [--yes] [--lazy]  Remove a share
@@ -1241,7 +1538,7 @@ Attachment options:
   --vmid ID             Proxmox guest ID
   --type lxc|vm         Guest type
   --subdir PATH         Relative directory inside the share; '.' means share root
-  --guest-path PATH     Required for LXC; absolute path inside the container
+  --guest-path PATH     Absolute path, required for LXC and optional for VM inspection
 
 Shares/add options:
   --name NAME         Share name or UUID (alias: --share)
@@ -1265,6 +1562,11 @@ USAGE
 }
 
 dispatch() {
+    require_root || return 1
+    case "$1" in
+        list|attachments|status|help|-h|--help) ;;
+        *) initialize_directories || return 1 ;;
+    esac
     local command="${1:-}" name="" lazy=0
     shift || true
     case "$command" in
@@ -1275,7 +1577,13 @@ dispatch() {
         enable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH enable-attachment ATTACHMENT_ID"; return 2; }; enable_attachment_startup "$1" ;;
         disable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH disable-attachment ATTACHMENT_ID"; return 2; }; disable_attachment_startup "$1" ;;
         remove-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH remove-attachment ATTACHMENT_ID"; return 2; }; remove_configured_attachment "$1" ;;
-        attachments) list_attachments ;;
+        migrate-attachments) [[ $# == 1 && $1 == --apply ]] || { err "Explicit --apply required."; return 2; }; migrate_legacy_attachment_records ;;
+        attachments|status)
+            local probe_vms=0
+            if [[ $command == status && $1 == --probe-vms ]]; then probe_vms=1; shift; fi
+            (($# == 0)) || { err "Unexpected argument."; return 2; }
+            if [[ $command == attachments && $JSON_MODE == 0 ]]; then list_attachments
+            else live_inventory "$command" 0 "$probe_vms"; fi ;;
         remove) remove_share "$@" ;;
         mount)
             while (($#)); do
@@ -1307,7 +1615,7 @@ dispatch() {
                 esac
             done
             if ((JSON_MODE)); then
-                list_shares_json "$check_connectivity"
+                live_inventory list "$check_connectivity"
             else
                 ((check_connectivity == 0)) || { err "--check-connectivity requires --json."; return 2; }
                 list_shares_text
@@ -1327,9 +1635,7 @@ main() {
         if [[ "$arg" == "--json" ]]; then JSON_MODE=1; else args+=("$arg"); fi
     done
 
-    require_root || return 1
-    initialize_directories || return 1
-    migrate_legacy_attachment_records || return 1
+
 
     if ((JSON_MODE)); then
         command -v python3 >/dev/null 2>&1 || { err "python3 is required for --json."; return 1; }
@@ -1344,9 +1650,9 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
 response={"ok": status == 0, "exit_code": status, "output": output}
 try:
     payload=json.loads(output)
-    if isinstance(payload, dict) and "shares" in payload:
+    if isinstance(payload, dict) and ("shares" in payload or "attachments" in payload):
         response.pop("output", None)
-        response["shares"]=payload["shares"]
+        response.update(payload)
 except (json.JSONDecodeError, TypeError):
     pass
 print(json.dumps(response, separators=(",", ":")))
