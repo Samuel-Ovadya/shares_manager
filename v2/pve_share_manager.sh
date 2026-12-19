@@ -465,7 +465,7 @@ disable_systemd_service() {
 add_share() {
     local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0
     local do_mount=0 do_enable=0 do_unmount=0 do_disable=0
-    local config_file cred_file tmp_config tmp_cred definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
+    local config_file cred_file tmp_config tmp_cred backup_config="" backup_cred="" old_mount_point="" definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
 
     while (($#)); do
         case "$1" in
@@ -495,6 +495,7 @@ add_share() {
     local exact_count=0 name_count=0 exact_file="" name_file=""
     shopt -s nullglob
     for cfg in "$CONFIG_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
         # shellcheck source=/dev/null
         source "$cfg"
@@ -530,6 +531,7 @@ add_share() {
         # shellcheck source=/dev/null
         source "$config_file"
         share_id="${SHARE_ID:-$(basename "$config_file" .conf)}"
+        old_mount_point="${MOUNT_POINT:-}"
     elif ((!definition_requested && (do_mount || do_unmount || do_enable || do_disable))); then
         err "Share '$name' is not configured."
         return 1
@@ -578,6 +580,10 @@ add_share() {
             fi
         fi
         validate_mount_point "$mount_point" || { err "Mount point must be an absolute non-root path without newlines."; return 2; }
+        if ((existing)) && [[ -n "$old_mount_point" && "$mount_point" != "$old_mount_point" ]] && mountpoint -q "$old_mount_point"; then
+            err "Cannot change mount point while the existing share is mounted at '$old_mount_point'. Unmount it first."
+            return 1
+        fi
         [[ -n "$username" ]] || prompt_value "Enter DSM username: " username || return 2
         [[ -n "$username" && "$username" != *$'\n'* && "$username" != *$'\r'* ]] || { err "Invalid username."; return 2; }
 
@@ -592,6 +598,14 @@ add_share() {
         cred_file="$(share_credentials_path "$share_id")"
         tmp_config="$(mktemp "$CONFIG_DIR/.share.XXXXXX")" || { unset password; return 1; }
         tmp_cred="$(mktemp "$CREDENTIALS_DIR/.cred.XXXXXX")" || { rm -f "$tmp_config"; unset password; return 1; }
+        if [[ -e "$config_file" ]]; then
+            backup_config="$(mktemp "$CONFIG_DIR/.share-backup.XXXXXX")" || { rm -f "$tmp_config" "$tmp_cred"; unset password; return 1; }
+            cp -p -- "$config_file" "$backup_config" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config"; unset password; return 1; }
+        fi
+        if [[ -e "$cred_file" ]]; then
+            backup_cred="$(mktemp "$CREDENTIALS_DIR/.cred-backup.XXXXXX")" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config"; unset password; return 1; }
+            cp -p -- "$cred_file" "$backup_cred" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config" "$backup_cred"; unset password; return 1; }
+        fi
 
         {
             printf 'SHARE_ID=%q\n' "$share_id"
@@ -610,11 +624,18 @@ add_share() {
             err "Failed to secure temporary share files."
             return 1
         }
-        mv -f "$tmp_config" "$config_file" && mv -f "$tmp_cred" "$cred_file" || {
-            rm -f "$tmp_config" "$tmp_cred"
-            err "Failed to install share configuration or credentials."
+        if ! mv -f "$tmp_config" "$config_file"; then
+            rm -f "$tmp_config" "$tmp_cred" "$backup_config" "$backup_cred"
+            err "Failed to install share configuration."
             return 1
-        }
+        fi
+        if ! mv -f "$tmp_cred" "$cred_file"; then
+            if [[ -n "$backup_config" ]]; then mv -f "$backup_config" "$config_file"; else rm -f -- "$config_file"; fi
+            rm -f "$tmp_config" "$tmp_cred" "$backup_cred"
+            err "Credential installation failed; previous share configuration was restored."
+            return 1
+        fi
+        rm -f -- "$backup_config" "$backup_cred"
 
         log "Share '$name' configured (id=$share_id)."
         create_systemd_service "$share_id" || { err "Failed to create systemd service."; return 1; }
