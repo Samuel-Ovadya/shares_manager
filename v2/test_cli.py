@@ -44,7 +44,7 @@ pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ $
 qm() { pct "$@"; }
 pvesh() { echo "pvesh $*" >> calls; }
 '''
-script = source.decode().replace('open("/proc/self/mountinfo"','open("mountinfo"').replace('\nmain "$@"',mocks+'\nmain "$@"')
+script = source.decode().replace('open("/proc/self/mountinfo"','open("mountinfo"').replace('/etc/pve/local/','pve/local/').replace('/etc/pve/mapping/directory.cfg','pve/mapping/directory.cfg').replace('\nmain "$@"',mocks+'\nmain "$@"')
 failures = []
 def check(title, ok):
     print(('PASS ' if ok else 'GAP  ')+title)
@@ -66,7 +66,7 @@ case "$1" in
     exec) cat runtime ;;
     get) cat mapping ;;
     guest) cat agent ;;
-    is-enabled) [[ $UNIT ]] || exit 4; echo "$UNIT" ;;
+    is-enabled) [[ $UNIT ]] || exit 4; echo "$UNIT"; [[ $UNIT != not-found ]] || exit 4 ;;
     is-active) echo inactive; exit 3 ;;
     *) exit 1 ;;
 esac
@@ -91,6 +91,7 @@ esac
     def inventory():
         return cli('list')['shares']
     check('Empty inventory',inventory()==[])
+    check('Combined status flags accepted in either order',all(cli('status',*flags)['ok'] for flags in [('--probe-vms','--check-connectivity'),('--check-connectivity','--probe-vms')]))
     a=add('Media')
     check('Register without mounting or enabling',a['ok'] and calls.read_text().strip()=='daemon-reload')
     row=inventory()[0]
@@ -144,7 +145,7 @@ esac
     def vm(*args):
         return next(x for x in cli('status',*args)['attachments'] if x['type']=='vm')
     def mapping(target):
-        (root/'mapping').write_text(json.dumps(dict(map=[dict(node=node,path=target)])))
+        (root/'mapping').write_text(json.dumps([dict(id=tag,map=[dict(node=node,path=target)])]))
     mapping(path+'-old')
     check('Wrong VirtIO-FS mapping detected',vm()['mapping_matches'] is False)
     mapping(path)
@@ -159,6 +160,42 @@ esac
     check('Truncated guest response cannot imply absence',vm('--probe-vms')['runtime']=='unknown')
     agent(base)
     check('Manual VM unmount detected',vm('--probe-vms')['runtime']=='absent')
+    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    item=vm('--probe-vms')
+    check('Runtime inspection reports observed paths',item['observed_guest_paths']==['/files'])
+    vmfile.write_text(vmfile.read_text().replace('GUEST_PATH=/files',"GUEST_PATH=''"))
+    check('Empty registered path is discovered from exact tag',vm('--probe-vms')['runtime']=='matching' and vm('--probe-vms')['observed_guest_paths']==['/files'])
+    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag}other rw\n')
+    check('Similar tag does not match',vm('--probe-vms')['runtime']=='absent' and vm('--probe-vms')['observed_guest_paths']==[])
+    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    obj=cli('status','--probe-vms',UNIT='not-found')
+    check('Missing systemd unit is observed rather than a probe failure',all(x['service_enabled'] is False and x['unit_file_state']=='not-found' for x in obj['shares']+obj['attachments']) and not any('systemctl' in e for e in obj['errors']))
+    direct=root/'pve'/'local'/'qemu-server'
+    direct.mkdir(parents=True)
+    (direct/'102.conf').write_text(f'agent: 1\nvirtiofs2: dirid={tag},cache=auto\n\n[PENDING]\nvirtiofs3: dirid={tag}\n')
+    dirmap=root/'pve'/'mapping'
+    dirmap.mkdir(parents=True)
+    (dirmap/'directory.cfg').write_text(f'{tag}\n        map node={node},path={path}\n        description Test share\n')
+    item=vm('--probe-vms')
+    check('Direct current config and mapping exclude pending section',item['attached'] and item['observed_slot']=='2' and 'qm config' not in calls.read_text() and 'pvesh get' not in calls.read_text())
+    (dirmap/'directory.cfg').write_text('unexpected format\n')
+    check('Unrecognized direct mapping falls back to API',vm()['mapping_matches'] and 'pvesh get /cluster/mapping/dir ' in calls.read_text())
+    # Two independent attachments on the same VM must share a single read-only guest probe.
+    check('Register second VM attachment for inspection',cli('attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/second')['ok'])
+    second=next(f for f in (root/'attachments').glob('*.conf') if f not in (record,vmfile))
+    secondtag='sm'+second.stem[:12]
+    (direct/'102.conf').write_text(f'agent: 1\nvirtiofs2: dirid={tag}\nvirtiofs3: dirid={secondtag}\n')
+    (dirmap/'directory.cfg').write_text(f'{tag}\n        map node={node},path={path}\n{secondtag}\n        map node={node},path={path}\n')
+    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n4 1 0:9 / /second rw - virtiofs {secondtag} rw\n')
+    rows=[x for x in cli('status','--probe-vms')['attachments'] if x['type']=='vm']
+    check('One guest probe for two VM attachments',len(rows)==2 and all(x['runtime']=='matching' and x['mapping_matches'] for x in rows) and calls.read_text().count('qm guest exec')==1)
+    (dirmap/'directory.cfg').write_text('invalid data\n')
+    (root/'mapping').write_text(json.dumps([dict(id=t,map=[dict(node=node,path=path)]) for t in (tag,secondtag)]))
+    rows=[x for x in cli('status')['attachments'] if x['type']=='vm']
+    check('One mapping API inventory for two attachments',all(x['mapping_matches'] for x in rows) and calls.read_text().count('pvesh get')==1)
+    second.unlink()
+    (dirmap/'directory.cfg').unlink()
+    (direct/'102.conf').unlink()
     vmfile.unlink()
     other=root/'attachments'/('b'*32+'.conf')
     other.write_text('ATTACHMENT_ID='+'b'*32+'\nTYPE=vm\nVMID=102\nSHARE_ID=elsewhere\nSLOT=1\nHOST_PATH=/test\nDIRID=smtest\nATTACHED=1\n')

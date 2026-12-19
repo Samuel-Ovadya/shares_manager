@@ -304,7 +304,7 @@ def probe(*args):
         p=subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, timeout=4, text=True, errors="replace")
         if p.returncode == 0 or (args[0]=="systemctl" and p.stdout.strip() in
-                ("disabled","masked","inactive","failed","static","masked-runtime")):
+                ("disabled","masked","inactive","failed","static","masked-runtime","not-found")):
             return p.stdout.strip()
     except (OSError,subprocess.TimeoutExpired):
         pass
@@ -315,7 +315,7 @@ def service(unit):
     enabled=probe("systemctl","is-enabled",unit)
     active=probe("systemctl","is-active",unit)
     return dict(service_enabled=True if enabled=="enabled" else
-                False if enabled in ("masked","static","disabled","masked-runtime") else None,
+                False if enabled in ("masked","static","disabled","masked-runtime","not-found") else None,
                 unit_file_state=enabled, service_active=active)
 
 def mounts(text):
@@ -354,15 +354,92 @@ def inspect(table,path,identity):
     if path not in table: return "absent"
     return "matching" if table[path]==[identity] else "conflict"
 
-def mapping(tag,path):
-    raw=probe("pvesh","get","/cluster/mapping/dir/"+tag,"--output-format","json")
+@functools.lru_cache(None)
+def guest_config(ct,vmid):
+    # Read only the local guest's current config; ignore snapshot/pending sections.
+    # Unexpected syntax or unavailable files fall back to the existing PVE CLI.
+    try:
+        directory="lxc" if ct else "qemu-server"
+        with open("/etc/pve/local/"+directory+"/"+vmid+".conf",encoding="utf-8") as stream:
+            lines=[]
+            keys=set()
+            for line in stream:
+                line=line.strip()
+                if not line or line.startswith("#"): continue
+                if re.fullmatch(r"\[[^\]]+\]",line): break
+                match=re.fullmatch(r"([\w-]+):\s*(.*)",line)
+                if not match or match[1] in keys: raise ValueError()
+                keys.add(match[1])
+                lines.append(line)
+            if not lines: raise ValueError()
+        return "\n".join(lines)
+    except (OSError,UnicodeError,ValueError):
+        return probe("pct" if ct else "qm","config",vmid)
+
+def decode_mapping_row(row):
+    if isinstance(row,str):
+        fields={}
+        for part in row.split(","):
+            key,value=part.split("=",1)
+            if key in fields: raise ValueError()
+            fields[key]=value
+        row=fields
+    if not isinstance(row,dict) or not isinstance(row.get("node"),str) or not isinstance(row.get("path"),str):
+        raise ValueError()
+    return row
+
+@functools.lru_cache(None)
+def directory_mappings():
+    try:
+        result={}
+        tag=None
+        with open("/etc/pve/mapping/directory.cfg",encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip() or line.lstrip().startswith("#"): continue
+                if not line[0].isspace():
+                    tag=line.strip()
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]+",tag) or tag in result: raise ValueError()
+                    result[tag]=[]
+                else:
+                    if tag is None: raise ValueError()
+                    key,value=line.strip().split(None,1)
+                    if key=="map": result[tag].append(decode_mapping_row(value))
+                    elif key!="description": raise ValueError()
+        if any(not rows for rows in result.values()): raise ValueError()
+        return result
+    except (OSError,UnicodeError,ValueError,TypeError):
+        pass
+    # A single complete API inventory for all attachments on this node.
+    raw=probe("pvesh","get","/cluster/mapping/dir","--output-format","json")
     if raw is None: return None
     try:
-        rows=json.loads(raw)["map"]
-        rows=[dict(x.split("=",1) for x in r.split(",")) if isinstance(r,str) else r for r in rows]
-        return [r["path"] for r in rows if r["node"]==node]==[path]
+        result={}
+        data=json.loads(raw)
+        if not isinstance(data,list): raise ValueError()
+        for item in data:
+            tag=item["id"]
+            if tag in result or not isinstance(item["map"],list): raise ValueError()
+            result[tag]=[decode_mapping_row(row) for row in item["map"]]
+        return result
     except (KeyError,TypeError,ValueError):
-        errors.append("Unreadable mapping "+tag)
+        errors.append("Unreadable directory mappings")
+        return None
+
+def mapping(tag,path):
+    rows=directory_mappings()
+    if rows is None: return None
+    return [r["path"] for r in rows.get(tag,[]) if r["node"]==node]==[path]
+
+@functools.lru_cache(None)
+def vm_mount_table(vmid):
+    raw=probe("qm","guest","exec",vmid,"--timeout","3","--","/bin/cat","/proc/self/mountinfo")
+    try:
+        reply=json.loads(raw)
+        if (reply.get("exitcode")!=0 or reply.get("out-truncated") or
+                not isinstance(reply.get("out-data"),str)):
+            raise ValueError()
+        return mounts(reply["out-data"])
+    except (AttributeError,TypeError,ValueError):
         return None
 
 def guest(a):
@@ -371,9 +448,10 @@ def guest(a):
     share=shares.get(a["share_id"])
     path=posixpath.normpath(posixpath.join(share["mount_point"],a["subdir"])) if share else None
     tag=a["dirid"] or "sm"+a["id"][:12]
-    cfg=probe("pct" if ct else "qm","config",vmid)
+    cfg=guest_config(ct,vmid)
     prefix="mp" if ct else "virtiofs"
-    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None)
+    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None,
+             observed_guest_paths=None, slot_conflict=None)
     if cfg is not None and path:
         matches=[]
         conflict=False
@@ -395,18 +473,24 @@ def guest(a):
         table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
         identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
         a["runtime"]=inspect(table,a["guest_path"],identity)
-    elif not ct and vm_probe=="1" and a["guest_path"]:
-        raw=probe("qm","guest","exec",vmid,"--timeout","3","--","/bin/cat","/proc/self/mountinfo")
-        try:
-            reply=json.loads(raw)
-            if (reply.get("exitcode")!=0 or reply.get("out-truncated") or
-                    not isinstance(reply.get("out-data"),str)):
-                raise ValueError()
-            a["runtime"]=inspect(mounts(reply["out-data"]),a["guest_path"],("virtiofs",tag,"/"))
-        except (AttributeError,TypeError,ValueError):
+        if table is not None: a["observed_guest_paths"]=[a["guest_path"]] if a["runtime"]=="matching" else []
+    elif not ct and vm_probe=="1":
+        table=vm_mount_table(vmid)
+        if table is None:
             a["runtime_reason"]="Guest agent returned no usable mount table"
+        else:
+            identity=("virtiofs",tag,"/")
+            paths=sorted(path for path,entries in table.items() if
+                         any(fs=="virtiofs" and src==tag for fs,src,_ in entries))
+            a["observed_guest_paths"]=paths
+            if a["guest_path"]:
+                a["runtime"]=inspect(table,a["guest_path"],identity)
+            elif not paths:
+                a["runtime"]="absent"
+            else:
+                a["runtime"]="matching" if all(inspect(table,p,identity)=="matching" for p in paths) else "conflict"
     elif not ct:
-        a["runtime_reason"]="Use --probe-vms with a trusted guest agent and a known mount path"
+        a["runtime_reason"]="Use --probe-vms with a trusted guest agent"
     a["attached"]=a["configured"]
     if not ct and a["configured"]: a["attached"]=a["mapping_matches"]
     a.update(service("share-attachment@"+a["id"]+".service"))
@@ -1515,7 +1599,7 @@ PVE DSM SMB3 Share Manager
 
 Usage:
   $0                                  Interactive menu
-  $0 status --json [--probe-vms]      Local inventory, optional Linux VM agent inspection
+  $0 status --json [--probe-vms] [--check-connectivity]      Local inventory, optional Linux VM agent inspection
   $0 list --json [--check-connectivity]
   $0 migrate-attachments --apply       Explicit legacy conversion (back up first)
   $0 shares --name NAME [options]     Configure a share and optionally change its state
@@ -1557,7 +1641,7 @@ Safety:
   --yes               Skip the share-removal confirmation only
   --lazy              Explicitly permit a lazy unmount fallback
   --json              Return a JSON envelope for CLI operations
-  --check-connectivity  With list --json, test each share server on TCP port 445 (1s timeout)
+  --check-connectivity  With list/status --json, test each share server on TCP port 445 (1s timeout)
 USAGE
 }
 
@@ -1579,11 +1663,17 @@ dispatch() {
         remove-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH remove-attachment ATTACHMENT_ID"; return 2; }; remove_configured_attachment "$1" ;;
         migrate-attachments) [[ $# == 1 && $1 == --apply ]] || { err "Explicit --apply required."; return 2; }; migrate_legacy_attachment_records ;;
         attachments|status)
-            local probe_vms=0
-            if [[ $command == status && $1 == --probe-vms ]]; then probe_vms=1; shift; fi
-            (($# == 0)) || { err "Unexpected argument."; return 2; }
+            local probe_vms=0 check_connectivity=0
+            while (($#)); do
+                case "$command:$1" in
+                    status:--probe-vms) probe_vms=1 ;;
+                    status:--check-connectivity) check_connectivity=1 ;;
+                    *) err "Unexpected argument."; return 2 ;;
+                esac
+                shift
+            done
             if [[ $command == attachments && $JSON_MODE == 0 ]]; then list_attachments
-            else live_inventory "$command" 0 "$probe_vms"; fi ;;
+            else live_inventory "$command" "$check_connectivity" "$probe_vms"; fi ;;
         remove) remove_share "$@" ;;
         mount)
             while (($#)); do
