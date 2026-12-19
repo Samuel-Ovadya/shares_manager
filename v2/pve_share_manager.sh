@@ -12,6 +12,7 @@ CONFIG_DIR="/etc/share_manager/shares"
 CREDENTIALS_DIR="/etc/share_manager/credentials"
 ATTACHMENTS_DIR="/etc/pve/share-manager/attachments"
 SYSTEMD_DIR="/etc/systemd/system"
+LOCK_DIR="/run/lock/share-manager"
 MOUNT_BASE="/mnt/nas"
 SCRIPT_PATH="$(readlink -f "$0")"
 JSON_MODE=0
@@ -36,6 +37,7 @@ initialize_directories() {
     install -d -o root -g root -m 755 "$MOUNT_BASE"
     # /etc/pve is pmxcfs: create directories without chmod/chown.
     mkdir -p "$ATTACHMENTS_DIR"
+    install -d -o root -g root -m 700 "$LOCK_DIR"
 }
 
 install_dependencies() {
@@ -686,6 +688,19 @@ new_attachment_id() {
     new_share_id
 }
 
+acquire_attachment_lock() {
+    local fd_var="$1" fd
+    exec {fd}>"$LOCK_DIR/attachments.lock" || { err "Could not open attachment operation lock."; return 1; }
+    flock -x "$fd" || { eval "exec $fd>&-"; err "Could not acquire attachment operation lock."; return 1; }
+    eval "$fd_var=$fd"
+}
+
+release_attachment_lock() {
+    local fd="$1"
+    flock -u "$fd" 2>/dev/null || true
+    eval "exec $fd>&-"
+}
+
 validate_vmid() {
     [[ "${1:-}" =~ ^[1-9][0-9]{0,8}$ ]] || {
         err "Invalid VMID. Use a positive numeric Proxmox guest ID."
@@ -772,7 +787,9 @@ save_attachment() {
 }
 
 migrate_legacy_attachment_records() {
-    local cfg old_file id
+    local lock_fd cfg old_file id
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SLOT GUEST_PATH DIRID TAG HOST_PATH
@@ -795,6 +812,9 @@ migrate_legacy_attachment_records() {
 }
 
 configure_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
     while (($#)); do
         case "$1" in
@@ -829,6 +849,7 @@ configure_attachment() {
     # from the same share to be configured for one guest.
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
         source "$cfg" || continue
         if [[ "${TYPE:-}" == "$type" && "${VMID:-}" == "$vmid" && "${SHARE_ID:-}" == "$target_share_id" && "${SUBDIR:-}" == "$subdir" && "${GUEST_PATH:-}" == "$guest_path" ]]; then
@@ -847,6 +868,9 @@ configure_attachment() {
 }
 
 attach_configured_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
@@ -917,6 +941,9 @@ attach_configured_attachment() {
 }
 
 detach_configured_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local id="$1" guest_config="" current="" current_value="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
     [[ "${ATTACHED:-0}" == 1 ]] || { log "Attachment '$id' is already detached."; return 0; }
@@ -933,9 +960,18 @@ detach_configured_attachment() {
     else
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "Could not read VM $saved_vmid configuration."; return 1; }
         current="$(grep -E "^virtiofs${saved_slot}:" <<< "$guest_config" || true)"
-        [[ -n "$current" && "$current" == *"dirid=$saved_dirid"* ]] || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
-        qm set "$saved_vmid" --delete "virtiofs$saved_slot" || { err "Failed to remove VM VirtIO-FS slot virtiofs$saved_slot."; return 1; }
-        pvesh delete "/cluster/mapping/dir/$saved_dirid" || { err "Device detached, but directory mapping '$saved_dirid' could not be removed."; return 1; }
+        if [[ -n "$current" ]]; then
+            [[ "$current" == *"dirid=$saved_dirid"* ]] || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
+            qm set "$saved_vmid" --delete "virtiofs$saved_slot" || { err "Failed to remove VM VirtIO-FS slot virtiofs$saved_slot."; return 1; }
+        else
+            log "VM VirtIO-FS device is already absent; reconciling attachment state and mapping."
+        fi
+        if [[ -n "$saved_dirid" ]]; then
+            pvesh delete "/cluster/mapping/dir/$saved_dirid" || {
+                err "VirtIO-FS device is absent, but directory mapping '$saved_dirid' could not be removed. Retry detach after fixing the mapping."
+                return 1
+            }
+        fi
     fi
     ATTACHMENT_ID="$saved_id" TYPE="$saved_type" VMID="$saved_vmid" SLOT="" DIRID="" TAG="" HOST_PATH="" ATTACHED=0
     save_attachment || { err "Guest device was detached, but attachment state could not be saved. Reconcile the record manually."; return 1; }
@@ -1007,6 +1043,7 @@ list_attachments() {
     local cfg ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG found=0
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
         source "$cfg" || continue
         found=1
