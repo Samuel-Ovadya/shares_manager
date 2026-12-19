@@ -12,6 +12,7 @@ CONFIG_DIR="/etc/share_manager/shares"
 CREDENTIALS_DIR="/etc/share_manager/credentials"
 ATTACHMENTS_DIR="/etc/pve/share-manager/attachments"
 SYSTEMD_DIR="/etc/systemd/system"
+LOCK_DIR="/run/lock/share-manager"
 MOUNT_BASE="/mnt/nas"
 SCRIPT_PATH="$(readlink -f "$0")"
 JSON_MODE=0
@@ -36,6 +37,7 @@ initialize_directories() {
     install -d -o root -g root -m 755 "$MOUNT_BASE"
     # /etc/pve is pmxcfs: create directories without chmod/chown.
     mkdir -p "$ATTACHMENTS_DIR"
+    install -d -o root -g root -m 700 "$LOCK_DIR"
 }
 
 install_dependencies() {
@@ -465,7 +467,7 @@ disable_systemd_service() {
 add_share() {
     local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0
     local do_mount=0 do_enable=0 do_unmount=0 do_disable=0
-    local config_file cred_file tmp_config tmp_cred definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
+    local config_file cred_file tmp_config tmp_cred backup_config="" backup_cred="" old_mount_point="" definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
 
     while (($#)); do
         case "$1" in
@@ -495,6 +497,7 @@ add_share() {
     local exact_count=0 name_count=0 exact_file="" name_file=""
     shopt -s nullglob
     for cfg in "$CONFIG_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
         # shellcheck source=/dev/null
         source "$cfg"
@@ -530,6 +533,7 @@ add_share() {
         # shellcheck source=/dev/null
         source "$config_file"
         share_id="${SHARE_ID:-$(basename "$config_file" .conf)}"
+        old_mount_point="${MOUNT_POINT:-}"
     elif ((!definition_requested && (do_mount || do_unmount || do_enable || do_disable))); then
         err "Share '$name' is not configured."
         return 1
@@ -578,6 +582,10 @@ add_share() {
             fi
         fi
         validate_mount_point "$mount_point" || { err "Mount point must be an absolute non-root path without newlines."; return 2; }
+        if ((existing)) && [[ -n "$old_mount_point" && "$mount_point" != "$old_mount_point" ]] && mountpoint -q "$old_mount_point"; then
+            err "Cannot change mount point while the existing share is mounted at '$old_mount_point'. Unmount it first."
+            return 1
+        fi
         [[ -n "$username" ]] || prompt_value "Enter DSM username: " username || return 2
         [[ -n "$username" && "$username" != *$'\n'* && "$username" != *$'\r'* ]] || { err "Invalid username."; return 2; }
 
@@ -592,6 +600,14 @@ add_share() {
         cred_file="$(share_credentials_path "$share_id")"
         tmp_config="$(mktemp "$CONFIG_DIR/.share.XXXXXX")" || { unset password; return 1; }
         tmp_cred="$(mktemp "$CREDENTIALS_DIR/.cred.XXXXXX")" || { rm -f "$tmp_config"; unset password; return 1; }
+        if [[ -e "$config_file" ]]; then
+            backup_config="$(mktemp "$CONFIG_DIR/.share-backup.XXXXXX")" || { rm -f "$tmp_config" "$tmp_cred"; unset password; return 1; }
+            cp -p -- "$config_file" "$backup_config" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config"; unset password; return 1; }
+        fi
+        if [[ -e "$cred_file" ]]; then
+            backup_cred="$(mktemp "$CREDENTIALS_DIR/.cred-backup.XXXXXX")" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config"; unset password; return 1; }
+            cp -p -- "$cred_file" "$backup_cred" || { rm -f "$tmp_config" "$tmp_cred" "$backup_config" "$backup_cred"; unset password; return 1; }
+        fi
 
         {
             printf 'SHARE_ID=%q\n' "$share_id"
@@ -610,11 +626,18 @@ add_share() {
             err "Failed to secure temporary share files."
             return 1
         }
-        mv -f "$tmp_config" "$config_file" && mv -f "$tmp_cred" "$cred_file" || {
-            rm -f "$tmp_config" "$tmp_cred"
-            err "Failed to install share configuration or credentials."
+        if ! mv -f "$tmp_config" "$config_file"; then
+            rm -f "$tmp_config" "$tmp_cred" "$backup_config" "$backup_cred"
+            err "Failed to install share configuration."
             return 1
-        }
+        fi
+        if ! mv -f "$tmp_cred" "$cred_file"; then
+            if [[ -n "$backup_config" ]]; then mv -f "$backup_config" "$config_file"; else rm -f -- "$config_file"; fi
+            rm -f "$tmp_config" "$tmp_cred" "$backup_cred"
+            err "Credential installation failed; previous share configuration was restored."
+            return 1
+        fi
+        rm -f -- "$backup_config" "$backup_cred"
 
         log "Share '$name' configured (id=$share_id)."
         create_systemd_service "$share_id" || { err "Failed to create systemd service."; return 1; }
@@ -663,6 +686,19 @@ attachment_service_name() {
 
 new_attachment_id() {
     new_share_id
+}
+
+acquire_attachment_lock() {
+    local fd_var="$1" fd
+    exec {fd}>"$LOCK_DIR/attachments.lock" || { err "Could not open attachment operation lock."; return 1; }
+    flock -x "$fd" || { eval "exec $fd>&-"; err "Could not acquire attachment operation lock."; return 1; }
+    eval "$fd_var=$fd"
+}
+
+release_attachment_lock() {
+    local fd="$1"
+    flock -u "$fd" 2>/dev/null || true
+    eval "exec $fd>&-"
 }
 
 validate_vmid() {
@@ -751,7 +787,9 @@ save_attachment() {
 }
 
 migrate_legacy_attachment_records() {
-    local cfg old_file id
+    local lock_fd cfg old_file id
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SLOT GUEST_PATH DIRID TAG HOST_PATH
@@ -774,6 +812,9 @@ migrate_legacy_attachment_records() {
 }
 
 configure_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
     while (($#)); do
         case "$1" in
@@ -808,6 +849,7 @@ configure_attachment() {
     # from the same share to be configured for one guest.
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
         source "$cfg" || continue
         if [[ "${TYPE:-}" == "$type" && "${VMID:-}" == "$vmid" && "${SHARE_ID:-}" == "$target_share_id" && "${SUBDIR:-}" == "$subdir" && "${GUEST_PATH:-}" == "$guest_path" ]]; then
@@ -826,6 +868,9 @@ configure_attachment() {
 }
 
 attach_configured_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
@@ -855,6 +900,13 @@ attach_configured_attachment() {
             err "This host path already appears in LXC $saved_vmid configuration; refusing to create a duplicate."
             return 1
         fi
+        while IFS= read -r current; do
+            current_value="${current#*: }"
+            if [[ ",$current_value," == *",mp=$saved_guest_path,"* ]]; then
+                err "Guest path '$saved_guest_path' is already used by another LXC mount in guest $saved_vmid."
+                return 1
+            fi
+        done < <(grep -E '^mp[0-9]+:' <<< "$guest_config" || true)
     else
         command -v pvesh >/dev/null 2>&1 && command -v qm >/dev/null 2>&1 || { err "pvesh and qm are required for VM VirtIO-FS attachments."; return 1; }
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "VM $saved_vmid does not exist or its configuration cannot be read."; return 1; }
@@ -896,6 +948,9 @@ attach_configured_attachment() {
 }
 
 detach_configured_attachment() {
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
+    trap 'release_attachment_lock "$lock_fd"' RETURN
     local id="$1" guest_config="" current="" current_value="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
     [[ "${ATTACHED:-0}" == 1 ]] || { log "Attachment '$id' is already detached."; return 0; }
@@ -912,9 +967,18 @@ detach_configured_attachment() {
     else
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "Could not read VM $saved_vmid configuration."; return 1; }
         current="$(grep -E "^virtiofs${saved_slot}:" <<< "$guest_config" || true)"
-        [[ -n "$current" && "$current" == *"dirid=$saved_dirid"* ]] || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
-        qm set "$saved_vmid" --delete "virtiofs$saved_slot" || { err "Failed to remove VM VirtIO-FS slot virtiofs$saved_slot."; return 1; }
-        pvesh delete "/cluster/mapping/dir/$saved_dirid" || { err "Device detached, but directory mapping '$saved_dirid' could not be removed."; return 1; }
+        if [[ -n "$current" ]]; then
+            [[ "$current" == *"dirid=$saved_dirid"* ]] || { err "VM VirtIO-FS slot virtiofs$saved_slot no longer matches this attachment."; return 1; }
+            qm set "$saved_vmid" --delete "virtiofs$saved_slot" || { err "Failed to remove VM VirtIO-FS slot virtiofs$saved_slot."; return 1; }
+        else
+            log "VM VirtIO-FS device is already absent; reconciling attachment state and mapping."
+        fi
+        if [[ -n "$saved_dirid" ]]; then
+            pvesh delete "/cluster/mapping/dir/$saved_dirid" || {
+                err "VirtIO-FS device is absent, but directory mapping '$saved_dirid' could not be removed. Retry detach after fixing the mapping."
+                return 1
+            }
+        fi
     fi
     ATTACHMENT_ID="$saved_id" TYPE="$saved_type" VMID="$saved_vmid" SLOT="" DIRID="" TAG="" HOST_PATH="" ATTACHED=0
     save_attachment || { err "Guest device was detached, but attachment state could not be saved. Reconcile the record manually."; return 1; }
@@ -986,6 +1050,7 @@ list_attachments() {
     local cfg ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG found=0
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
+        [[ -f "$cfg" && ! -L "$cfg" ]] || continue
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
         source "$cfg" || continue
         found=1
