@@ -998,14 +998,8 @@ new_attachment_id() {
 acquire_attachment_lock() {
     local fd_var="$1" fd
     exec {fd}>"$LOCK_DIR/attachments.lock" || { err "Could not open attachment operation lock."; return 1; }
-    flock -w 30 -x "$fd" || { eval "exec $fd>&-"; err "Could not acquire attachment operation lock."; return 1; }
-    eval "$fd_var=$fd"
-}
-
-release_attachment_lock() {
-    local fd="$1"
-    flock -u "$fd" 2>/dev/null || true
-    eval "exec $fd>&-"
+    flock -w 30 -x "$fd" || { exec {fd}>&-; err "Could not acquire attachment operation lock."; return 1; }
+    printf -v "$fd_var" "%s" "$fd"
 }
 
 validate_vmid() {
@@ -1097,10 +1091,10 @@ save_attachment() {
     fi
 }
 
-migrate_legacy_attachment_records() {
+migrate_legacy_attachment_records() (
     local lock_fd cfg old_file id
     acquire_attachment_lock lock_fd || return 1
-    trap 'release_attachment_lock "$lock_fd"' RETURN
+    # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     shopt -s nullglob
     for cfg in "$ATTACHMENTS_DIR"/*.conf; do
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SLOT GUEST_PATH DIRID TAG HOST_PATH
@@ -1129,7 +1123,7 @@ migrate_legacy_attachment_records() {
         log "Migrated legacy attachment to ID $id."
     done
     shopt -u nullglob
-}
+)
 
 configure_attachment() (
     local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
@@ -1218,10 +1212,10 @@ if isinstance(row,str): row=dict(x.split("=",1) for x in row.split(","))
 sys.exit(0 if row["node"]==sys.argv[1] and row["path"]==sys.argv[2] else 1)' "$node" "$path"
 }
 
-attach_configured_attachment() {
+attach_configured_attachment() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
-    trap 'release_attachment_lock "$lock_fd"' RETURN
+    # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
@@ -1309,12 +1303,12 @@ attach_configured_attachment() {
     }
     log "Attachment '$id' attached to $saved_type guest $saved_vmid (slot=$slot, host-path=$host_path)."
     [[ "$saved_type" != vm ]] || log "Inside the VM, mount VirtIO-FS with: mount -t virtiofs $TAG /your/mount-point"
-}
+)
 
-detach_configured_attachment() {
+detach_configured_attachment() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
-    trap 'release_attachment_lock "$lock_fd"' RETURN
+    # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     local id="$1" guest_config="" current="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
     if [[ ${ATTACHED:-0} != 1 ]]; then
@@ -1370,7 +1364,7 @@ detach_configured_attachment() {
     ATTACHMENT_ID="$saved_id" TYPE="$saved_type" VMID="$saved_vmid" SLOT="" DIRID="" TAG="" HOST_PATH="" ATTACHED=0
     save_attachment || { err "Guest device was detached, but attachment state could not be saved. Reconcile the record manually."; return 1; }
     log "Attachment '$id' detached from $saved_type guest $saved_vmid. Configuration retained."
-}
+)
 
 create_attachment_service() {
     local id="$1" service_file tmp_service share_id

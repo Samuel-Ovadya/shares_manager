@@ -136,6 +136,20 @@ esac
     check('Recheck detached record before reporting success',not cli('detach',aid)['ok'] or 'pct config' in calls.read_text())
     guest.write_text('')
     check('Successful command with unchanged attach target fails',not cli('attach',aid,MP='0')['ok'])
+    # Exercise the nested detach -> disable -> remove call chain. A leaked
+    # RETURN trap previously closed stdout after the inner function returned.
+    cleanup_opts=['attachment','--share',sid,'--type','lxc','--vmid','104','--guest-path','/cleanup']
+    check('Register cleanup test attachment',cli(*cleanup_opts)['ok'])
+    cleanup_record=next(f for f in (root/'attachments').glob('*.conf') if f!=record)
+    cleanup_id=cleanup_record.stem
+    cleanup_unit=root/'system'/f'share-attachment@{cleanup_id}.service'
+    cleanup_unit.touch()
+    check('Attach cleanup test guest',cli('attach',cleanup_id,MP='0',APPLY='1')['ok'])
+    result=cli('disable-attachment',cleanup_id,APPLY='1')
+    check('Disable attachment preserves stdout and reports success',result['ok'] and 'Startup disabled' in result.get('output','') and 'ATTACHED=0' in cleanup_record.read_text())
+    result=cli('remove-attachment',cleanup_id)
+    check('Remove attachment preserves stdout and confirms deletion',result['ok'] and 'configuration removed' in result.get('output','') and not cleanup_record.exists() and not cleanup_unit.exists())
+    guest.write_text('')
     vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/files']
     check('Register VM guest path',cli(*vmopts)['ok'])
     vmfile=next(f for f in (root/'attachments').glob('*.conf') if f!=record)
