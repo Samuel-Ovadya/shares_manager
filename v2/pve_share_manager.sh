@@ -900,6 +900,13 @@ attach_configured_attachment() {
             err "This host path already appears in LXC $saved_vmid configuration; refusing to create a duplicate."
             return 1
         fi
+        while IFS= read -r current; do
+            current_value="${current#*: }"
+            if [[ ",$current_value," == *",mp=$saved_guest_path,"* ]]; then
+                err "Guest path '$saved_guest_path' is already used by another LXC mount in guest $saved_vmid."
+                return 1
+            fi
+        done < <(grep -E '^mp[0-9]+:' <<< "$guest_config" || true)
     else
         command -v pvesh >/dev/null 2>&1 && command -v qm >/dev/null 2>&1 || { err "pvesh and qm are required for VM VirtIO-FS attachments."; return 1; }
         guest_config="$(qm config "$saved_vmid" 2>/dev/null)" || { err "VM $saved_vmid does not exist or its configuration cannot be read."; return 1; }
