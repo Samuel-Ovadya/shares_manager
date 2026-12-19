@@ -1,0 +1,211 @@
+"""Run with python3 test_cli.py v2/pve_share_manager.sh as an unprivileged Linux user."""
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+source = Path(sys.argv[1]).read_bytes()
+if os.geteuid()==0:
+    sys.exit("Run unprivileged with a trusted copy of the script")
+subprocess.run(['bash','-n',sys.argv[1]],check=True)
+mocks = r'''
+CONFIG_DIR=$PWD/shares
+CREDENTIALS_DIR=$PWD/creds
+ATTACHMENTS_DIR=$PWD/attachments
+SYSTEMD_DIR=$PWD/system
+LOCK_DIR=$PWD/locks
+MOUNT_BASE=$PWD/mnt
+require_root() { :; }
+if [[ $BARRIER == 1 ]]; then
+        touch "ready.$$"
+        for ((i=0;i<150;i++)); do
+            local -a peers=(ready.*)
+            (( ${#peers[@]} >= 2 )) && break
+            sleep 0.02
+        done
+    fi
+
+initialize_directories() { :; }
+install_dependencies() { :; }
+systemctl() {
+    echo "$*" >> calls
+    case "$1" in
+        is-active) return 3 ;;
+        is-enabled) [[ $BUS_DOWN ]] || echo disabled; return 1 ;;
+        daemon-reload) return "${RELOAD:-0}" ;;
+    esac
+}
+mountpoint() { return "${MP:-32}"; }
+mount() { return 1; }
+umount() { echo umount >> calls; return 1; }
+fuser() { return 1; }
+findmnt() { if [[ $* == *FSTYPE ]]; then echo cifs; else echo //nas/Media; fi; }
+pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ ${SET:-0} == 0 && ${APPLY:-0} == 1 ]]; then
+    if [[ $3 == --delete ]]; then : > guest; else echo "${3#--}: $4" > guest; fi
+    else return "${SET:-0}"; fi; }
+qm() { pct "$@"; }
+pvesh() { echo "pvesh $*" >> calls; }
+'''
+script = source.decode().replace('open("/proc/self/mountinfo"','open("mountinfo"').replace('\nmain "$@"',mocks+'\nmain "$@"')
+failures = []
+def check(title, ok):
+    print(('PASS ' if ok else 'GAP  ')+title)
+    if not ok:
+        failures.append(title)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    for d in 'shares creds attachments system locks mnt'.split():
+        (root/d).mkdir()
+    (root/'cli').write_text(script)
+    (root/'mountinfo').write_text('1 0 0:1 / / rw - ext4 /dev/root rw\n')
+    for tool in ['pct','qm','systemctl','pvesh']:
+        f=root/tool
+        f.write_text("""#!/bin/bash
+echo "${0##*/} $*" >> calls
+case "$1" in
+    config) cat guest ;;
+    exec) cat runtime ;;
+    get) cat mapping ;;
+    guest) cat agent ;;
+    is-enabled) [[ $UNIT ]] || exit 4; echo "$UNIT" ;;
+    is-active) echo inactive; exit 3 ;;
+    *) exit 1 ;;
+esac
+""")
+        f.chmod(0o700)
+    guest = root/'guest'
+    guest.touch()
+    calls = root/'calls'
+    def cli(*args, **env):
+        calls.write_text('')
+        result = subprocess.run(['bash','cli','--json',*args],cwd=root,
+            env=dict(PATH=str(root)+':/usr/bin:/bin',TMPDIR=tmp,LC_ALL='C',**env),
+            input='fake-test-value\n',text=True,capture_output=True,timeout=6)
+        try:
+            obj=json.loads(result.stdout)
+        except ValueError:
+            return dict(raw=result.stdout,code=result.returncode)
+        assert obj['exit_code']==result.returncode, result
+        return obj
+    def add(name, host='nas', *args, **env):
+        return cli('shares','--name',name,'--dsm-ip',host,'--username','audit','--password-stdin',*args,**env)
+    def inventory():
+        return cli('list')['shares']
+    check('Empty inventory',inventory()==[])
+    a=add('Media')
+    check('Register without mounting or enabling',a['ok'] and calls.read_text().strip()=='daemon-reload')
+    row=inventory()[0]
+    sid=row['id']
+    path=row['mount_point']
+    check('Credentials private and absent from output',(root/'creds'/sid).stat().st_mode & 0o777 == 0o600 and 'fake-test-value' not in str((a,row)))
+    check('Unavailable systemd represented as unknown',row['service_enabled'] is None)
+    (root/'mountinfo').write_text(f'22 1 0:44 / {path} rw - ext4 /dev/local rw\n')
+    check('Foreign filesystem never reported as expected share',inventory()[0]['mounted'] is not True)
+    (root/'mountinfo').write_text('')
+    check('Inspection failure cannot confirm unmounted',not cli('unmount',sid,MP='1')['ok'])
+    check('Busy noninteractive unmount fails safely',not cli('unmount',sid,MP='0')['ok'] and calls.read_text().strip()=='umount')
+    opts=['attachment','--share',sid,'--type','lxc','--vmid','101','--guest-path','/data']
+    check('Reject parent traversal',not cli(*opts,'--subdir','../outside')['ok'])
+    check('Register attachment without guest mutation',cli(*opts)['ok'] and not calls.read_text())
+    record=next((root/'attachments').glob('*.conf'))
+    aid=record.stem
+    check('Reject identical registration',not cli(*opts)['ok'])
+    check('Prevent referenced share removal',not cli('remove',sid,'--yes')['ok'])
+    check('Attach to free slot',cli('attach',aid,MP='0',APPLY='1')['ok'] and 'pct set 101 --mp0 ' in calls.read_text())
+    base='1 0 0:1 / / rw - ext4 /dev/root rw\n'
+    (root/'mountinfo').write_text(base+f'2 1 0:4 / {path} rw - cifs //nas/Media rw\n')
+    (root/'runtime').write_text(base+'2 1 0:4 / /data rw - cifs //nas/Media rw\n')
+    observed=cli('status',UNIT='enabled')
+    check('Exact host and guest identity',observed['shares'][0]['mounted'] and observed['attachments'][0]['runtime']=='matching')
+    (root/'runtime').write_text(base)
+    observed=cli('status',UNIT='disabled')
+    check('Manual unmount and disabled startup remain visible',observed['attachments'][0]['runtime']=='absent' and observed['attachments'][0]['configured'] and observed['shares'][0]['service_enabled'] is False)
+    (root/'runtime').unlink()
+    guest.write_text('')
+    data=cli('attachments')
+    check('Structured attachment inventory',isinstance(data.get('attachments'),list))
+    check('Empty guest config overrides recorded attachment',data['attachments'][0]['configured'] is False and data['attachments'][0]['runtime']=='unknown' and 'pct config' in calls.read_text())
+    guest.write_text(f'mp0: {path}-other,mp=/data2\n')
+    check('Reject prefix-only LXC identity',not cli('attach',aid,MP='0')['ok'])
+    check('Refuse mismatched LXC detach',not cli('detach',aid)['ok'] and 'pct set' not in calls.read_text())
+    guest.write_text(f'mp0: {path},mp=/data\n')
+    check('Failed guest edit retains attachment',not cli('detach',aid,SET='1')['ok'] and 'ATTACHED=1' in record.read_text())
+    check('Detect unchanged guest after successful command',not cli('detach',aid)['ok'])
+    check('Verified detach',cli('detach',aid,APPLY='1')['ok'] and 'ATTACHED=0' in record.read_text())
+    guest.write_text(f'mp0: {path},mp=/data\\n')
+    check('Recheck detached record before reporting success',not cli('detach',aid)['ok'] or 'pct config' in calls.read_text())
+    guest.write_text('')
+    check('Successful command with unchanged attach target fails',not cli('attach',aid,MP='0')['ok'])
+    vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/files']
+    check('Register VM guest path',cli(*vmopts)['ok'])
+    vmfile=next(f for f in (root/'attachments').glob('*.conf') if f!=record)
+    tag='sm'+vmfile.stem[:12]
+    guest.write_text(f'virtiofs2: dirid={tag},cache=auto\n')
+    node=cli('status')['node']
+    def vm(*args):
+        return next(x for x in cli('status',*args)['attachments'] if x['type']=='vm')
+    def mapping(target):
+        (root/'mapping').write_text(json.dumps(dict(map=[dict(node=node,path=target)])))
+    mapping(path+'-old')
+    check('Wrong VirtIO-FS mapping detected',vm()['mapping_matches'] is False)
+    mapping(path)
+    item=vm()
+    check('VM agent opt-in and observed slot',item['attached'] and item['observed_slot']=='2' and 'qm guest exec' not in calls.read_text())
+    check('Unavailable agent leaves runtime unknown',vm('--probe-vms')['runtime']=='unknown')
+    def agent(table, truncated=False):
+        (root/'agent').write_text(json.dumps({'exitcode':0,'out-data':table,'out-truncated':truncated}))
+    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    check('VM runtime verified by exact tag and path',vm('--probe-vms')['runtime']=='matching')
+    agent(base, True)
+    check('Truncated guest response cannot imply absence',vm('--probe-vms')['runtime']=='unknown')
+    agent(base)
+    check('Manual VM unmount detected',vm('--probe-vms')['runtime']=='absent')
+    vmfile.unlink()
+    other=root/'attachments'/('b'*32+'.conf')
+    other.write_text('ATTACHMENT_ID='+'b'*32+'\nTYPE=vm\nVMID=102\nSHARE_ID=elsewhere\nSLOT=1\nHOST_PATH=/test\nDIRID=smtest\nATTACHED=1\n')
+    guest.write_text('virtiofs1: dirid=smtest2,cache=auto\n')
+    check('Preserve unrelated VM device with longer mapping ID',not cli('detach',other.stem)['ok'] and 'pct set' not in calls.read_text())
+    cli('remove',sid,'--yes')
+    other.write_text(other.read_text().replace('elsewhere','different'))
+    record.unlink()
+    check('Unknown unit policy blocks removal',not cli('remove',sid,'--yes',BUS_DOWN='1')['ok'] and (root/'shares'/(sid+'.conf')).exists())
+    check('Remove selected share',cli('remove',sid,'--yes')['ok'] and not (root/'shares'/(sid+'.conf')).exists())
+    check('Share removal checks correct service with unrelated attachment',f'is-active --quiet share-manager@{sid}.service' in calls.read_text())
+    add('Media')
+    sid=inventory()[0]['id']
+    add(sid,'nas','--overwrite')
+    check('UUID overwrite retains SMB name',inventory()[0]['name']=='Media')
+    add('Docs')
+    add('Docs','nas2')
+    check('Reject ambiguous display names','ambiguous' in cli('unmount','Docs')['output'])
+    check('Failed unit installation leaves no unreported registration',not add('Partial',RELOAD='1')['ok'] and all(s['name']!='Partial' for s in inventory()))
+    race_env=dict(PATH=str(root)+':/usr/bin:/bin',TMPDIR=tmp,LC_ALL='C',BARRIER='1')
+    workers=[subprocess.Popen(['bash','cli','shares','--name','Race','--dsm-ip','nas','--username','audit','--password-stdin'],cwd=root,env=race_env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(2)]
+    for w in workers:
+        w.stdin.write('fake-test-value\n')
+        w.stdin.flush()
+    for w in workers:
+        w.communicate(timeout=8)
+    assert all(w.returncode in (0,1) for w in workers)
+    assert len(list(root.glob('ready.*')))==2
+    check('Concurrent registration creates one logical share',sum(x['name']=='Race' for x in inventory())==1)
+    spaced=str(root/'mnt'/'with spaces')
+    check('Escaped fields round trip',add('Spaces','nas','--mount-point',spaced)['ok'] and any(x['mount_point']==spaced for x in inventory()))
+    check('Shared mount target rejected',not add('Duplicate','nas','--mount-point',spaced)['ok'])
+    legacy=root/'attachments'/'legacy.conf'
+    selected=next(x for x in inventory() if x['id']==sid)
+    legacy.write_text(f"TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH={selected['mount_point']}/dir\nSHARE_ID={sid}\nGUEST_PATH=/files\n")
+    check('Migration requires explicit apply',not cli('migrate-attachments')['ok'] and legacy.exists())
+    check('Explicit migration preserves subdirectory',cli('migrate-attachments','--apply')['ok'] and not legacy.exists() and any(a['subdir']=='dir' for a in cli('status')['attachments']))
+    (root/'shares'/'zz.conf').write_text('SHARE_ID=zz\nSHARE_NAME=Last\nUSERNAME=test\nDSM_IP=nas\nMOUNT_POINT=/mnt/last\n')
+    (root/'shares'/'broken.conf').write_text('SHARE_ID=broken\n')
+    (root/'shares'/'invalid.conf').write_text("touch rejected\n")
+    obj=cli('list')
+    check('Invalid file reported without execution',not (root/'rejected').exists() and any('invalid.conf' in e for e in obj['errors']))
+    check('Incomplete record cannot borrow another share identity',not any(x['id']=='broken' and x.get('mount_point') for x in obj.get('shares',[])))
+    legacy=root/'attachments'/'old.conf'
+    legacy.write_text('TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH=/test\nSHARE_ID=old\nGUEST_PATH=/files\n')
+    obj=cli('status')
+    check('List leaves legacy data untouched',legacy.exists())
+    check('Single JSON document with legacy records','raw' not in obj)
+print(len(failures),'gaps')
+sys.exit(bool(failures))
