@@ -13,7 +13,28 @@ The harness replaces command boundaries and configuration paths in a temporary c
 
 ## Cluster CLI foundation validation
 
-On December 20, 2026, the Bash syntax check and the expanded isolated Python harness completed with 80 PASS and zero gaps. The older live validation record below applies to the stated earlier SHA only. No live cluster or single-node PVE test was run for the new cluster CLI foundation. In particular, ownership, migration and locking semantics must still be validated on real nodes.
+On December 20, 2026, the Bash syntax check and expanded isolated Python harness completed with 80 PASS and zero gaps.
+
+The following standalone live tests were subsequently run by the administrator on a checked SHA-256 revision:
+
+```
+7df03ad88f9f9a2f4eef20d857770852f1f4c73689c6e2cbe97fa263efa6aaaa
+```
+
+| Live test | Result |
+|---|---|
+| Download integrity and syntax | SHA-256 matched; Bash syntax passed |
+| Existing installation and upgrade | Replaced executable at existing service path with backup; CLI status continued to work |
+| Standalone PVE inventory and ownership | Local owner resolved without Corosync; actual host CIFS identity, NAS connectivity, existing VM mapping and guest runtime remained matching |
+| Explicit share registration | Supplied ID and structured resource identity preserved; registered without mounting or enabling |
+| Independent host mounting | Mount without CT/VM attachments verified; normal unmount and registration removal succeeded |
+| Explicit attachment registration | Supplied ID and structured resource identity preserved on disposable stopped diskless VM; local ownership and registered-but-detached state verified |
+| VM device lifecycle | VirtIO-FS device and mapping verified; detach retained definition, then definition removed and test VM destroyed |
+| Local core locking | An explicitly held infrastructure lock blocked an independent mount operation; after release, the existing mount was verified and the command returned success without remounting |
+| Preservation of existing workloads | Pre-existing share remained mounted and enabled; existing VM mount remained matching |
+| Partial observations | Another detached VM definition returned unknown guest runtime and one unavailable guest-agent probe warning; overall inventory completed successfully. That unrelated definition was left untouched. |
+
+All planned standalone live checks for this slice passed. Results are based on administrator-provided terminal output rather than independent access to the node. Remote ownership rejection was tested in the isolated harness only, not on a real second node. Migration, HA, cross-node locking, reboot ordering and distributed configuration remain unvalidated. The earlier live validation record below applies to the stated earlier SHA.
 
 ## Live validation record
 
