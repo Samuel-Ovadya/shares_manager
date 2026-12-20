@@ -74,7 +74,7 @@ flowchart TD
     State --> API
 ```
 
-Four logical building blocks: the UI, backend/control plane, per-node watcher and the existing CLI. NAS and PVE are infrastructure. The UI and backend may be deployed together or separately; hosting on one or several nodes is undecided. The watcher is deferred; no implementation is introduced by this documentation.
+Four logical building blocks: the UI, backend/control plane, per-node watcher and the existing CLI. NAS and PVE are infrastructure. The UI and backend may be deployed together or separately; hosting on one or several nodes is undecided. The initial read-only watcher, catalog and standalone operation queue are implemented; cross-node coordination remains planned. See [cluster integration](cluster-integration.md) and [non-blocking startup and migration](guest-startup-guard.md).
 
 ### Proposed integration boundaries
 
