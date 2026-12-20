@@ -121,5 +121,59 @@ class AttachmentCatalog(unittest.TestCase):
                 watcher.observe()
 
 
+class DependencyReadiness(unittest.TestCase):
+    def report(self, records=None, obs=None, owners=None, eligible=(NODE,), shares=None):
+        records = [] if records is None else records
+        shares = [desired()] if shares is None else shares
+        obs = compare(records=shares, obs=obs, eligible=eligible)
+        obs["attachment_catalog"] = a.compare(records, shares, obs, owners or {}, eligible)
+        return watcher.dependency_readiness(shares, obs, eligible)["nodes"]
+
+    def test_legacy_configured_device_requires_share_without_startup(self):
+        row = self.report(obs=inventory(attachments=[attachment(runtime="unknown")]))[0]
+        self.assertEqual(row["required_attachments"], [
+            {"id": AID, "evidence": ["observed-configured"]}])
+        self.assertEqual(row["mount_readiness"], "matching")
+
+    def test_detached_registration_does_not_require_mount(self):
+        row = self.report(obs=inventory(attachments=[attachment(configured=False,
+            recorded_attached=False, attached=False, runtime="unknown")]))[0]
+        self.assertEqual(row["required_attachments"], [])
+        self.assertTrue(row["startup_mount_requested"])
+
+    def test_desired_attachment_follows_owner_without_remote_readiness(self):
+        rows = self.report([definition()], inventory(attachments=[]),
+                           {"102": ("pve02", "vm")}, {NODE, "pve02"})
+        remote = next(r for r in rows if r["node"] == "pve02")
+        self.assertEqual(remote["required_attachments"], [
+            {"id": AID, "evidence": ["desired-attached"]}])
+        self.assertEqual(remote["mount_readiness"], "unknown")
+        self.assertIn("required-share-not-assigned", remote["findings"])
+
+    def test_missing_mount_warns_without_mutating(self):
+        from test_watcher import share
+        row = self.report(obs=inventory(shares=[share(mount_state="absent", mounted=False)]))[0]
+        self.assertEqual(row["mount_readiness"], "absent")
+        self.assertIn("guest-filesystem-exposure-risk", row["findings"])
+
+    def test_merge_evidence_for_same_attachment(self):
+        row = self.report([definition()], owners={"102": (NODE, "vm")})[0]
+        self.assertEqual(row["required_attachments"], [{"id": AID, "evidence":
+            ["desired-attached", "observed-configured", "observed-runtime"]}])
+
+    def test_unknown_owner_and_unverified_membership(self):
+        rows = self.report([definition()], inventory(attachments=[]), eligible=None)
+        unresolved = next(r for r in rows if r["node"] is None)
+        self.assertIn("required-owner-unknown", unresolved["findings"])
+        self.assertEqual(unresolved["mount_readiness"], "unknown")
+        row = self.report(eligible=None)[0]
+        self.assertIn("required-owner-membership-unverified", row["findings"])
+
+    def test_no_share_definitions_does_not_claim_identity_verified(self):
+        row = self.report(shares=[])[0]
+        self.assertEqual(row["mount_readiness"], "unknown")
+        self.assertIn("required-share-definition-missing", row["findings"])
+
+
 if __name__=="__main__":
     unittest.main()
