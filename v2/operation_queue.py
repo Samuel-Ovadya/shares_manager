@@ -43,6 +43,13 @@ SHARE_CODES = {
                     "blocked": {"share-preconditions-failed", "credential-not-provisioned"},
                     "failed": {"access-denied", "credential-missing", "mount-failed"},
                     "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
+    "share-unmount": {"succeeded": {"share-unmounted", "share-already-unmounted"},
+                      "blocked": {"share-preconditions-failed", "share-dependency-not-cleared"},
+                      "failed": {"unmount-failed"},
+                      "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
+    "share-remove": {"succeeded": {"share-removed", "share-already-removed"},
+                     "blocked": {"share-preconditions-failed", "share-dependency-not-cleared"},
+                     "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
 }
 for codes in SHARE_CODES.values():
     for status, values in codes.items():
@@ -216,7 +223,7 @@ def validate_state(state, req):
                     need(isinstance(result, dict) and set(result) == {"share_id", "changed"}
                          and result["share_id"] == req["scope"]["share_id"]
                          and type(result["changed"]) is bool
-                         and result["changed"] == (code in {"share-registered", "share-mounted"}),
+                         and result["changed"] == (code in {"share-registered", "share-mounted", "share-unmounted", "share-removed"}),
                          "invalid-share-action-result")
                 else:
                     need(result is None, "unexpected-worker-result")
@@ -549,7 +556,7 @@ def main(argv=None):
     p.add_argument("preview_id")
     p.add_argument("--share", required=True)
     p.add_argument("--ttl", type=int, default=MAX_TTL)
-    p = sub.add_parser("prepare-action", help="Prepare an explicit single-share registration or mount")
+    p = sub.add_parser("prepare-action", help="Prepare an explicit single-share lifecycle action")
     p.add_argument("action", choices=sorted(share_apply.ACTIONS))
     p.add_argument("--share", required=True)
     p.add_argument("--ttl", type=int, default=MAX_TTL)
