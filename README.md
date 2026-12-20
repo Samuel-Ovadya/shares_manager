@@ -37,4 +37,4 @@ For existing installations, update the same executable referenced by existing se
 
 ## Project status
 
-Host SMB lifecycle, LXC attachments and VM VirtIO-FS configuration have passed live tests on a standalone PVE node. Existing Linux VM mount observation has also passed. Multi-node orchestration, boot/reboot ordering and cluster failover remain to be validated. No files on the NAS need to be created or deleted by the manager to register or remove definitions.
+Host SMB lifecycle, LXC attachments and VM VirtIO-FS configuration have passed live tests on a standalone PVE node. The cluster CLI foundation additionally passed standalone live tests for explicit IDs, ownership, independent mount lifecycle, VM attachment lifecycle and local lock enforcement. Standalone operation is supported without Corosync; actual multi-node behavior remains unvalidated. Existing Linux VM mount observation has also passed. Multi-node orchestration, boot/reboot ordering and cluster failover remain to be validated. No files on the NAS need to be created or deleted by the manager to register or remove definitions.
