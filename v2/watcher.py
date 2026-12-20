@@ -258,6 +258,81 @@ def compare(records, inventory, node, eligible, complete, now, mode="standalone"
             "shares": shares, "attachments": attachments}
 
 
+def dependency_readiness(records, observation, eligible):
+    """Advisory placement and mount evidence; never a guest-start or mutation gate."""
+    local = observation["node"]
+    desired = {r["id"]: r for r in records}
+    views = {r["id"]: r for r in observation["shares"]}
+    dependencies = {(sid, local): {} for sid in views}
+
+    def add(sid, node, aid, source):
+        dependencies.setdefault((sid, node), {}).setdefault(aid, set()).add(source)
+
+    # Desired attachments follow the observed guest owner, not the registering node.
+    for row in observation["attachment_catalog"]["definitions"]:
+        record = row["desired"]
+        if record["desired_attached"]:
+            add(record["share_id"], row["owner_node"], record["id"], "desired-attached")
+    # A persistent configured device or matching runtime also requires the filesystem,
+    # regardless of whether a desired catalog record or startup policy exists.
+    for row in observation["attachments"]:
+        actual = row["observed"]
+        if actual["ownership"] == "local":
+            if actual["configured"] is True:
+                add(actual["share_id"], local, actual["id"], "observed-configured")
+            if actual["runtime"] == "matching":
+                add(actual["share_id"], local, actual["id"], "observed-runtime")
+    rows = []
+    for (sid, node), required in sorted(dependencies.items(),
+                                         key=lambda item: (item[0][0], item[0][1] or "")):
+        record = desired.get(sid)
+        view = views.get(sid) if node == local else None
+        assigned, policy = ("unknown", None) if node is None else (
+            assignment(record, node, eligible) if record else ("unmanaged", None))
+        findings = []
+        if required:
+            if node is None:
+                findings.append("required-owner-unknown")
+            elif eligible is None:
+                findings.append("required-owner-membership-unverified")
+            elif node not in eligible:
+                findings.append("required-owner-not-member")
+            if not record:
+                findings.append("required-share-definition-missing")
+            elif assigned in ("unassigned", "ineligible"):
+                findings.append("required-share-not-assigned")
+        actual = view["observed"] if view else None
+        mount = "unknown"
+        if view:
+            if view["identity_matches"] is False or "identity-conflict" in view["findings"]:
+                mount = "conflict"
+            elif actual and actual["mount_state"] == "conflict":
+                mount = "conflict"
+            elif view["identity_matches"] is True and actual:
+                mount = actual["mount_state"]
+            elif view["registration"] == "absent":
+                # No registration does not prove that the intended path is unmounted.
+                findings.append("local-share-registration-absent")
+        if required and mount != "matching":
+            findings.append("required-mount-" + mount)
+            if node == local and (mount in ("absent", "conflict") or
+                                  (actual and actual["mount_state"] in ("absent", "conflict"))) and any(
+                    {"observed-configured", "observed-runtime"} & sources
+                    for sources in required.values()):
+                findings.append("guest-filesystem-exposure-risk")
+        rows.append({
+            "share_id": sid, "node": node, "assignment": assigned,
+            "mount_policy": policy,
+            "startup_mount_requested": None if policy is None else policy == "always",
+            "required_attachments": [
+                {"id": aid, "evidence": sorted(sources)}
+                for aid, sources in sorted(required.items())],
+            "mount_readiness": mount,
+            "credential_readiness": view["credential_readiness"] if view else "unknown",
+            "migration_readiness": "not-validated", "findings": findings})
+    return {"schema_version": 1, "read_only": True, "nodes": rows}
+
+
 def cluster_members(members):
     """Normalize membership evidence, not remote host readiness or write permission."""
     need(isinstance(members, dict) and cm.matches(cm.NODE, members.get("nodename")),
@@ -409,6 +484,7 @@ def observe(connectivity=False, vm_probe=False):
     result["membership"] = membership
     result["attachment_catalog"] = attachment_manager.compare(
         desired_attachments, first, result, owners, eligible)
+    result["share_dependencies"] = dependency_readiness(first, result, eligible)
     return result
 
 
