@@ -1,0 +1,64 @@
+# Watcher — read-only observation and decision logic
+
+Status: design for approval; no watcher implementation or deployment in this slice.
+
+## Responsibilities and trust boundaries
+
+The watcher is a small Python 3 component on each Proxmox host, not inside the UI LXC. It reads the validated global share catalog from pmxcfs and actual local state through the installed v2 CLI. The CLI remains the only integration surface for host mounts, guest config and runtime. Shared attachment records are already included in CLI status; do not maintain a second attachment database. The future web LXC consumes bounded authenticated status through a restricted host interface, not direct privileged filesystem access, SSH shell, or an unrestricted Proxmox API token.
+
+Initial implementation: a one-shot observer and pure comparison function, then a single local systemd service/timer or long-lived process after benchmarking. No new dependencies, database, credentials, mount/unmount, service enable/disable, guest mutation, queue consumption or pmxcfs writes. Keep privileged execution confined to the host and fixed read-only CLI argv; no shell expansion or user-supplied commands. VM agent execution remains explicit opt-in for trusted guests: the existing CLI's global --probe-vms flag probes all locally owned VM attachment guests, so leave it off until that scope is authorized. LXC probes already occur in CLI status.
+
+## Inputs, observations and freshness
+
+1. Verify deployment mode and local node identity. Standalone with valid mounted pmxcfs and no Corosync is a primary mode. Clustered mode is read-only; invalid/ambiguous deployment, membership or loss of quorum is a health/coordination condition, never interpreted as standalone or permission to mutate. Membership is not eligibility; use a verified eligible-node roster, not guessed hostnames. In the initial standalone case only the verified local node is eligible. A missing cluster roster makes eligibility unknown.
+2. Read and validate catalog through config_manager read-only functions. A missing, malformed, conflicting or inaccessible catalog is unavailable, not empty. Record desired revisions and a deterministic catalog fingerprint; if it changes during a poll mark the comparison ambiguous and repeat later.
+3. Run the installed CLI at its verified local absolute path: --json status for base observation; independently schedule --json status --check-connectivity, optionally --probe-vms only with explicit authorization. Suggested initial targets: base every 10 seconds and extended every 30 seconds, adjusted after measurement. Do not overlap polls; use monotonic deadlines, bounded output, timeout/child process cleanup and backoff. A probe timeout never blocks the queue in future. No claims of frequency when execution exceeds the interval.
+4. Validate exit status, JSON envelope/schema, matching local node, timestamps, unique/valid identities and field types. A failed/partial poll is not proof of resource absence. Preserve last good values marked stale with their original timestamp and separately report the latest attempt/error. Mark fields independently unknown/not probed/stale; a basic poll must not erase a previous extended observation or refresh its timestamp. Only compare identity-dependent observations if the definition/identity still matches. Suggested staleness threshold: three expected intervals (configurable), with observation age and clock uncertainty exposed.
+5. Compare desired share IDs against local registrations; for existing records compare exact share name, server and mount path (no inferred DNS alias equivalence; conservative mismatch for spelling differences until explicitly normalized). A match to a local CLI registration does not prove its credentials match credential_ref. Check per-resource fields independently; CLI warnings are currently unstructured strings, so do not infer a missing resource from a warning-bearing or incomplete inventory. Also confirm local registration directory accessibility before claiming a missing registration, because the CLI can return an empty shares list for a missing directory. The observer must not parse secret-bearing registration files. A warning on an unrelated VM does not invalidate positive host or VM observations.
+6. Expose current actual state separately from desired policy and drift. Record per-check evidence and reasons, not a single Boolean. Unknown never becomes false. A matching mount identifies the observed CIFS mount; TCP/445 reachability is not an authentication or NAS I/O test. No credential file contents or arbitrary unbounded command output in status.
+
+## Distribution and policy resolution
+
+Distribution is explicit; selected-nodes is used for existing imported shares and supports the requested restriction. all-eligible-nodes remains an opt-in alternative; new-share defaults should be confirmed in UI design (the earlier cluster design suggested all eligible). Selected nodes are permitted destinations, not proof of provisioning or physical mount status. For an eligible node, selected inclusion or all-eligible distribution permits registration; node-specific mount_policy overrides default_mount_policy. An explicitly assigned node outside the verified eligible roster is not ready. A node can be selected and forced to mount without any CT/VM by choosing always (persistent/startup) or an authorized one-time mount (no policy change). Force mount never bypasses identity/conflict checks, assignment, or permissions. Manual drift handling means the periodic watcher never auto-remounts, unmounts, registers or modifies startup configuration.
+
+| Desired/actual condition | Decision |
+|---|---|
+| Assigned, registration known absent | missing-registration; provisioning required; no automatic operation |
+| Registration absent but inventory incomplete | unknown-registration; retry/inspect |
+| Assigned, same ID but mismatched endpoint/path | identity-conflict; block any future mutation pending review |
+| Assigned, mount identity conflict | mount-conflict; never unmount automatically |
+| always + matching mount + service enabled | host policy matching (independent health/credential readiness checks still apply) |
+| always + known absent mount or disabled service | mount/startup-policy drift; report independently |
+| manual or on-demand + present matching mount | valid manual/prepared mount; not drift |
+| manual or on-demand + absent mount | allowed in idle state; not drift; dependency readiness assessed independently |
+| manual or on-demand + service enabled | startup-policy mismatch (proposed initial semantics: independent manual/start-demand mount, no unconditional boot mount) |
+| service state unknown / mount unknown | corresponding check unknown; not drift by inference |
+| local registered share not assigned here | unexpected-local-registration; report and retain, especially if guests use it |
+| local registered share absent from valid catalog | unmanaged-local-share; report (including legacy IDs); never auto-adopt or delete |
+| NAS reachability false / unavailable | health degraded / unknown; not evidence mount absent or permission to detach |
+
+on-demand later authorizes a synchronous, explicitly configured dependency-preparation guard; it does not turn polling into a reconciler. Always policy is desired boot mounting, not proof boot ordering exists. There is no last-guest automatic unmount.
+
+## Attachments and migration
+
+Use the CLI's ownership, configured, mapping_matches, slot_conflict, attached and runtime independently. Only the current observed owner provides guest runtime; remote duplicate definitions are not failed attachments. Unknown owner is unresolved. Report recorded_attached as bookkeeping/intent, not observation; if it disagrees with observed config, expose the discrepancy rather than rewriting either. Detached registration with unknown runtime is not a missing mount fault. Guest runtime absent/conflict is meaningful only with a usable local observation; configured VM plus absent runtime need not indicate broken host configuration. Attachment startup flags are observed only until an explicit desired startup-policy contract exists. A configured/matching attachment with a missing global share, or an attached guest on an unassigned node, is a blocking dependency inconsistency; never detach it. Recheck owner before any future operation; periodic observation is not a lock.
+
+Example migration: a VM/CT using a share selected for A and B may be prepared on B even if it has no other attachments. If B is not selected, report destination not authorized; operator must explicitly expand assignment or select another node. If selected but not prepared, report prerequisites missing; an authorized migration workflow can provision credentials, register the share, prepare the mount on-demand/always, and validate native path or VM mapping before migration. Manual policy requires a matching pre-existing mount. Do not infer migration completion from disappearance on A. Do not unmount A after migration. All-eligible distribution avoids manual assignment expansion but does not eliminate preparation or native migration restrictions. Actual synchronous guard, multi-node VirtIO-FS mappings, native migration, HA and fencing behavior remain future validated work; no claim of failover readiness from this observer.
+
+## Output and local persistence
+
+Versioned local snapshot with node, watcher/CLI/schema version information (unknown if not verifiable), mode, poll timestamps, catalog fingerprint/revisions, per-field freshness, shares/attachments and health findings. Separate assignment, registration, credential provisioning (unknown until trusted provisioning evidence exists), mount state, startup state, runtime, reachability and dependency readiness. Mark final migration readiness unknown/not validated until guard and native mapping capabilities exist. A snapshot may be written atomically under root-controlled /run/share-manager/ on the local host; no high-frequency writes to pmxcfs. Last snapshot after restart may be absent; UI must show unknown rather than synthesize state. Restrict access, report bounded sanitized errors, no secrets. An unreachable host can be marked stale/offline by the future aggregator using last received timestamps; the failed host cannot report its own loss.
+
+## Deferred operation queue and security
+
+Separate explicit authenticated operations from polling; a future executor on the target node validates operation ID/type, resource ID, current revision, assignment, ownership, authorization, expiry, credential readiness and lock state. Fixed argv allowlist, no shell or raw secrets; provisioning uses a separate protected channel. Queue claims require validated synchronization/quorum. Verify postconditions from fresh CLI results; ambiguous crashes remain uncertain pending inspection, not blind retries. A queued request or successful exit is not observed state. The periodic watcher never independently enqueues operations.
+
+## Proposed implementation order and acceptance
+
+- Pure comparison functions/validated input and output contract tested with captured sanitized fixtures, including local/remote ownership and the current detached VM warning.
+- One-shot observer, read-only catalog and CLI integration with finite time/output budgets, partial failure, invalid/stale input and catalog-revision races.
+- Local snapshot and scheduling with no overlapping polls, extended freshness and systemd least-privilege review.
+- Standalone live read-only pilot: expected existing mounted share and owner VM, detached unknown VM, no writes to pmxcfs or runtime. Use approved disposable resources for external drift tests; do not disrupt existing workloads.
+- Later: restricted status transport and aggregation; credentials/queue/distributed locking and dependency/migration coordination as separate designs and tests.
+
+Test cases must include valid always/manual/on-demand policies, missing and duplicate registrations, corrupted catalog, foreign identity/mount conflict, incomplete inventory, warnings unrelated to successful resources, remote/unknown ownership, unknown guest runtime, stale extended observations, unassigned nodes, migration destination eligibility, credential evidence unknown, and zero mutation calls. Live multi-node validation is deferred until a real cluster exists.
