@@ -1,6 +1,6 @@
 # Operation queue — proposed v1 design
 
-Status: phase 1 standalone metadata queue passed live validation. Phase 2 read-only preview worker implemented; live worker validation pending. Mutating execution remains proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
+Status: phase 1 standalone metadata queue passed live validation. Phase 2 one-shot read-only preview worker passed live validation. Background worker unit implemented, pending live service validation. Mutating execution remains proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
 
 ## Current boundaries
 
@@ -85,3 +85,11 @@ python3 -B operation_queue.py get OPERATION_ID
 The once command processes at most one oldest eligible local request, or reports none. It also expires past-deadline queued requests and marks abandoned claims uncertain. Optional run mode loops with a two-second delay after each cycle; no systemd worker unit installed yet. If queue is busy or coordination fails, worker exits nonzero rather than proceeding; service restart/backoff policy requires next live validation. Plan output is bounded to 128 resources and max document size; oversize is blocked, not truncated. A successful preview does not allow apply yet.
 
 25 isolated worker/plan tests plus 32 queue, 17 service, 36 watcher, 61 configuration and 80 CLI regression checks passed. Actual worker claims/result publication on pmxcfs still need the live test. No automatic repair, credentials, web authorization, queue retention, distributed synchronization or migration execution yet.
+
+### Live preview validation and background service
+
+Administrator-provided output on December 20, 2026 confirmed targeted submission, durable claim, revision 3 succeeded with preview-generated, zero probe warnings, consistent host share, unknown runtime inspection candidates for the two VMs (agent probe opt-out), identical persisted result digest on read-back, and no duplicate execution on a second once invocation. Claim-to-result approximately 244 ms. This is standalone read-only preview validation, not apply or cluster validation.
+
+The queue worker now retries only known transient local queue-lock contention for up to three seconds at 100 ms intervals; no retry of a failed operation body. Other errors exit fail-closed. v2/systemd/pveshare-queue-worker.service runs the read-only worker independently of pveshare-watcher, with two-second delay between cycles, five-second systemd restart delay and bounded start attempts (5 per 60s). It does not start the Proxmox cluster service, install dependencies or enable VM probes. A failed process after claim leaves running until the next worker marks it uncertain. If the unit hits its start limit, inspect queue state and errors before manually resetting failure/restarting. No periodic pmxcfs writes when no state changes. Live background worker deployment remains unverified; existing queue CLI and preview results are unchanged.
+
+28 isolated worker tests (three new lock-retry tests); all previous regression suites pass; systemd-analyze verify passed locally. The proposed next mutation milestone is [authorized reconciliation executor](reconcile-executor.md), not yet implemented.
