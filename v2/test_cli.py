@@ -27,9 +27,26 @@ initialize_directories() { :; }
 install_dependencies() { :; }
 systemctl() {
     echo "$*" >> calls
+    if [[ $LOCK_CHECK == 1 ]]; then
+        case "$1" in
+            enable|disable|start|stop|daemon-reload)
+                if flock -n "$LOCK_DIR/registration.lock" true; then
+                    echo "registration lock missing at $1" >> calls; return 1
+                fi
+                if ! flock -n "$LOCK_DIR/attachments.lock" true; then
+                    echo "callback lock blocked at $1" >> calls; return 1
+                fi
+                echo "lock-check $1" >> calls ;;
+        esac
+    fi
     case "$1" in
-        is-active) return 3 ;;
-        is-enabled) [[ $BUS_DOWN ]] || echo disabled; return 1 ;;
+        start)
+            if [[ $CALLBACK == 1 && $2 == share-manager@*.service ]]; then
+                local callback_id="${2#share-manager@}"
+                bash cli --json mount "${callback_id%.service}" || return 1
+            fi ;;
+        is-active) [[ $ACTIVE == 1 ]] && return 0; return 3 ;;
+        is-enabled) [[ $BUS_DOWN ]] && return 1; if [[ $POLICY_ENABLED == 1 ]]; then echo enabled; return 0; fi; echo disabled; return 1 ;;
         daemon-reload) return "${RELOAD:-0}" ;;
     esac
 }
@@ -149,6 +166,33 @@ esac
             output,_=worker.communicate(timeout=6)
         check(operation+' waits for common infrastructure lock',waiting and json.loads(output)['resource']['id']==sid)
 
+    # Service mutations retain the registration lock but leave the core lock
+    # available to synchronous systemd callbacks. The start mock actually
+    # invokes the CLI mount command in a separate Bash process.
+    result=cli('shares','--name',sid,'--enable',MP='0',LOCK_CHECK='1',CALLBACK='1')
+    check('Share enable holds registration lock across systemd callback',
+          result['ok'] and 'lock-check enable' in calls.read_text() and 'lock-check start' in calls.read_text())
+    result=cli('shares','--name',sid,'--disable',ACTIVE='1',LOCK_CHECK='1',POLICY_ENABLED='1')
+    check('Share disable holds registration lock without blocking stop callback',
+          result['ok'] and 'lock-check stop' in calls.read_text() and 'lock-check disable' in calls.read_text())
+    # A competing attachment startup operation must not even rewrite units
+    # until the registration lock is released.
+    calls.write_text('')
+    with (root/'locks'/'registration.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        worker=subprocess.Popen(['bash','cli','--json','enable-attachment',aid],cwd=root,
+            env=dict(PATH=str(root)+':/usr/bin:/bin',TMPDIR=tmp,LC_ALL='C',MP='0',APPLY='1',LOCK_CHECK='1'),
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        time.sleep(0.25)
+        waiting=worker.poll() is None and not calls.read_text()
+        fcntl.flock(lock,fcntl.LOCK_UN)
+        output,_=worker.communicate(timeout=6)
+    check('Attachment startup waits for registration lock and permits callback',
+          waiting and json.loads(output)['ok'] and 'lock-check start' in calls.read_text()
+          and 'lock-check daemon-reload' in calls.read_text())
+    result=cli('disable-attachment',aid,ACTIVE='1',APPLY='1',LOCK_CHECK='1',POLICY_ENABLED='1')
+    check('Attachment disable holds registration lock and permits callback',
+          result['ok'] and 'lock-check stop' in calls.read_text() and 'lock-check disable' in calls.read_text())
     check('Reject identical registration',not cli(*opts)['ok'])
     check('Prevent referenced share removal',not cli('remove',sid,'--yes')['ok'])
     check('Attach to free slot',cli('attach',aid,MP='0',APPLY='1')['ok'] and 'pct set 101 --mp0 ' in calls.read_text())
@@ -187,7 +231,7 @@ esac
     check('Attach cleanup test guest',cli('attach',cleanup_id,MP='0',APPLY='1')['ok'])
     result=cli('disable-attachment',cleanup_id,APPLY='1')
     check('Disable attachment preserves stdout and reports success',result['ok'] and 'Startup disabled' in result.get('output','') and 'ATTACHED=0' in cleanup_record.read_text())
-    result=cli('remove-attachment',cleanup_id)
+    result=cli('remove-attachment',cleanup_id,LOCK_CHECK='1')
     check('Remove attachment preserves stdout and confirms deletion',result['ok'] and 'configuration removed' in result.get('output','') and not cleanup_record.exists() and not cleanup_unit.exists())
     guest.write_text('')
     vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/files']
