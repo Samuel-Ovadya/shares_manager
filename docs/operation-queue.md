@@ -1,6 +1,6 @@
 # Operation queue — proposed v1 design
 
-Status: phase 1 standalone queue metadata foundation implemented; live pmxcfs validation pending. Worker and execution remain proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
+Status: phase 1 standalone metadata queue passed live validation. Phase 2 read-only preview worker implemented; live worker validation pending. Mutating execution remains proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
 
 ## Current boundaries
 
@@ -63,3 +63,25 @@ python3 -B operation_queue.py get OPERATION_ID
 ```
 
 32 isolated queue tests passed (validation, no-op mode guard, duplicate submissions, identity/digest binding, stale revision, partial publication, limits, expiry, lock and symlink checks). No live pmxcfs test for the queue yet. No changes to existing CLI, config manager, watcher or service, no additional runtime.
+
+## Live queue foundation validation
+
+Administrator output on December 20, 2026 confirmed prepare, publication/read-back, duplicate submission retaining original queued revision 1, one listed operation with no errors, cancellation with expected revision 1 and final cancelled revision 2. No existing infrastructure operation was invoked by these metadata commands. Actual multi-node validation remains deferred.
+
+## Implemented phase 2: standalone preview worker
+
+Upgrade operation_queue.py together with queue_worker.py before generating worker results. Existing phase 1 request and queued/cancelled/expired state records remain readable unchanged. Running and worker-terminal state records add claim and result fields; older phase 1 code cannot read these, so use the updated queue CLI. States: queued revision 1 -> running revision 2 -> succeeded/blocked/failed/uncertain revision 3. Existing cancellation/expiry transitions from queued remain revision 2. The claim binds a unique worker ID, boot ID and claim time; terminal transitions require the exact claim. Only reconcile-preview is accepted. Cancel cannot interrupt running work. The state result is limited to a read-only candidate plan, typed finding and candidate-action codes, bound scope/desired revisions, observation time, full catalog fingerprint, warning count and digest. Candidate actions are not executable commands, approvals or proof of readiness. Mount or registration candidates always require further verification/provisioning; destructive and attachment repairs are blocked or review-only. Unknown observations produce inspection candidates only. A successful preview means plan generated, not reconciliation applied.
+
+The worker holds a separate local singleton lock across observation and takes the short queue lock only for metadata claims and final state publication. A new worker holding the singleton lock marks any prior running records uncertain, never replays. Expired queued requests transition to expired without a probe. Incomplete queue records block consumption until reviewed. It checks request identity, expected catalog/revision and expiry before observing, then checks stable full catalog before and after observation and immediately before success publication. A raced/failed final publication may leave running until a later worker reports uncertain. No mutation commands, no credential access, no network listener, no pmxcfs status polling writes (only operation state transitions). It invokes the existing read-only watcher with connectivity enabled, VM probes opt-in. Its own standalone lock does not serialize monitoring; monitoring and previews may perform concurrent read-only observations. A preview is not an infrastructure lock or authorization to execute.
+
+First live pilot: root on the verified standalone node, using all checked modules together in /opt/pveshare-watcher:
+
+```bash
+# Prepare and submit a new preview through operation_queue.py as above.
+python3 -B queue_worker.py once
+python3 -B operation_queue.py get OPERATION_ID
+```
+
+The once command processes at most one oldest eligible local request, or reports none. It also expires past-deadline queued requests and marks abandoned claims uncertain. Optional run mode loops with a two-second delay after each cycle; no systemd worker unit installed yet. If queue is busy or coordination fails, worker exits nonzero rather than proceeding; service restart/backoff policy requires next live validation. Plan output is bounded to 128 resources and max document size; oversize is blocked, not truncated. A successful preview does not allow apply yet.
+
+25 isolated worker/plan tests plus 32 queue, 17 service, 36 watcher, 61 configuration and 80 CLI regression checks passed. Actual worker claims/result publication on pmxcfs still need the live test. No automatic repair, credentials, web authorization, queue retention, distributed synchronization or migration execution yet.
