@@ -1,5 +1,5 @@
 [Unit]
-Description=PVE Share Manager read-only reconciliation queue worker
+Description=PVE Share Manager reconciliation queue worker
 After=pve-cluster.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
