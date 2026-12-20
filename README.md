@@ -12,6 +12,7 @@ Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share di
 | [CLI reference](docs/cli.md) | Installation, options, examples and lifecycle semantics |
 | [Cluster integration design](docs/cluster-integration.md) | Target architecture and staged cluster readiness |
 | [Global config schema](docs/global-config.md) | Validator, catalog, import preview and restricted standalone writer |
+| [Watcher design](docs/watcher-design.md) | Planned read-only observer, drift decisions and migration readiness boundaries |
 | [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
 | [Operations](docs/operations.md) | Prerequisites, safe operation, recovery, backups and troubleshooting |
 | [Validation](v2/CLI-validation.md) | Automated and live PVE tests, known limits and remaining coverage |
@@ -40,4 +41,4 @@ For existing installations, update the same executable referenced by existing se
 
 ## Project status
 
-Host SMB lifecycle, LXC attachments and VM VirtIO-FS configuration have passed live tests on a standalone PVE node. The cluster CLI foundation additionally passed standalone live tests for explicit IDs, ownership, independent mount lifecycle, VM attachment lifecycle and local lock enforcement. Standalone operation is supported without Corosync; actual multi-node behavior remains unvalidated. Existing Linux VM mount observation has also passed. Multi-node orchestration, boot/reboot ordering and cluster failover remain to be validated. No files on the NAS need to be created or deleted by the manager to register or remove definitions.
+Host SMB lifecycle, LXC attachments and VM VirtIO-FS configuration have passed live tests on a standalone PVE node. The cluster CLI foundation additionally passed standalone live tests for explicit IDs, ownership, independent mount lifecycle, VM attachment lifecycle and local lock enforcement. Standalone operation is supported without Corosync; actual multi-node behavior remains unvalidated. Existing Linux VM mount observation has also passed. Global standalone configuration publication and read-back passed without changing observed existing mounts or VM attachments; clustered writes remain disabled. Multi-node orchestration, boot/reboot ordering and cluster failover remain to be validated. No files on the NAS need to be created or deleted by the manager to register or remove definitions.
