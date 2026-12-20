@@ -2,7 +2,7 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** a root-operated, per-node CLI with an interactive menu, JSON inventory, host mount management, and attachment lifecycle management. The one-shot node watcher passed standalone live validation; its read-only periodic systemd service and local snapshot are implemented and pending live validation. Operation queue and datacenter-wide UI/backend remain planned.
+**Current implementation:** a root-operated, per-node CLI with an interactive menu, JSON inventory, host mount management, and attachment lifecycle management. The one-shot node watcher passed standalone live validation; its read-only periodic systemd service and first local snapshot passed initial live validation (repeat polls pending). Operation queue and datacenter-wide UI/backend remain planned.
 
 ## Documentation
 
@@ -13,7 +13,7 @@ Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share di
 | [Cluster integration design](docs/cluster-integration.md) | Target architecture and staged cluster readiness |
 | [Global config schema](docs/global-config.md) | Validator, catalog, import preview and restricted standalone writer |
 | [Watcher design](docs/watcher-design.md) | Planned read-only observer, drift decisions and migration readiness boundaries |
-| [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
+| [Operation queue design](docs/operation-queue.md) | Proposed targeted requests, claims, reconciliation preview and staged execution |\n| [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
 | [Operations](docs/operations.md) | Prerequisites, safe operation, recovery, backups and troubleshooting |
 | [Validation](v2/CLI-validation.md) | Automated and live PVE tests, known limits and remaining coverage |
 
