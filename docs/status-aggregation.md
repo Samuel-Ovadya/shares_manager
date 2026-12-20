@@ -7,3 +7,5 @@ The expected roster is the verified local pmxcfs membership; without quorum or v
 No credentials, command dispatch, cluster writes, guest operations, new service dependencies or state changes. Actual remote ingestion/authentication, cross-node aggregation live testing and deployment are separate work. The pure contract currently covers actual inventory and node health; forwarding advisory dependency/catalog views in a restricted API is future work.
 
 Validation: 153 isolated tests passed (status aggregator, watcher, watcher service, config and attachment catalog). Standalone live validation pending.
+
+Standalone live validation (2026-12-20, administrator output): all six pinned checksums passed; both existing daemon and fresh observations succeeded with verified roster, one current/expected node, fresh health, matching catalogs and membership, zero warnings, matching mount and the same attached/detached VM evidence. Extended NAS reachability was present only in the daemon snapshot, not inferred for the fresh base poll. No remote transport or multi-node validation performed.
