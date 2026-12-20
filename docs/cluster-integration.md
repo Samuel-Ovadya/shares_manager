@@ -31,7 +31,7 @@ A Python watcher on each PVE node is planned, initially read-only, with independ
 
 ## Global configuration foundation
 
-The [global schema and configuration manager](global-config.md) validate global share records and preview adoption of existing local registrations without writing files or modifying mounts. Existing IDs and mount paths are preserved; imported assignments are initially scoped to the observed node. The restricted standalone writer publishes reviewed definitions with expected revision checks and local serialization. Clustered writes fail closed until a distributed lock is verified. Live pmxcfs publication validation and the watcher remain pending.
+The [global schema and configuration manager](global-config.md) validate global share records and preview adoption of existing local registrations without writing files or modifying mounts. Existing IDs and mount paths are preserved; imported assignments are initially scoped to the observed node. The restricted standalone writer publishes reviewed definitions with expected revision checks and local serialization. Clustered writes fail closed until a distributed lock is verified. Standalone pmxcfs create-only publication and read-back passed in administrator-provided live output. See [watcher design](watcher-design.md) for the next read-only slice; implementation remains pending.
 
 ## Next slices and limitations
 
