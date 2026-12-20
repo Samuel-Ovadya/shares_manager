@@ -53,12 +53,35 @@ Versioned local snapshot with node, watcher/CLI/schema version information (unkn
 
 Separate explicit authenticated operations from polling; a future executor on the target node validates operation ID/type, resource ID, current revision, assignment, ownership, authorization, expiry, credential readiness and lock state. Fixed argv allowlist, no shell or raw secrets; provisioning uses a separate protected channel. Queue claims require validated synchronization/quorum. Verify postconditions from fresh CLI results; ambiguous crashes remain uncertain pending inspection, not blind retries. A queued request or successful exit is not observed state. The periodic watcher never independently enqueues operations.
 
+## Operator-triggered node reconciliation
+
+Manual drift handling includes an authenticated **Reconcile node** action in the future web UI, independently available on each node. Optionally narrow it to one share on that node. Reconciliation applies desired configuration to that node's actual state; it does not silently adopt actual state into the global catalog, change other nodes, remove assignments or alter global attachment definitions. The observer remains read-only and never initiates a repair, even for always policy.
+
+Flow: select node -> request a fresh read-only reconciliation preview -> display per-resource proposed actions, skipped/blocked checks and reasons -> operator confirms the plan -> backend enqueues a structured request with unique operation ID, exact target node, authorized resource scope, expected desired revisions/catalog fingerprint, approved plan identity, authorization context and expiry -> target-node executor claims it, revalidates the plan against fresh observations, desired revisions, ownership, local dependencies and locks -> executes only approved supported CLI operations -> verifies postconditions via new CLI inventory -> publishes bounded per-resource results and refreshes the node snapshot. The preview is not a reservation; unexpected changes invalidate affected actions rather than expanding the approved plan. The backend must enforce node/resource authorization; UI button visibility is not authorization.
+
+| Detected inconsistency | Proposed node reconciliation action |
+|---|---|
+| Assigned registration missing, identity/path valid | Register with the intended global ID only after verified credentials and authorization; otherwise block as provisioning required |
+| always policy, matching registration, mount absent | Mount if identity, authorized path and dependency checks succeed |
+| always policy, startup disabled | Enable startup only using a validated operation; account for any CLI mount/start side effects in preview |
+| manual/on-demand policy, matching mount present | Preserve the mount, no repair |
+| manual/on-demand policy, startup enabled | Propose startup-only disable; current CLI disable stops the service and may unmount, so block until a safe startup-only operation is available or use a separately approved disruptive workflow |
+| Wrong filesystem, unexpected/unmanaged registration, conflicting ID/path | Block; resolution requires explicit separate operator workflow, never automatically unmount/delete/overwrite |
+| Missing credentials, unknown/partial/stale evidence, inaccessible node, ambiguous ownership | Block or skip with reason; no guessed repair |
+| Attachment discrepancy | Report; only explicitly approved supported local-owner attachment repair after the desired attachment contract and dependency/guest ownership checks are implemented. Never detach or rewrite global intent as an implicit node repair |
+
+A node-wide plan may contain several independent resource actions. Serialize overlapping local mutations using the future validated locking contract (including coordination with direct CLI operations). Preserve any working mounts, and stop on unsafe/uncertain conditions for affected resources; a partial result may include successful, skipped, blocked and failed items. Do not report the whole node as reconciled unless all intended postconditions were verified. A repeated request must be deduplicated and rechecked, not blindly replayed. Offline target requests expire rather than being silently redirected to another node or executed unexpectedly on return. Distinct nodes may be reconciled independently when shared configuration/guest ownership constraints and distributed locking permit. In standalone mode the same feature targets the sole local node.
+
+Proposed job status: queued, running, succeeded, partial, blocked, failed, expired or uncertain. Each action has its own verified outcome, and the UI shows fresh observed state rather than inferring success from job status. No global reconcile-all button is required for the first implementation. No new daemon, database or secrets in the queue.
+
+This is a future explicit queue operation, not part of the initial read-only watcher implementation. Acceptance coverage: one-node isolation, no mutation during preview/polling, stale revision/plan rejection, duplicate requests, blocked credentials/identity/ownership, no unintended unmount/guest changes, partial action results, offline expiry and observed verification. Cluster execution remains blocked until validated synchronization and quorum handling are available.
+
 ## Proposed implementation order and acceptance
 
 - Pure comparison functions/validated input and output contract tested with captured sanitized fixtures, including local/remote ownership and the current detached VM warning.
 - One-shot observer, read-only catalog and CLI integration with finite time/output budgets, partial failure, invalid/stale input and catalog-revision races.
 - Local snapshot and scheduling with no overlapping polls, extended freshness and systemd least-privilege review.
 - Standalone live read-only pilot: expected existing mounted share and owner VM, detached unknown VM, no writes to pmxcfs or runtime. Use approved disposable resources for external drift tests; do not disrupt existing workloads.
-- Later: restricted status transport and aggregation; credentials/queue/distributed locking and dependency/migration coordination as separate designs and tests.
+- Later: restricted status transport and aggregation; credentials/queue/distributed locking, operator-triggered node reconciliation and dependency/migration coordination as separate designs and tests.
 
 Test cases must include valid always/manual/on-demand policies, missing and duplicate registrations, corrupted catalog, foreign identity/mount conflict, incomplete inventory, warnings unrelated to successful resources, remote/unknown ownership, unknown guest runtime, stale extended observations, unassigned nodes, migration destination eligibility, credential evidence unknown, and zero mutation calls. Live multi-node validation is deferred until a real cluster exists.
