@@ -15,7 +15,8 @@ LOCKS = (cm.LOCK_FILE, cm.LOCK_DIRECTORY / "registration.lock",
 # New CLI releases must be explicitly reviewed and added here.
 LOCK_COMPATIBLE_CLI = {"31f020eed0925e9c3c71065d50d55ddfaea1deacdd6ac33d85f7017c13e8fee9",
                        "061fc37bbb4a74c86666f8534d574f21786fa8c46bee75a7c84d0c8d2856fed1",
-                       "20cb56dea493b8e42a41856c3b72774a5378ba185cdf156a91ace432d71d3ba7"}
+                       "20cb56dea493b8e42a41856c3b72774a5378ba185cdf156a91ace432d71d3ba7",
+                       "fc8b651f9634c14300e8b511f7a7eb135c796a3b106c03ebdc83926b9f3d8ac9"}
 SHA = re.compile(r"[a-f0-9]{64}")
 STATE_FIELDS = {"node", "share_id", "catalog_fingerprint", "desired_revision",
                 "name", "server", "mount_point", "mount_policy", "mount_state",
