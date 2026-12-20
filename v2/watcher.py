@@ -16,6 +16,7 @@ import time
 
 import config_manager as cm
 import credential_guard
+import attachment_manager
 
 CLI = Path("/usr/local/sbin/pveshare")
 LOCAL_RECORDS = Path("/etc/share_manager/shares")
@@ -348,11 +349,18 @@ def observe(connectivity=False, vm_probe=False):
     need(os.geteuid() == 0, "observer-requires-root")
     node, mode, eligible = deployment()
     first = cm.list_definitions(cm.DEFAULT_DIRECTORY)
+    desired_attachments = attachment_manager.list_definitions()
+    owners = attachment_manager.guest_owners() if desired_attachments else {}
     before = registration_manifest()
     raw = run_inventory(trusted_cli(), connectivity, vm_probe)
     after = registration_manifest()
     second = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     need(fingerprint(first) == fingerprint(second), "catalog-changed-during-poll")
+    need(attachment_manager.fingerprint(desired_attachments) ==
+         attachment_manager.fingerprint(attachment_manager.list_definitions()),
+         "attachment-catalog-changed-during-poll")
+    if desired_attachments:
+        need(owners == attachment_manager.guest_owners(), "guest-owner-changed-during-poll")
     need(deployment() == (node, mode, eligible), "deployment-changed-during-poll")
     # Require a consistent, complete filename/ID manifest for negative evidence.
     observed_ids = validate_inventory(raw, node, utcnow())["shares"].keys()
@@ -365,6 +373,8 @@ def observe(connectivity=False, vm_probe=False):
         for row in result["shares"]:
             if row["assignment"] == "assigned":
                 row["credential_readiness"] = credential_guard.readiness(desired[row["id"]], node)
+    result["attachment_catalog"] = attachment_manager.compare(
+        desired_attachments, first, result, owners, eligible)
     return result
 
 
