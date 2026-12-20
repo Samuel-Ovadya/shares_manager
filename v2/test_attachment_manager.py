@@ -111,7 +111,7 @@ class AttachmentCatalog(unittest.TestCase):
 
     def test_observer_blocks_owner_change_during_poll(self):
         with patch.object(watcher.os,"geteuid",return_value=0), \
-             patch.object(watcher,"deployment",return_value=(NODE,"standalone",{NODE})), \
+             patch.object(watcher,"deployment",return_value=(NODE,"standalone",{NODE},None)), \
              patch.object(cm,"list_definitions",return_value=[desired()]), \
              patch.object(a,"list_definitions",return_value=[definition()]), \
              patch.object(a,"guest_owners",side_effect=[{"102":(NODE,"vm")},{"102":("pve02","vm")}]), \

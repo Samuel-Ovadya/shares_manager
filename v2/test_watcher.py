@@ -2,6 +2,7 @@
 import copy
 import datetime as dt
 import json
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -205,10 +206,79 @@ class CompareTests(unittest.TestCase):
         self.assertEqual((d, raw), original)
 
 
+class ClusterMembershipTests(unittest.TestCase):
+    def sample(self, quorate=1):
+        return {"nodename": NODE, "version": 6,
+                "cluster": {"name": "cluster", "version": 2, "nodes": 2, "quorate": quorate},
+                "nodelist": {NODE: {"id": 1, "online": 1, "ip": "192.0.2.1"},
+                             "pve02": {"id": 2, "online": 0}}}
+
+    def test_membership_keeps_offline_node_and_omits_ip(self):
+        self.assertEqual(w.cluster_members(self.sample()),
+                         {"quorate": True, "nodes": {NODE: True, "pve02": False}})
+
+    def test_no_quorum_is_distinct(self):
+        self.assertFalse(w.cluster_members(self.sample(0))["quorate"])
+
+    def test_invalid_membership(self):
+        for change in ("count", "duplicate_id", "absent_local", "boolean_online", "quorum"):
+            with self.subTest(change=change):
+                d = self.sample()
+                if change == "count":
+                    d["cluster"]["nodes"] = 3
+                elif change == "duplicate_id":
+                    d["nodelist"]["pve02"]["id"] = 1
+                elif change == "absent_local":
+                    d["nodelist"]["pve03"] = d["nodelist"].pop(NODE)
+                elif change == "boolean_online":
+                    d["nodelist"][NODE]["online"] = True
+                else:
+                    d["cluster"]["quorate"] = 2
+                with self.assertRaises(cm.ConfigError):
+                    w.cluster_members(d)
+
+    def test_deployment_modes(self):
+        mountinfo = "1 2 0:1 / /etc/pve rw - fuse /dev/fuse rw\n"
+        for members, expected in (
+            (self.sample(), ("clustered", {NODE, "pve02"})),
+            (self.sample(0), ("clustered", None)),
+            ({"nodename": NODE, "version": 0}, ("clustered-or-ambiguous", None)),
+        ):
+            with self.subTest(expected=expected), \
+                 patch.object(w.cm, "read_json", return_value=members), \
+                 patch.object(w.os.path, "lexists", return_value=True), \
+                 patch("builtins.open", return_value=io.StringIO(mountinfo)):
+                node, mode, eligible, _ = w.deployment()
+                self.assertEqual((node, mode, eligible), (NODE, *expected))
+
+    def test_standalone_still_verified(self):
+        with patch.object(w.cm, "read_json", return_value={"nodename": NODE, "version": 0}), \
+             patch.object(w.os.path, "lexists", return_value=False), \
+             patch("builtins.open", return_value=io.StringIO("1 2 0:1 / /etc/pve rw - fuse /dev/fuse rw\n")):
+            self.assertEqual(w.deployment(), (NODE, "standalone", {NODE}, None))
+
+    def test_cluster_observation_is_read_only(self):
+        membership = w.cluster_members(self.sample())
+        with patch.object(w.os, "geteuid", return_value=0), \
+             patch.object(w, "deployment", return_value=(NODE, "clustered", {NODE, "pve02"}, membership)), \
+             patch.object(w.cm, "list_definitions", return_value=[desired()]), \
+             patch.object(w.attachment_manager, "list_definitions", return_value=[]), \
+             patch.object(w, "registration_manifest", return_value={SID: ()}), \
+             patch.object(w, "trusted_cli", return_value=Path("/test")), \
+             patch.object(w, "run_inventory", return_value=inventory()), \
+             patch.object(w.credential_guard, "readiness", return_value="provisioned"), \
+             patch.object(w, "utcnow", return_value=NOW):
+            r = w.observe()
+        self.assertTrue(r["read_only"])
+        self.assertEqual(r["membership"], membership)
+        self.assertEqual(r["shares"][0]["credential_readiness"], "provisioned")
+        self.assertEqual(r["shares"][0]["migration_readiness"], "not-validated")
+
+
 class ObserverTests(unittest.TestCase):
     def test_catalog_race(self):
         with patch.object(w.os, "geteuid", return_value=0), \
-             patch.object(w, "deployment", return_value=(NODE, "standalone", {NODE})), \
+             patch.object(w, "deployment", return_value=(NODE, "standalone", {NODE}, None)), \
              patch.object(w.cm, "list_definitions", side_effect=[[desired()], [desired(revision=2)]]), \
              patch.object(w, "registration_manifest", return_value={}), \
              patch.object(w, "trusted_cli", return_value=Path("/test")), \
@@ -222,7 +292,7 @@ class ObserverTests(unittest.TestCase):
 
     def test_manifest_incomplete(self):
         with patch.object(w.os, "geteuid", return_value=0), \
-             patch.object(w, "deployment", return_value=(NODE, "standalone", {NODE})), \
+             patch.object(w, "deployment", return_value=(NODE, "standalone", {NODE}, None)), \
              patch.object(w.cm, "list_definitions", return_value=[desired()]), \
              patch.object(w, "registration_manifest", return_value=None), \
              patch.object(w, "trusted_cli", return_value=Path("/test")), \
