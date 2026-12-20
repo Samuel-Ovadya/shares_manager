@@ -51,7 +51,7 @@ systemctl() {
     esac
 }
 mountpoint() { return "${MP:-32}"; }
-mount() { return 1; }
+mount() { [[ -z ${MOUNT_DIAG:-} ]] || printf "%s\n" "$MOUNT_DIAG" >&2; return 1; }
 umount() { echo umount >> calls; return 1; }
 fuser() { return 1; }
 findmnt() { if [[ $* == *FSTYPE ]]; then echo cifs; else echo //nas/Media; fi; }
@@ -126,6 +126,16 @@ esac
     sid=row['id']
     path=row['mount_point']
     check('Credentials private and absent from output',(root/'creds'/sid).stat().st_mode & 0o777 == 0o600 and 'fake-test-value' not in str((a,row)))
+    denied=cli('mount',sid,MOUNT_DIAG='mount error(13): Permission denied')
+    check('Explicit CIFS access denied is typed',not denied['ok'] and denied['result_code']=='access-denied' and denied['resource']['id']==sid)
+    failure=cli('mount',sid,MOUNT_DIAG='arbitrary helper output fake-test-value')
+    check('Unknown mount failure is not authentication proof',not failure['ok'] and failure['result_code']=='mount-failed' and 'fake-test-value' not in failure['output'])
+    credential=root/'creds'/sid
+    credential.rename(credential.with_suffix('.saved'))
+    missing=cli('mount',sid)
+    check('Missing credential is distinct from access denied',not missing['ok'] and missing['result_code']=='credential-missing')
+    credential.with_suffix('.saved').rename(credential)
+    check('Bulk mount failure is not attributed to one share','result_code' not in cli('mount', MOUNT_DIAG='mount error(13): Permission denied'))
     check('Unavailable systemd represented as unknown',row['service_enabled'] is None)
     (root/'mountinfo').write_text(f'22 1 0:44 / {path} rw - ext4 /dev/local rw\n')
     check('Foreign filesystem never reported as expected share',inventory()[0]['mounted'] is not True)
