@@ -15,6 +15,7 @@ import sys
 import time
 
 import config_manager as cm
+import credential_guard
 
 CLI = Path("/usr/local/sbin/pveshare")
 LOCAL_RECORDS = Path("/etc/share_manager/shares")
@@ -356,7 +357,15 @@ def observe(connectivity=False, vm_probe=False):
     # Require a consistent, complete filename/ID manifest for negative evidence.
     observed_ids = validate_inventory(raw, node, utcnow())["shares"].keys()
     complete = before is not None and before == after and set(before) == set(observed_ids)
-    return compare(first, raw, node, eligible, complete, utcnow(), mode, connectivity, vm_probe)
+    result = compare(first, raw, node, eligible, complete, utcnow(), mode, connectivity, vm_probe)
+    # Keep the pure comparison independent of filesystem access. Credentials
+    # are local provision evidence only, never proof of current authentication.
+    if mode == "standalone":
+        desired = {r["id"]: r for r in first}
+        for row in result["shares"]:
+            if row["assignment"] == "assigned":
+                row["credential_readiness"] = credential_guard.readiness(desired[row["id"]], node)
+    return result
 
 
 def main():
