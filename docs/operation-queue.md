@@ -1,6 +1,6 @@
 # Operation queue — proposed v1 design
 
-Status: design for operator approval, not implemented. The read-only inventory watcher and local snapshot stay independent of mutation execution.
+Status: phase 1 standalone queue metadata foundation implemented; live pmxcfs validation pending. Worker and execution remain proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
 
 ## Current boundaries
 
@@ -16,7 +16,7 @@ Mode detection uses verified local pmxcfs identity. Initial writer/consumer supp
 
 Request fields: schema_version, operation_id (32 lowercase hex), operation_type (enumerated), target_node (exact validated node), scope (node or one share ID, later attachment ID), expected catalog fingerprint for node scope or expected share revision plus identity for share scope, requested_at, expires_at, actor (authenticated principal or explicit local root context), and approval reference/plan digest when execution is authorized. For first read-only preview type, no execution approval is needed. Proposed maximum queue lifetime 5 minutes; reject unreasonably future timestamps and stale requests. Retries reuse the same operation ID only for identical request content; same ID with different content is conflict. No arbitrary user parameters, filesystem paths or raw secrets. The execution plan is server-generated from live state and validated catalog, not submitted CLI commands.
 
-State: operation_id, request_digest, target_node, status, monotonically increasing state revision, timestamps, worker claim identity (node and process/boot instance), bounded result codes/findings, and verified postcondition evidence references. The original request is immutable. State revision CAS with read-back under queue lock prevents cooperating writers from overwriting one another. Record claims before any side effect. An incomplete or malformed request/state is quarantined from execution and surfaced as an error rather than regenerated blindly. If request publication succeeded but initial state publication failed, a read-only recovery path may create initial state only after verifying no claim or previous terminal state exists; otherwise report uncertain.
+State: operation_id, request_digest, target_node, status, monotonically increasing state revision, timestamps, worker claim identity (node and process/boot instance), bounded result codes/findings, and verified postcondition evidence references. The original request is immutable. State revision CAS with read-back under queue lock prevents cooperating writers from overwriting one another. Record claims before any side effect. An incomplete or malformed request/state is quarantined from execution and surfaced as an error rather than regenerated blindly. If request publication succeeded but initial state publication failed, phase 1 refuses automatic recreation, including on duplicate submission. Report incomplete/uncertain and require explicit operator review. A future recovery workflow needs separate design and evidence.
 
 States: queued -> running -> succeeded | partial | blocked | failed | uncertain. Queued requests can expire or be cancelled before claim. Preview may produce a successful plan even with blocked findings (explicit per-action status). Cancellation is not an interrupt of an active unsafe mutation; running work must finish safely or become uncertain. A process/node restart with an abandoned claim is uncertain; never automatically reassign to a different node or rerun side-effecting operations. Recover via fresh observed state and explicit reviewed operator action. Distinguish no-op, action succeeded, failed, blocked, and uncertain from job completion; no-op only when live evidence confirms desired condition already holds.
 
@@ -41,3 +41,25 @@ Explicit administrative mount/unmount/attach/detach/enable/disable/register oper
 4. Implement authenticated web broker and minimal Alpine LXC UI; prove distributed locking/quorum and validate real multi-node operation independently before enabling clustered writes/claims. Migration/startup/HA guards are separate work, not guarantees of the queue.
 
 Node-wide manual reconciliation remains the goal, with optional per-share scope. No automatic drift remediation, extra database, persistent network listener or unrestricted shell is required.
+
+## Implemented phase 1 contract
+
+The root-only operation_queue.py tool supports prepare, enqueue, list, get, cancel and expire in verified standalone mode. All queue commands, including reads, currently refuse clustered/ambiguous mode. Prepare outputs a candidate request with generated ID, local node and actor local-root; it writes no pmxcfs metadata. Node scope binds the catalog fingerprint; optional --share binds the share revision and full-definition digest. Only reconcile-preview is accepted, and it cannot run yet. TTL is 1–300 seconds, canonical UTC timestamps, no future request accepted. The caller persists the exact request for idempotent enqueue. An identical existing request returns the committed record even if it has since expired/cancelled; different content under the same ID is rejected.
+
+Queue records live in /etc/pve/share-manager/operations/<node>/<operation-id>.request.json and .state.json. Request/state are individually published by same-directory temp + rename + readback, not one transaction. The separate local queue lock serializes all cooperating commands. Directory entries are checked for symlinks/unsafe ownership; partial pairs and invalid records are surfaced and block new submissions, with no automatic recovery. Read-only list does not create queue metadata. A new submission checks target and desired revision/fingerprint before writing and immediately before each publication; future execution must independently revalidate. Phase 1 implements only queued revision 1 -> cancelled or expired revision 2 (explicit expected state revision). Past-expiry queued records are flagged expired_pending; no automatic expiration until a future worker. Cancel only before expiry, expire only after expiry. No worker claim, running state, repair plan or mutation executor is exposed. Limits are 256 queued records and 512 total records per node, plus bounded individual JSON files. Retention and cleanup are deferred; do not delete records manually or rely on a quota exemption.
+
+Run on the standalone PVE node as root, with checked config_manager.py and watcher.py in the same trusted directory:
+
+```bash
+umask 077
+set -o pipefail
+python3 -B operation_queue.py prepare |
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(json.dumps(d["request"]))' > /root/preview-request.json
+python3 -B operation_queue.py enqueue /root/preview-request.json
+python3 -B operation_queue.py list
+# Use exact ID returned by enqueue, while request remains valid:
+python3 -B operation_queue.py cancel OPERATION_ID --expected-revision 1
+python3 -B operation_queue.py get OPERATION_ID
+```
+
+32 isolated queue tests passed (validation, no-op mode guard, duplicate submissions, identity/digest binding, stale revision, partial publication, limits, expiry, lock and symlink checks). No live pmxcfs test for the queue yet. No changes to existing CLI, config manager, watcher or service, no additional runtime.
