@@ -27,7 +27,7 @@ does not imply a guest mount has been created. Subdir is canonical and
 relative, or empty for share root. VMID is a canonical decimal string.
 A definition can represent registration only (both policy booleans false).
 Startup enabled requires desired attached; immediate runtime detach and
-startup policy are distinct future actions. Identity cannot be changed by
+startup policy are distinct actions. Identity cannot be changed by
 revision update. Conflicting guest paths (including nesting) or repeated
 share/subdirectory for the same guest are rejected. This is deliberately
 conservative.
@@ -93,8 +93,7 @@ require startup disabled, and remove requires verified absence of device,
 mapping and unit. Remove deletes only the detached legacy and desired records.
 The worker never initiates a guest start/stop, share mount or guest mount.
 
-Attachment startup policy execution and cluster/migration coordination are
-not implemented in this increment. Direct external Proxmox operations are not
+Cluster/migration coordination is not implemented in this increment. Direct external Proxmox operations are not
 serialized by manager locks; avoid concurrent guest starts or administration.
 The optional CT live test requires an existing disposable stopped CT. A
 disposable VM is created without a disk, so this validates device/configuration
@@ -109,3 +108,48 @@ was repeated.
 Validation: 13 targeted isolated tests, including owner movement, stale
 owner observation, desired-only teardown protection, schema, CAS, and
 legacy import. No full regression suite or live PVE mutation tested.
+
+## Attachment startup policy (standalone)
+
+After registering and attaching the persistent Proxmox device, publish a
+new revision with `desired_attached=true` and `startup_enabled=true`.
+Prepare and approve the queue action:
+
+    python3 -B operation_queue.py prepare-attachment-action attachment-enable-startup --attachment ATTACHMENT_ID
+
+To disable, publish a new revision with `startup_enabled=false` (keep
+`desired_attached=true`), then prepare/approve `attachment-disable-startup`.
+Both actions are idempotent and preserve the attached device and mount.
+The approval binds both share and attachment revisions. The worker holds
+the global, registration and attachment locks across inspection and change.
+It never uses systemctl --now, start, stop or the legacy enable/disable
+attachment CLI commands. Disable deletes only the exact recognized inactive
+unit; foreign, legacy, active or overridden units are blocked for review.
+
+The new `share-attachment@ID.service` is an inactive-after-success oneshot.
+Its boot execution checks the current desired policy, guest owner, persistent
+device/mapping and actual host mount. It never attaches, detaches, mounts
+inside a guest or repairs drift. The unit requires the existing share service
+and orders itself before pve-guests.service; no ExecStop is defined. An
+on-demand share can be pulled into boot by an explicitly enabled attachment
+startup dependency; manual share policy cannot be used to enable this unit.
+Always shares already enabled at boot can use an existing private imported
+credential with unverified provisioning metadata; new on-demand dependencies
+require provisioned metadata. Neither is proof of NAS authentication.
+
+This ordering is not an enforcement hook for individual guest start, HA or
+migration, and a failed verifier does not globally prevent guest autostart.
+Disabling this attachment unit does not remove the persistent PVE device;
+the configured device can still be presented when a guest starts. To remove
+that device, explicitly detach. Before changing a share to manual or changing
+its assignment, disable and reconcile affected attachment startup units;
+a still-enabled dependency can otherwise pull in the share service at boot.
+Legacy attachment startup units are not automatically converted.
+
+Live test: `v2/live-attachment-startup.sh` verifies the prior module baseline
+and upgrades only the changed files. It creates one empty VM, attaches it for
+test setup, exercises enable, idempotency, the systemd verifier, disable and
+idempotency, then cleans up. It checks that the VM remains stopped, its
+configuration is unchanged during policy changes, and the original mount ID
+and share service activation timestamp are preserved. It does not reboot
+the node or start a VM, and does not exercise the old lifecycle twice.
