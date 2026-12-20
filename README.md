@@ -11,7 +11,7 @@ Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share di
 | [Architecture](docs/architecture.md) | Current components, persistence, data flows and target datacenter architecture |
 | [CLI reference](docs/cli.md) | Installation, options, examples and lifecycle semantics |
 | [Cluster integration design](docs/cluster-integration.md) | Target architecture and staged cluster readiness |
-| [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
+| [Global config schema](docs/global-config.md) | Read-only validator, catalog and import preview |\n| [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
 | [Operations](docs/operations.md) | Prerequisites, safe operation, recovery, backups and troubleshooting |
 | [Validation](v2/CLI-validation.md) | Automated and live PVE tests, known limits and remaining coverage |
 
@@ -32,7 +32,7 @@ For existing installations, update the same executable referenced by existing se
 ## Repository layout
 
 - `v2/pve_share_manager.sh` — current CLI and embedded inventory implementation; use this version for new development.
-- `v2/test_cli.py` — isolated Linux regression tests; run unprivileged.
+- `v2/config_manager.py` — read-only global share schema validator, catalog reader and import preview.\n- `v2/test_config_manager.py` — isolated schema and import tests.\n- `v2/test_cli.py` — isolated Linux regression tests; run unprivileged.
 - `share_manager.sh`, `PVE_share_manager.sh`, `PVEUI_share_manager.sh` — earlier implementations, retained for reference. Do not mix their configuration assumptions or treat `PVEUI_share_manager.sh` as a web application.
 
 ## Project status
