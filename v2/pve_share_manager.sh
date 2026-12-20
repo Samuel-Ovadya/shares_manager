@@ -555,6 +555,7 @@ mount_share_core() (
     report_resource share "$SHARE_ID" || return 1
     cred_file="$(share_credentials_path "$SHARE_ID")"
     if [[ ! -f "$cred_file" || -L "$cred_file" ]]; then
+        [[ -z $MUTATION_META ]] || printf "%s\n" "credential-missing" >> "$MUTATION_META"
         err "Credentials missing for '$name'."
         return 1
     fi
@@ -571,7 +572,8 @@ mount_share_core() (
         return 0
     fi
     log "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
-    if mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,iocharset=utf8,vers=3.0"; then
+    local mount_diagnostic mount_failure=mount-failed
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1
@@ -579,6 +581,14 @@ mount_share_core() (
         log "Share '$name' mounted successfully."
         return 0
     fi
+    # Only an explicit CIFS permission-denied diagnostic is access-denied.
+    # It can mean invalid credentials OR a NAS share permission issue.
+    # Never forward arbitrary helper output into the queue or UI.
+    if grep -Eq '^mount error\(13\): Permission denied[[:space:]]*$' <<< "$mount_diagnostic"; then
+        mount_failure=access-denied
+        err "SMB access denied; check credentials and NAS share permissions."
+    fi
+    [[ -z $MUTATION_META ]] || printf '%s\n' "$mount_failure" >> "$MUTATION_META"
     err "Failed to mount '$name'."
     return 1
 )
@@ -1827,7 +1837,9 @@ main() {
         MUTATION_META="$(mktemp)" || { rm -f "$tmp"; return 1; }
         dispatch "${args[@]}" >"$tmp" 2>&1
         status=$?
-        python3 - "$status" "$tmp" "$MUTATION_META" <<'PY'
+        local single_mount=0
+        [[ ${#args[@]} == 2 && ${args[0]} == mount ]] && single_mount=1
+        python3 - "$status" "$tmp" "$MUTATION_META" "$single_mount" <<'PY'
 import json,sys
 status=int(sys.argv[1])
 with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
@@ -1843,8 +1855,11 @@ except (json.JSONDecodeError, TypeError):
 if "output" in response:
     with open(sys.argv[3], encoding="utf-8") as meta:
         fields=meta.read().splitlines()
-    if len(fields)==2 and fields[0] in ("share","attachment"):
+    if len(fields) in (2,3) and fields[0] in ("share","attachment"):
         response["resource"]={"type":fields[0],"id":fields[1]}
+    if status != 0 and sys.argv[4]=="1" and len(fields)==3 and fields[0]=="share" and fields[2] in (
+        "credential-missing", "access-denied", "mount-failed"):
+        response["result_code"]=fields[2]
 print(json.dumps(response, separators=(",", ":")))
 PY
         rm -f "$tmp" "$MUTATION_META"
