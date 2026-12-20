@@ -1,6 +1,6 @@
 # Authorized reconciliation executor — proposed design
 
-Status: design for approval, no mutating queue executor implemented. Standalone read-only preview passed live validation. Manual node reconciliation is an explicit user operation; the observation watcher never repairs drift.
+Status: startup-only reconcile-apply implemented and isolated-tested. The standalone read-only preview and background service passed live validation. Live apply validation pending; original design and next stages below.
 
 ## Contract and safety boundary
 
@@ -38,3 +38,11 @@ Worker records durable claim before effect and persists per-step intent/result, 
 3. Implement local credential provisioning evidence, guarded mount-only and separate explicit mount operation; verify mount on an unused assigned node and active guest protection. Registration, destructive actions, attachment reconciliation, migration/HA, clustered writes and authenticated web broker require separate workflows/tests.
 
 No background auto-reconciliation. No additional database, broker daemon or network listener is required by this proposed executor. Keep operation execution standalone-only until distributed semantics are validated on a real cluster.
+
+## Implemented startup-only apply (standalone)
+
+`operation_queue.py prepare-apply PREVIEW_ID --share SHARE_ID` prepares a single-share request from an unexpired persisted preview and fresh `startup_guard` preflight. Only a consistent/no-op share or one with exactly startup-policy drift is eligible. Inspect the returned request and approval digest, then submit the exact request JSON with `enqueue FILE --approve-digest DIGEST` as root. The digest provides exact content binding, not independent cryptographic authentication; the root-only trusted submission boundary is mandatory. The immutable approval includes preview ID and digest and the preflight state/unit hash, target, desired revision and catalog fingerprint; expiry cannot outlive the preview. A node preview may authorize individual shares independently, but this version applies only one share per request.
+
+The worker claims before execution. `startup_apply.py` acquires global-config, registration and attachment locks in order. It requires the verified locking-compatible CLI SHA-256 (new CLI versions require review and an allowlist update), exact fresh matching preflight, persisted successful preview, unchanged request/claim, and valid expiry immediately before the action. With those locks held it calls only fixed `systemctl enable UNIT` or `systemctl disable UNIT`, without start, stop or --now; no shell. It verifies the same mount, service state, unit hash and catalog with only startup state changed. Identical current/desired state is a verified no-op. Changed evidence or lock contention before action blocks; any command/postflight failure after attempted mutation is uncertain. No automatic retry, rollback, or repair of another resource. Successful postflight represents point-in-time evidence, even when publication happens after expiry. Existing root out-of-band operations are not guaranteed serialized. The observer remains read-only and no new service/dependency is required.
+
+Validation: 16 new isolated tests, 202 Python tests total plus 84 CLI checks from the preceding locking revision. Unit verification passed; real effect and cluster behavior are not yet validated. Initial live test should use a consistent share for a no-op; separately approve a disposable share for actual enable/disable tests. No live changes to the working share for test purposes.
