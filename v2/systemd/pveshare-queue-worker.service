@@ -1,0 +1,21 @@
+[Unit]
+Description=PVE Share Manager reconciliation queue worker
+After=pve-cluster.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/pveshare-watcher
+ExecStart=/usr/bin/python3 -B /opt/pveshare-watcher/queue_worker.py run
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

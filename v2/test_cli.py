@@ -27,18 +27,35 @@ initialize_directories() { :; }
 install_dependencies() { :; }
 systemctl() {
     echo "$*" >> calls
+    if [[ $LOCK_CHECK == 1 ]]; then
+        case "$1" in
+            enable|disable|start|stop|daemon-reload)
+                if flock -n "$LOCK_DIR/registration.lock" true; then
+                    echo "registration lock missing at $1" >> calls; return 1
+                fi
+                if ! flock -n "$LOCK_DIR/attachments.lock" true; then
+                    echo "callback lock blocked at $1" >> calls; return 1
+                fi
+                echo "lock-check $1" >> calls ;;
+        esac
+    fi
     case "$1" in
-        is-active) return 3 ;;
-        is-enabled) [[ $BUS_DOWN ]] || echo disabled; return 1 ;;
+        start)
+            if [[ $CALLBACK == 1 && $2 == share-manager@*.service ]]; then
+                local callback_id="${2#share-manager@}"
+                bash cli --json mount "${callback_id%.service}" || return 1
+            fi ;;
+        is-active) [[ $ACTIVE == 1 ]] && return 0; return 3 ;;
+        is-enabled) [[ $BUS_DOWN ]] && return 1; if [[ $POLICY_ENABLED == 1 ]]; then echo enabled; return 0; fi; echo disabled; return 1 ;;
         daemon-reload) return "${RELOAD:-0}" ;;
     esac
 }
 mountpoint() { return "${MP:-32}"; }
-mount() { return 1; }
+mount() { [[ -z ${MOUNT_DIAG:-} ]] || printf "%s\n" "$MOUNT_DIAG" >&2; return 1; }
 umount() { echo umount >> calls; return 1; }
 fuser() { return 1; }
 findmnt() { if [[ $* == *FSTYPE ]]; then echo cifs; else echo //nas/Media; fi; }
-pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ ${SET:-0} == 0 && ${APPLY:-0} == 1 ]]; then
+pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ $1 == status ]]; then echo "status: ${GUEST_STATUS:-running}"; elif [[ ${SET:-0} == 0 && ${APPLY:-0} == 1 ]]; then
     if [[ $3 == --delete ]]; then : > guest; else echo "${3#--}: $4" > guest; fi
     else return "${SET:-0}"; fi; }
 qm() { pct "$@"; }
@@ -73,11 +90,12 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "${0##*/} $*" >> calls
 case "$1" in
     config) cat guest ;;
+    status) echo "status: ${GUEST_STATUS:-running}" ;;
     exec) cat runtime ;;
     get) cat mapping ;;
     guest) cat agent ;;
     is-enabled) [[ $UNIT ]] || exit 4; echo "$UNIT"; [[ $UNIT != not-found ]] || exit 4 ;;
-    is-active) echo inactive; exit 3 ;;
+    is-active) echo "${ACTIVE_STATE:-inactive}"; exit 3 ;;
     *) exit 1 ;;
 esac
 """)
@@ -100,6 +118,28 @@ esac
         return cli('shares','--name',name,'--dsm-ip',host,'--username','audit','--password-stdin',*args,**env)
     def inventory():
         return cli('list')['shares']
+    if "--startup-slice" in sys.argv:
+        assert add("Media")["ok"]
+        sid=inventory()[0]["id"]
+        assert cli("attachment","--share",sid,"--type","vm","--vmid","102")["ok"]
+        d=cli("status",ACTIVE_STATE="activating",UNIT="enabled")
+        check("Transitional startup service is observable without warning",d["ok"] and not d["errors"] and d["attachments"][0]["service_active"]=="activating")
+        sys.exit(bool(failures))
+    if "--attachment-slice" in sys.argv:
+        assert add("Media")["ok"]
+        row=inventory()[0]
+        sid,path=row["id"],row["mount_point"]
+        result=cli("attachment","--share",sid,"--type","lxc","--vmid","101","--guest-path","/data")
+        assert result["ok"],result
+        aid=result["resource"]["id"]
+        (root/"mountinfo").write_text(f"1 0 0:1 / / rw - ext4 /dev/root rw\n2 1 0:4 / {path} rw - cifs //nas/Media rw\n")
+        check("Guard refuses running CT attach",not cli("attach",aid,"--require-stopped",MP="0",GUEST_STATUS="running",APPLY="1")["ok"] and "pct set" not in calls.read_text())
+        check("Guard allows stopped CT attach",cli("attach",aid,"--require-stopped",MP="0",GUEST_STATUS="stopped",APPLY="1")["ok"])
+        observed=cli("status",GUEST_STATUS="stopped")
+        check("Stopped CT reports configured device, absent runtime",observed["attachments"][0]["configured"] and observed["attachments"][0]["runtime"]=="absent" and "pct exec" not in calls.read_text())
+        check("Guard refuses running CT detach",not cli("detach",aid,"--require-stopped",GUEST_STATUS="running",APPLY="1")["ok"] and "pct set" not in calls.read_text())
+        check("Guard allows stopped CT detach",cli("detach",aid,"--require-stopped",GUEST_STATUS="stopped",APPLY="1")["ok"])
+        sys.exit(bool(failures))
     check('Empty inventory',inventory()==[])
     check('Combined status flags accepted in either order',all(cli('status',*flags)['ok'] for flags in [('--probe-vms','--check-connectivity'),('--check-connectivity','--probe-vms')]))
     a=add('Media')
@@ -109,6 +149,16 @@ esac
     sid=row['id']
     path=row['mount_point']
     check('Credentials private and absent from output',(root/'creds'/sid).stat().st_mode & 0o777 == 0o600 and 'fake-test-value' not in str((a,row)))
+    denied=cli('mount',sid,MOUNT_DIAG='mount error(13): Permission denied')
+    check('Explicit CIFS access denied is typed',not denied['ok'] and denied['result_code']=='access-denied' and denied['resource']['id']==sid)
+    failure=cli('mount',sid,MOUNT_DIAG='arbitrary helper output fake-test-value')
+    check('Unknown mount failure is not authentication proof',not failure['ok'] and failure['result_code']=='mount-failed' and 'fake-test-value' not in failure['output'])
+    credential=root/'creds'/sid
+    credential.rename(credential.with_suffix('.saved'))
+    missing=cli('mount',sid)
+    check('Missing credential is distinct from access denied',not missing['ok'] and missing['result_code']=='credential-missing')
+    credential.with_suffix('.saved').rename(credential)
+    check('Bulk mount failure is not attributed to one share','result_code' not in cli('mount', MOUNT_DIAG='mount error(13): Permission denied'))
     check('Unavailable systemd represented as unknown',row['service_enabled'] is None)
     (root/'mountinfo').write_text(f'22 1 0:44 / {path} rw - ext4 /dev/local rw\n')
     check('Foreign filesystem never reported as expected share',inventory()[0]['mounted'] is not True)
@@ -149,6 +199,33 @@ esac
             output,_=worker.communicate(timeout=6)
         check(operation+' waits for common infrastructure lock',waiting and json.loads(output)['resource']['id']==sid)
 
+    # Service mutations retain the registration lock but leave the core lock
+    # available to synchronous systemd callbacks. The start mock actually
+    # invokes the CLI mount command in a separate Bash process.
+    result=cli('shares','--name',sid,'--enable',MP='0',LOCK_CHECK='1',CALLBACK='1')
+    check('Share enable holds registration lock across systemd callback',
+          result['ok'] and 'lock-check enable' in calls.read_text() and 'lock-check start' in calls.read_text())
+    result=cli('shares','--name',sid,'--disable',ACTIVE='1',LOCK_CHECK='1',POLICY_ENABLED='1')
+    check('Share disable holds registration lock without blocking stop callback',
+          result['ok'] and 'lock-check stop' in calls.read_text() and 'lock-check disable' in calls.read_text())
+    # A competing attachment startup operation must not even rewrite units
+    # until the registration lock is released.
+    calls.write_text('')
+    with (root/'locks'/'registration.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        worker=subprocess.Popen(['bash','cli','--json','enable-attachment',aid],cwd=root,
+            env=dict(PATH=str(root)+':/usr/bin:/bin',TMPDIR=tmp,LC_ALL='C',MP='0',APPLY='1',LOCK_CHECK='1'),
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        time.sleep(0.25)
+        waiting=worker.poll() is None and not calls.read_text()
+        fcntl.flock(lock,fcntl.LOCK_UN)
+        output,_=worker.communicate(timeout=6)
+    check('Attachment startup waits for registration lock and permits callback',
+          waiting and json.loads(output)['ok'] and 'lock-check start' in calls.read_text()
+          and 'lock-check daemon-reload' in calls.read_text())
+    result=cli('disable-attachment',aid,ACTIVE='1',APPLY='1',LOCK_CHECK='1',POLICY_ENABLED='1')
+    check('Attachment disable holds registration lock and permits callback',
+          result['ok'] and 'lock-check stop' in calls.read_text() and 'lock-check disable' in calls.read_text())
     check('Reject identical registration',not cli(*opts)['ok'])
     check('Prevent referenced share removal',not cli('remove',sid,'--yes')['ok'])
     check('Attach to free slot',cli('attach',aid,MP='0',APPLY='1')['ok'] and 'pct set 101 --mp0 ' in calls.read_text())
@@ -187,7 +264,7 @@ esac
     check('Attach cleanup test guest',cli('attach',cleanup_id,MP='0',APPLY='1')['ok'])
     result=cli('disable-attachment',cleanup_id,APPLY='1')
     check('Disable attachment preserves stdout and reports success',result['ok'] and 'Startup disabled' in result.get('output','') and 'ATTACHED=0' in cleanup_record.read_text())
-    result=cli('remove-attachment',cleanup_id)
+    result=cli('remove-attachment',cleanup_id,LOCK_CHECK='1')
     check('Remove attachment preserves stdout and confirms deletion',result['ok'] and 'configuration removed' in result.get('output','') and not cleanup_record.exists() and not cleanup_unit.exists())
     guest.write_text('')
     vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/files']

@@ -320,7 +320,7 @@ def probe(*args):
         p=subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, timeout=4, text=True, errors="replace")
         if p.returncode == 0 or (args[0]=="systemctl" and p.stdout.strip() in
-                ("disabled","masked","inactive","failed","static","masked-runtime","not-found")):
+                ("disabled","masked","inactive","failed","static","masked-runtime","not-found","activating","deactivating","reloading")):
             return p.stdout.strip()
     except (OSError,subprocess.TimeoutExpired):
         pass
@@ -495,10 +495,15 @@ def guest(a):
             if not ct: a["mapping_matches"]=mapping(tag,path)
         a["slot_conflict"]=conflict or len(matches)>1
     if ct and share and a["guest_path"]:
-        table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
-        identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
-        a["runtime"]=inspect(table,a["guest_path"],identity)
-        if table is not None: a["observed_guest_paths"]=[a["guest_path"]] if a["runtime"]=="matching" else []
+        status=probe("pct","status",vmid)
+        if status=="status: stopped":
+            a["runtime"]="absent"
+            a["observed_guest_paths"]=[]
+        elif status=="status: running":
+            table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
+            identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
+            a["runtime"]=inspect(table,a["guest_path"],identity)
+            if table is not None: a["observed_guest_paths"]=[a["guest_path"]] if a["runtime"]=="matching" else []
     elif not ct and vm_probe=="1":
         table=vm_mount_table(vmid)
         if table is None:
@@ -555,6 +560,7 @@ mount_share_core() (
     report_resource share "$SHARE_ID" || return 1
     cred_file="$(share_credentials_path "$SHARE_ID")"
     if [[ ! -f "$cred_file" || -L "$cred_file" ]]; then
+        [[ -z $MUTATION_META ]] || printf "%s\n" "credential-missing" >> "$MUTATION_META"
         err "Credentials missing for '$name'."
         return 1
     fi
@@ -571,7 +577,8 @@ mount_share_core() (
         return 0
     fi
     log "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
-    if mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,iocharset=utf8,vers=3.0"; then
+    local mount_diagnostic mount_failure=mount-failed
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1
@@ -579,6 +586,14 @@ mount_share_core() (
         log "Share '$name' mounted successfully."
         return 0
     fi
+    # Only an explicit CIFS permission-denied diagnostic is access-denied.
+    # It can mean invalid credentials OR a NAS share permission issue.
+    # Never forward arbitrary helper output into the queue or UI.
+    if grep -Eq '^mount error\(13\): Permission denied[[:space:]]*$' <<< "$mount_diagnostic"; then
+        mount_failure=access-denied
+        err "SMB access denied; check credentials and NAS share permissions."
+    fi
+    [[ -z $MUTATION_META ]] || printf '%s\n' "$mount_failure" >> "$MUTATION_META"
     err "Failed to mount '$name'."
     return 1
 )
@@ -999,7 +1014,9 @@ add_share() (
         log "Share '$name' configured (id=$share_id)."
     fi
 
-    exec {registration_fd}>&-
+    # Retain registration lock through startup policy and unit changes.
+    # systemd callbacks take attachments.lock only; never hold that lock
+    # while synchronously starting or stopping a service.
     # Apply requested state changes using the unique share ID.
     if [[ -n "$share_id" ]]; then
         name="$share_id"
@@ -1159,7 +1176,9 @@ save_attachment() {
 }
 
 migrate_legacy_attachment_records() (
-    local lock_fd cfg old_file id
+    local registration_fd lock_fd cfg old_file id
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     acquire_attachment_lock lock_fd || return 1
     # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     shopt -s nullglob
@@ -1283,6 +1302,13 @@ if isinstance(row,str): row=dict(x.split("=",1) for x in row.split(","))
 sys.exit(0 if row["node"]==sys.argv[1] and row["path"]==sys.argv[2] else 1)' "$node" "$path"
 }
 
+require_stopped_attachment_guest() {
+    local type="$1" vmid="$2" status
+    if [[ $type == lxc ]]; then status="$(pct status "$vmid")" || return 1
+    else status="$(qm status "$vmid")" || return 1; fi
+    [[ $status == "status: stopped" ]] || { err "Queued attachment action requires a stopped guest."; return 1; }
+}
+
 attach_configured_attachment() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
@@ -1290,6 +1316,7 @@ attach_configured_attachment() (
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
+    if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
     report_resource attachment "$id" || return 1
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
     load_share_config "$saved_share_id" || return 1
@@ -1385,6 +1412,7 @@ detach_configured_attachment() (
     local id="$1" guest_config="" current="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
+    if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
     report_resource attachment "$id" || return 1
     if [[ ${ATTACHED:-0} != 1 ]]; then
         if [[ $TYPE == lxc ]]; then
@@ -1469,16 +1497,19 @@ UNIT
     systemctl daemon-reload
 }
 
-enable_attachment_startup() {
-    local id="$1" service
+enable_attachment_startup() (
+    local id="$1" service registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     create_attachment_service "$id" || return 1
     service="$(attachment_service_name "$id")"
     systemctl enable "$service" || return 1
     systemctl start "$service" || return 1
     attach_configured_attachment "$id"
-}
+)
 
-disable_attachment_startup() {
+# Caller owns registration.lock. Removal must not reacquire it.
+disable_attachment_startup_locked() {
     local id="$1" service
     load_attachment "$id" || return 1
     require_local_guest "$TYPE" "$VMID" || return 1
@@ -1496,17 +1527,26 @@ disable_attachment_startup() {
     log "Startup disabled for attachment '$id'."
 }
 
-remove_configured_attachment() {
-    local id="$1" service
+disable_attachment_startup() (
+    local registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
+    disable_attachment_startup_locked "$@"
+)
+
+remove_configured_attachment() (
+    local id="$1" service registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     load_attachment "$id" || return 1
     require_local_guest "$TYPE" "$VMID" || return 1
     report_resource attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
-    disable_attachment_startup "$id" || return 1
+    disable_attachment_startup_locked "$id" || return 1
     rm -f -- "$(attachment_config_path "$id")" "$SYSTEMD_DIR/$service" || return 1
     systemctl daemon-reload || return 1
     log "Attachment '$id' configuration removed."
-}
+)
 
 list_attachments() {
     live_inventory attachments | python3 -c '
@@ -1734,8 +1774,8 @@ dispatch() {
     case "$command" in
         add|shares) add_share "$@" ;;
         attachment|configure-attachment) configure_attachment "$@" ;;
-        attach) (($# == 1)) || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID"; return 2; }; attach_configured_attachment "$1" ;;
-        detach) (($# == 1)) || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID"; return 2; }; detach_configured_attachment "$1" ;;
+        attach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID [--require-stopped]"; return 2; }; attach_configured_attachment "$@" ;;
+        detach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID [--require-stopped]"; return 2; }; detach_configured_attachment "$@" ;;
         enable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH enable-attachment ATTACHMENT_ID"; return 2; }; enable_attachment_startup "$1" ;;
         disable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH disable-attachment ATTACHMENT_ID"; return 2; }; disable_attachment_startup "$1" ;;
         remove-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH remove-attachment ATTACHMENT_ID"; return 2; }; remove_configured_attachment "$1" ;;
@@ -1811,7 +1851,9 @@ main() {
         MUTATION_META="$(mktemp)" || { rm -f "$tmp"; return 1; }
         dispatch "${args[@]}" >"$tmp" 2>&1
         status=$?
-        python3 - "$status" "$tmp" "$MUTATION_META" <<'PY'
+        local single_mount=0
+        [[ ${#args[@]} == 2 && ${args[0]} == mount ]] && single_mount=1
+        python3 - "$status" "$tmp" "$MUTATION_META" "$single_mount" <<'PY'
 import json,sys
 status=int(sys.argv[1])
 with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
@@ -1827,8 +1869,11 @@ except (json.JSONDecodeError, TypeError):
 if "output" in response:
     with open(sys.argv[3], encoding="utf-8") as meta:
         fields=meta.read().splitlines()
-    if len(fields)==2 and fields[0] in ("share","attachment"):
+    if len(fields) in (2,3) and fields[0] in ("share","attachment"):
         response["resource"]={"type":fields[0],"id":fields[1]}
+    if status != 0 and sys.argv[4]=="1" and len(fields)==3 and fields[0]=="share" and fields[2] in (
+        "credential-missing", "access-denied", "mount-failed"):
+        response["result_code"]=fields[2]
 print(json.dumps(response, separators=(",", ":")))
 PY
         rm -f "$tmp" "$MUTATION_META"
