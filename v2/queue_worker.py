@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone reconciliation-preview worker. No mount, service or guest mutations."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,8 @@ import operation_queue as q
 import watcher
 
 WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
+LOCK_WAIT_SECONDS = 3
+LOCK_BUSY = "Configuration writer is busy; retry after inspection"
 BLOCKERS = {"identity-conflict", "mount-conflict", "unexpected-local-registration",
             "unmanaged-local-share", "nas-unreachable", "service-failed"}
 
@@ -89,9 +91,26 @@ def plan(req, observation):
 
 
 @contextmanager
+def queue_lock(wait=LOCK_WAIT_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """Retry only the known transient cooperating lock contention, never a body error."""
+    deadline = clock() + wait
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(cm.local_writer_lock(q.LOCK))
+                break
+            except cm.ConfigError as exc:
+                left = deadline - clock()
+                if str(exc) != LOCK_BUSY or left <= 0:
+                    raise
+                sleep(min(0.1, left))
+        yield
+
+
+@contextmanager
 def production_store():
     node = cm.check_standalone()
-    with cm.local_writer_lock(q.LOCK):
+    with queue_lock():
         store = q.Store(q.DIRECTORY, node, cm.check_standalone,
                         lambda: cm.list_definitions(cm.DEFAULT_DIRECTORY))
         store.guard()
