@@ -1,6 +1,6 @@
 # Watcher — read-only observation and decision logic
 
-Status: approved design; initial one-shot read-only observer and pure comparison implemented in v2/watcher.py. Live pilot, scheduling, local snapshot persistence, transport and operation execution remain pending.
+Status: initial one-shot observer passed standalone live validation. Periodic read-only service and atomic local snapshot are implemented; service live validation, transport and operation execution remain pending.
 
 ## Responsibilities and trust boundaries
 
@@ -109,3 +109,23 @@ python3 v2/test_cli.py v2/pve_share_manager.sh
 ```
 
 36 isolated watcher tests, 61 configuration tests and 80 CLI regression checks passed. No actual PVE watcher run yet; live validation remains required. No new dependency or service is installed.
+
+## Standalone one-shot live validation
+
+Administrator-provided output on December 20, 2026 confirmed verified standalone mode, matching global/local share identity, active enabled host mount, NAS reachability and matching local VM attachment runtime. A separate detached VM's unavailable guest-agent probe produced an unknown runtime finding; one warning correctly prevented negative registration evidence. Existing working resources showed no drift. Credential and migration readiness correctly remained unknown/not validated. No independent access to the node or multi-node validation is claimed.
+
+## Periodic service and local snapshot (next slice)
+
+The separate watcher_service.py process uses the existing one-shot observation function; it does not change the CLI or the global catalog. Install verified watcher.py, config_manager.py and watcher_service.py together under root-owned /opt/pveshare-watcher/ and install v2/systemd/pveshare-watcher.service into /etc/systemd/system/. The unit runs as root because the CLI requires root, with restrictive runtime directory permissions, umask and NoNewPrivileges. It deliberately avoids filesystem/mount namespace virtualization that could obscure the host's mount observations. It orders after pve-cluster.service if started, but does not start that service. No additional package, timer, database or network listener.
+
+The service publishes /run/pveshare-watcher/status.json using same-directory atomic replacement with 0600 files and a 0700 systemd-managed directory. It takes an exclusive local observer lock (not a distributed lock) and uses one serial polling loop, with fixed delay after completion and bounded failure backoff. Normal polling defaults to 10 seconds, extended polling to 30 seconds; extended polls also supply normal observations. Extended connectivity runs by default. Recurring VM-agent inspection is disabled unless an operator explicitly adds --probe-vms to the service command; this probes all locally owned VM attachment guests. Optional --base-interval and --extended-interval are integer seconds (1–3600; extended not shorter than base). The CLI's own bounded read-only calls and cleanup still apply.
+
+Read the runtime snapshot with:
+
+```bash
+python3 -B /opt/pveshare-watcher/watcher_service.py status | python3 -m json.tool
+```
+
+The versioned snapshot has independent base and extended streams with last attempt, finish, error and last successful observation. A failed poll retains the prior success without refreshing its observed timestamp. A normal poll cannot overwrite the extended stream. Read-time freshness is unknown, fresh, degraded after a newer failed poll, stale after three configured intervals, or clock-uncertain. Fresh means age, not healthy: check per-resource findings, warning count and nullable observations. The reader reports whether extended and base node/mode/catalog fingerprints match; consumers must additionally check resource identity and owner continuity before displaying extended information alongside newer base state. There is no automatic field merge or repair. A partial successful poll may replace a previous observation with unknown fields; historical per-field last-known-good caching remains a future refinement. No dashboard transport yet. Snapshots are transient local runtime state: a new service run starts unknown, and systemd may remove /run state on stop/reboot. Do not treat a retained snapshot or a systemd active state as proof of an online node; future aggregation needs authenticated receipt timestamps.
+
+Validation: 17 isolated service/scheduler/snapshot tests, 36 watcher tests, 61 config tests, 80 CLI checks; systemd-analyze verify passed in the development environment. Live service start, actual polling/permissions, restart and workload preservation remain to validate on the standalone host. Cluster eligibility, authorization, queue, reconcile execution, synchronous guard and multi-node tests remain deferred.
