@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone queue metadata and preview claims. Never executes infrastructure operations."""
+"""Standalone queue metadata, explicit startup approval and worker claims."""
 import argparse
 import datetime as dt
 import hashlib
@@ -9,11 +9,14 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import tempfile
 
 import config_manager as cm
 import watcher
+import startup_guard
+import startup_apply
 
 DIRECTORY = cm.PVE_ROOT / "share-manager" / "operations"
 LOCK = cm.LOCK_DIRECTORY / "operations.lock"
@@ -27,10 +30,10 @@ REQUEST_FIELDS = {"schema_version", "operation_id", "operation_type", "target_no
 STATE_FIELDS = {"schema_version", "operation_id", "request_digest", "target_node",
                 "revision", "status", "updated_at", "result_code"}
 WORKER_FIELDS = STATE_FIELDS | {"claim", "result"}
-WORKER_CODES = {"succeeded": {"preview-generated"},
-                "blocked": {"configuration-changed", "request-expired", "preview-too-large"},
+WORKER_CODES = {"succeeded": {"preview-generated", "startup-already-consistent", "startup-policy-reconciled"},
+                "blocked": {"configuration-changed", "request-expired", "preview-too-large", "startup-preconditions-failed"},
                 "failed": {"observation-unavailable"},
-                "uncertain": {"abandoned-claim"}}
+                "uncertain": {"abandoned-claim", "startup-outcome-uncertain"}}
 FINDINGS = {"unmanaged-local-share", "unexpected-local-registration", "unknown-assignment",
             "identity-conflict", "missing-registration", "unknown-registration", "mount-conflict",
             "unknown-mount", "mount-drift", "unknown-startup-policy", "startup-policy-drift",
@@ -75,11 +78,13 @@ def digest(value):
 
 
 def validate_request(req):
-    need(isinstance(req, dict) and set(req) == REQUEST_FIELDS, "invalid-request-fields")
+    need(isinstance(req, dict) and set(req) in (REQUEST_FIELDS, REQUEST_FIELDS | {"approval"}), "invalid-request-fields")
     need(type(req["schema_version"]) is int and req["schema_version"] == 1, "invalid-schema")
     need(cm.matches(cm.ID, req["operation_id"]) and cm.matches(cm.NODE, req["target_node"]),
          "invalid-operation-identity")
-    need(req["operation_type"] == "reconcile-preview", "unsupported-operation")
+    kind = req["operation_type"]
+    need(kind in ("reconcile-preview", "reconcile-apply"), "unsupported-operation")
+    need(("approval" in req) == (kind == "reconcile-apply"), "invalid-approval-fields")
     need(req["actor"] == "local-root", "invalid-actor")
     scope, expected = req["scope"], req["expected"]
     need(isinstance(scope, dict) and isinstance(expected, dict), "invalid-scope")
@@ -94,6 +99,15 @@ def validate_request(req):
              and cm.matches(SHA, expected["share_digest"]), "invalid-share-scope")
     else:
         raise cm.ConfigError("invalid-scope")
+    if kind == "reconcile-apply":
+        need(scope["kind"] == "share", "apply-requires-share-scope")
+        approval = req["approval"]
+        need(isinstance(approval, dict) and set(approval) == {"preview_id", "preview_digest", "snapshot"}
+             and cm.matches(cm.ID, approval["preview_id"])
+             and approval["preview_id"] != req["operation_id"]
+             and cm.matches(SHA, approval["preview_digest"]), "invalid-approval")
+        snapshot = startup_apply.validate_snapshot(approval["snapshot"], req["target_node"], scope["share_id"])
+        need(snapshot["state"]["desired_revision"] == expected["share_revision"], "approval-revision-mismatch")
     duration = (timestamp(req["expires_at"]) - timestamp(req["requested_at"])).total_seconds()
     need(1 <= duration <= MAX_TTL, "invalid-request-lifetime")
     return req
@@ -177,11 +191,24 @@ def validate_state(state, req):
             need(status in WORKER_CODES and state["revision"] == 3
                  and isinstance(state["result_code"], str)
                  and state["result_code"] in WORKER_CODES[status], "invalid-worker-result")
+            is_apply = req["operation_type"] == "reconcile-apply"
+            need(state["result_code"] not in ({"preview-generated", "configuration-changed",
+                 "observation-unavailable", "preview-too-large"} if is_apply else
+                 {"startup-already-consistent", "startup-policy-reconciled",
+                  "startup-preconditions-failed", "startup-outcome-uncertain"}), "operation-result-mismatch")
             if status == "succeeded":
-                need(updated < timestamp(req["expires_at"]), "preview-expired")
-                validate_plan(state["result"], req)
-                observed = timestamp(state["result"]["observed_at"])
-                need(claimed <= observed <= updated, "invalid-preview-time")
+                if is_apply:
+                    expected = startup_apply.result_for(req["approval"]["snapshot"])
+                    result = state["result"]
+                    need(isinstance(result, dict) and type(result.get("changed")) is bool
+                         and type(result.get("desired_revision")) is int and result == expected
+                         and state["result_code"] == ("startup-policy-reconciled" if expected["changed"]
+                                                      else "startup-already-consistent"), "invalid-apply-result")
+                else:
+                    need(updated < timestamp(req["expires_at"]), "preview-expired")
+                    validate_plan(state["result"], req)
+                    observed = timestamp(state["result"]["observed_at"])
+                    need(claimed <= observed <= updated, "invalid-preview-time")
             else:
                 need(state["result"] is None, "unexpected-worker-result")
     return state
@@ -341,9 +368,58 @@ class Store:
                 except OSError:
                     pass
 
-    def enqueue(self, req):
+    def verify_preview(self, req):
+        approval = req["approval"]
+        preview = self.read(approval["preview_id"])
+        prior, outcome = preview["request"], preview["state"]
+        need(prior["operation_type"] == "reconcile-preview" and outcome["status"] == "succeeded",
+             "preview-not-successful")
+        plan = outcome["result"]
+        need(plan["plan_digest"] == approval["preview_digest"]
+             and plan["catalog_fingerprint"] == approval["snapshot"]["state"]["catalog_fingerprint"]
+             and plan["warning_count"] == 0, "preview-binding-mismatch")
+        need(timestamp(req["expires_at"]) <= timestamp(prior["expires_at"])
+             and timestamp(req["requested_at"]) >= timestamp(outcome["updated_at"]), "preview-approval-time")
+        sid = req["scope"]["share_id"]
+        rows = [row for row in plan["items"] if row["kind"] == "share" and row["id"] == sid]
+        snap = approval["snapshot"]
+        candidate = ("enable-startup-after-verification" if snap["state"]["desired_startup"] == "enabled"
+                     else "review-startup-only-disable")
+        need(len(rows) == 1 and rows[0]["desired_revision"] == snap["state"]["desired_revision"],
+             "preview-share-mismatch")
+        row = rows[0]
+        if snap["disposition"] == "consistent":
+            need(row["disposition"] == "consistent" and not row["findings"]
+                 and not row["candidate_actions"], "preview-state-mismatch")
+        else:
+            need(row["disposition"] == "review-required" and row["findings"] == ["startup-policy-drift"]
+                 and row["candidate_actions"] == [candidate], "preview-state-mismatch")
+
+    def prepare_apply(self, preview_id, snapshot, ttl=MAX_TTL):
+        need(type(ttl) is int and 1 <= ttl <= MAX_TTL, "invalid-request-lifetime")
+        prior = self.read(preview_id)
+        now = self.clock()
+        limit = min(ttl, int((timestamp(prior["request"]["expires_at"]) - now).total_seconds()))
+        need(limit >= 1, "preview-expired")
+        sid = snapshot["state"]["share_id"]
+        req = prepare(self.catalog(), self.node, sid, ttl=limit, now=now)
+        req["operation_type"] = "reconcile-apply"
+        need(prior["request"]["operation_type"] == "reconcile-preview"
+             and prior["state"]["status"] == "succeeded", "preview-not-successful")
+        req["approval"] = {"preview_id": preview_id,
+                           "preview_digest": prior["state"]["result"]["plan_digest"],
+                           "snapshot": snapshot}
+        validate_request(req)
+        self.verify_preview(req)
+        need(snapshot["state"]["catalog_fingerprint"] == watcher.fingerprint(self.catalog()),
+             "desired-configuration-changed")
+        return req
+
+    def enqueue(self, req, approval_digest=None):
         validate_request(req)
         self.guard()
+        is_apply = req["operation_type"] == "reconcile-apply"
+        need(not is_apply or approval_digest == digest(req), "explicit-approval-required")
         need(req["target_node"] == self.node, "wrong-target-node")
         oid = req["operation_id"]
         if self.available() and (os.path.lexists(self.path(oid, "request"))
@@ -364,8 +440,13 @@ class Store:
         self.available(create=True)
         def check_bound():
             check_time(req, self.clock())
+            if is_apply:
+                self.verify_preview(req)
+                need(req["approval"]["snapshot"]["state"]["catalog_fingerprint"]
+                     == watcher.fingerprint(self.catalog()), "desired-configuration-changed")
             need(req["expected"] == expectation(self.catalog(), req["scope"]),
                  "desired-configuration-changed")
+        check_bound()
         # Two records are not a transaction. A missing counterpart is never
         # recreated automatically, even on retry: operator review is required.
         self.publish(self.path(oid, "request"), req, before=check_bound)
@@ -406,7 +487,7 @@ class Store:
         state = validate_state({**prior, "status": status, "revision": 3, "updated_at": iso(now),
                                 "result_code": code, "result": result}, req)
         def verify():
-            if status == "succeeded":
+            if status == "succeeded" and req["operation_type"] == "reconcile-preview":
                 check_time(req, self.clock())
                 need(req["expected"] == expectation(self.catalog(), req["scope"]),
                      "desired-configuration-changed")
@@ -422,9 +503,14 @@ def main(argv=None):
     p = sub.add_parser("prepare", help="Prepare a read-only reconciliation preview request; no writes")
     p.add_argument("--share")
     p.add_argument("--ttl", type=int, default=MAX_TTL)
+    p = sub.add_parser("prepare-apply", help="Prepare one startup-policy apply from a successful preview")
+    p.add_argument("preview_id")
+    p.add_argument("--share", required=True)
+    p.add_argument("--ttl", type=int, default=MAX_TTL)
     sub.add_parser("list")
     p = sub.add_parser("enqueue")
     p.add_argument("file", type=Path)
+    p.add_argument("--approve-digest")
     p = sub.add_parser("get")
     p.add_argument("operation_id")
     for cmd in ("cancel", "expire"):
@@ -435,14 +521,18 @@ def main(argv=None):
     try:
         need(os.geteuid() == 0, "queue-requires-root")
         node = cm.check_standalone()
+        snapshot = startup_guard.inspect(args.share) if args.command == "prepare-apply" else None
         with cm.local_writer_lock(LOCK):
             store = Store(DIRECTORY, node, cm.check_standalone,
                           lambda: cm.list_definitions(cm.DEFAULT_DIRECTORY))
             store.guard()
             if args.command == "prepare":
                 data = {"request": prepare(store.catalog(), node, args.share, args.ttl)}
+            elif args.command == "prepare-apply":
+                request = store.prepare_apply(args.preview_id, snapshot, args.ttl)
+                data = {"request": request, "approval_digest": digest(request)}
             elif args.command == "enqueue":
-                data = store.enqueue(cm.read_json(args.file))
+                data = store.enqueue(cm.read_json(args.file), args.approve_digest)
             elif args.command == "list":
                 data = store.list()
             elif args.command == "get":
@@ -457,7 +547,7 @@ def main(argv=None):
     except cm.ConfigError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, separators=(",", ":")))
         return 1
-    except (OSError, ValueError, OverflowError, RecursionError, TypeError):
+    except (OSError, ValueError, OverflowError, RecursionError, TypeError, subprocess.SubprocessError):
         print(json.dumps({"ok": False, "error": "queue-unavailable"}, separators=(",", ":")))
         return 1
 
