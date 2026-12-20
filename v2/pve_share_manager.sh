@@ -495,10 +495,15 @@ def guest(a):
             if not ct: a["mapping_matches"]=mapping(tag,path)
         a["slot_conflict"]=conflict or len(matches)>1
     if ct and share and a["guest_path"]:
-        table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
-        identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
-        a["runtime"]=inspect(table,a["guest_path"],identity)
-        if table is not None: a["observed_guest_paths"]=[a["guest_path"]] if a["runtime"]=="matching" else []
+        status=probe("pct","status",vmid)
+        if status=="status: stopped":
+            a["runtime"]="absent"
+            a["observed_guest_paths"]=[]
+        elif status=="status: running":
+            table=mounts(probe("pct","exec",vmid,"--","cat","/proc/self/mountinfo"))
+            identity=("cifs","//"+share["dsm_ip"]+"/"+share["name"],posixpath.normpath("/"+a["subdir"]))
+            a["runtime"]=inspect(table,a["guest_path"],identity)
+            if table is not None: a["observed_guest_paths"]=[a["guest_path"]] if a["runtime"]=="matching" else []
     elif not ct and vm_probe=="1":
         table=vm_mount_table(vmid)
         if table is None:
@@ -1297,6 +1302,13 @@ if isinstance(row,str): row=dict(x.split("=",1) for x in row.split(","))
 sys.exit(0 if row["node"]==sys.argv[1] and row["path"]==sys.argv[2] else 1)' "$node" "$path"
 }
 
+require_stopped_attachment_guest() {
+    local type="$1" vmid="$2" status
+    if [[ $type == lxc ]]; then status="$(pct status "$vmid")" || return 1
+    else status="$(qm status "$vmid")" || return 1; fi
+    [[ $status == "status: stopped" ]] || { err "Queued attachment action requires a stopped guest."; return 1; }
+}
+
 attach_configured_attachment() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
@@ -1304,6 +1316,7 @@ attach_configured_attachment() (
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
+    if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
     report_resource attachment "$id" || return 1
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
     load_share_config "$saved_share_id" || return 1
@@ -1399,6 +1412,7 @@ detach_configured_attachment() (
     local id="$1" guest_config="" current="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
+    if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
     report_resource attachment "$id" || return 1
     if [[ ${ATTACHED:-0} != 1 ]]; then
         if [[ $TYPE == lxc ]]; then
@@ -1760,8 +1774,8 @@ dispatch() {
     case "$command" in
         add|shares) add_share "$@" ;;
         attachment|configure-attachment) configure_attachment "$@" ;;
-        attach) (($# == 1)) || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID"; return 2; }; attach_configured_attachment "$1" ;;
-        detach) (($# == 1)) || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID"; return 2; }; detach_configured_attachment "$1" ;;
+        attach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID [--require-stopped]"; return 2; }; attach_configured_attachment "$@" ;;
+        detach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID [--require-stopped]"; return 2; }; detach_configured_attachment "$@" ;;
         enable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH enable-attachment ATTACHMENT_ID"; return 2; }; enable_attachment_startup "$1" ;;
         disable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH disable-attachment ATTACHMENT_ID"; return 2; }; disable_attachment_startup "$1" ;;
         remove-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH remove-attachment ATTACHMENT_ID"; return 2; }; remove_configured_attachment "$1" ;;
