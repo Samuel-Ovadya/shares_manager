@@ -10,6 +10,7 @@ Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share di
 |---|---|
 | [Architecture](docs/architecture.md) | Current components, persistence, data flows and target datacenter architecture |
 | [CLI reference](docs/cli.md) | Installation, options, examples and lifecycle semantics |
+| [Cluster integration design](docs/cluster-integration.md) | Target architecture and staged cluster readiness |
 | [Status contract](docs/status-contract.md) | JSON schema v1, observed state, errors and integration guidance |
 | [Operations](docs/operations.md) | Prerequisites, safe operation, recovery, backups and troubleshooting |
 | [Validation](v2/CLI-validation.md) | Automated and live PVE tests, known limits and remaining coverage |
