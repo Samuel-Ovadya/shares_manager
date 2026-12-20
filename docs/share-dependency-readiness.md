@@ -1,0 +1,11 @@
+# Share dependency readiness — read-only
+
+The watcher adds an advisory share_dependencies object (schema 1). Each row links a share and a node, or a null node for an unresolved desired owner. Local assignment and mount policy are separate from attachment evidence. Required attachments combine desired-attached, observed-configured, and observed-runtime sources by ID. A configured native device requires the share even when startup policy is disabled; a detached registration alone does not. Only CLI-observed local configuration/runtime provides positive legacy evidence. A remote desired owner follows the live guest roster; membership cannot prove remote mount or device readiness.
+
+Local mount_readiness reflects verified identity and actual mount state (matching, absent, conflict, unknown). Missing registration does not establish an unmounted path. Exposure-risk findings warn of a missing or conflicting filesystem with observed attachment evidence and do not veto a guest operation. Credentials remain separate and migration readiness remains not-validated. A non-quorate or ambiguous roster cannot establish owner eligibility.
+
+Independent configured distribution and startup mount policy remain visible whether attachments exist or not. Explicit manual mount requests are already independent operations; a persistent forced-runtime-mount flag is not implemented and must not be invented or inferred from mount status. This slice introduces no desired-schema change, automatic placement expansion, mount, attachment mutation, repair, hook, or blocking dependency.
+
+Validation: 140 isolated tests passed (watcher, watcher service, config manager, attachment catalog). Includes legacy attachment without startup, detached registration, remote owner, missing mount exposure warning, merged evidence, unresolved owner/no quorum, and missing share definition. Standalone live validation of this increment and multi-node tests remain pending.
+
+Standalone live validation (2026-12-20, administrator output): pinned checksums passed, observation succeeded, one assigned local share had matching mount and independent always policy; only the configured VM 102 attachment was required (observed-configured). The detached VM was excluded. Credentials remained unverified, migration not validated, no findings. Actual multi-node validation remains pending.
