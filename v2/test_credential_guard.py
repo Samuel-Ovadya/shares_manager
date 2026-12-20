@@ -1,5 +1,6 @@
 """Isolated local credential evidence and provisioning tests; no real secrets."""
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,75 @@ class CredentialTests(unittest.TestCase):
         self.cred.parent.chmod(0o755)
         self.assertEqual(self.status(), "invalid")
 
+    def test_update_replaces_only_bound_secret_and_manifest(self):
+        self.legacy()
+        g.bind(self.record, NODE, "adopt", base=self.base)
+        token = g.update_token(self.record, NODE, self.base)
+        replacement = b"username=new-user\npassword=new-fixture\n"
+        self.assertTrue(g.update(self.record, NODE, replacement, token, self.base))
+        self.assertEqual(self.cred.read_bytes(), replacement)
+        self.assertEqual(self.cred.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.status(), "provisioned")
+        self.assertNotEqual(token, g.update_token(self.record, NODE, self.base))
+        self.assertEqual(list(self.cred.parent.iterdir()), [self.cred])
+        _, manifest = g.paths(self.record, self.base)
+        self.assertNotIn("new-fixture", manifest.read_text())
+        self.assertNotIn("new-user", manifest.read_text())
+
+    def test_update_rejects_replay_and_stale_token(self):
+        g.bind(self.record, NODE, "provision", DATA, self.base)
+        token = g.update_token(self.record, NODE, self.base)
+        g.update(self.record, NODE, DATA, token, self.base)
+        with self.assertRaisesRegex(cm.ConfigError, "credential-state-changed"):
+            g.update(self.record, NODE, DATA, token, self.base)
+        self.cred.write_bytes(DATA)
+        with self.assertRaisesRegex(cm.ConfigError, "credential-state-changed"):
+            g.update(self.record, NODE, DATA, token, self.base)
+
+    def test_update_can_repair_missing_or_stale_bound_file(self):
+        g.bind(self.record, NODE, "provision", DATA, self.base)
+        self.cred.unlink()
+        self.assertEqual(self.status(), "missing")
+        g.update(self.record, NODE, DATA, g.update_token(self.record, NODE, self.base), self.base)
+        self.cred.write_bytes(DATA + b"invalid old data")
+        self.assertEqual(self.status(), "unverified")
+        g.update(self.record, NODE, DATA, g.update_token(self.record, NODE, self.base), self.base)
+        self.assertEqual(self.status(), "provisioned")
+
+    def test_update_cannot_overwrite_unbound_or_wrong_identity(self):
+        self.legacy()
+        self.assertIsNone(g.update_token(self.record, NODE, self.base))
+        g.bind(self.record, NODE, "adopt", base=self.base)
+        self.assertIsNone(g.update_token(desired(server="other.test"), NODE, self.base))
+        with self.assertRaises(cm.ConfigError):
+            g.update(desired(server="other.test"), NODE, DATA, "0"*64, self.base)
+        self.assertEqual(self.cred.read_bytes(), DATA)
+
+    def test_update_rejects_unsafe_file_and_invalid_input(self):
+        g.bind(self.record, NODE, "provision", DATA, self.base)
+        token = g.update_token(self.record, NODE, self.base)
+        with self.assertRaises(cm.ConfigError):
+            g.update(self.record, NODE, b"invalid", token, self.base)
+        self.cred.chmod(0o644)
+        self.assertIsNone(g.update_token(self.record, NODE, self.base))
+        with self.assertRaises(cm.ConfigError):
+            g.update(self.record, NODE, DATA, token, self.base)
+
+    def test_manifest_failure_leaves_unverified_not_false_success(self):
+        g.bind(self.record, NODE, "provision", DATA, self.base)
+        token = g.update_token(self.record, NODE, self.base)
+        real = g.publish_new
+        def fail_manifest(path, payload, **kwargs):
+            if path != self.cred:
+                raise OSError("injected failure")
+            return real(path, payload, **kwargs)
+        with patch.object(g, "publish_new", side_effect=fail_manifest), self.assertRaises(OSError):
+            g.update(self.record, NODE, DATA, token, self.base)
+        self.assertEqual(self.status(), "unverified")
+        g.update(self.record, NODE, DATA, g.update_token(self.record, NODE, self.base), self.base)
+        self.assertEqual(self.status(), "provisioned")
+
+
 
 class OperationTests(unittest.TestCase):
     def test_adopt_requires_matching_registration(self):
@@ -166,6 +236,43 @@ class OperationTests(unittest.TestCase):
             result = g.perform(SID, "provision", DATA)
             bind.assert_called_once_with(desired(), NODE, "provision", DATA)
             self.assertFalse(result["authentication_verified"])
+
+    def test_update_requires_matching_registration(self):
+        with patch.object(g.os, "geteuid", return_value=0), \
+             patch.object(cm, "check_standalone", return_value=NODE), \
+             patch.object(g, "assigned_record", return_value=desired()), \
+             patch.object(cm, "local_writer_lock", side_effect=lambda p: nullcontext()), \
+             patch.object(watcher, "observe", return_value=compare(obs=inventory(shares=[]))), \
+             patch.object(g, "update") as update:
+            with self.assertRaisesRegex(cm.ConfigError, "local-registration"):
+                g.perform(SID, "update", DATA, "0"*64)
+            update.assert_not_called()
+
+    def test_update_dispatch_no_service_or_mount(self):
+        with patch.object(g.os, "geteuid", return_value=0), \
+             patch.object(cm, "check_standalone", return_value=NODE), \
+             patch.object(g, "assigned_record", return_value=desired()), \
+             patch.object(cm, "local_writer_lock", side_effect=lambda p: nullcontext()), \
+             patch.object(watcher, "observe", return_value=compare()), \
+             patch.object(g, "update", return_value=True) as update:
+            result = g.perform(SID, "update", DATA, "0"*64)
+            update.assert_called_once_with(desired(), NODE, DATA, "0"*64)
+            self.assertFalse(result["authentication_verified"])
+
+    def test_stdin_update_does_not_echo_secret(self):
+        stdin = Mock()
+        stdin.buffer = io.BytesIO(DATA)
+        stdout = io.StringIO()
+        with patch.object(g.os, "geteuid", return_value=0), \
+             patch.object(cm, "check_standalone", return_value=NODE), \
+             patch.object(g, "assigned_record", return_value=desired()), \
+             patch.object(g.sys, "argv", ["credential_guard.py", "update", SID, "--stdin",
+                                              "--expected-token", "0"*64]), \
+             patch.object(g.sys, "stdin", stdin), patch.object(g.sys, "stdout", stdout), \
+             patch.object(g, "perform", return_value={"changed": True}) as perform:
+            self.assertEqual(g.main(), 0)
+            perform.assert_called_once_with(SID, "update", DATA, "0"*64)
+            self.assertNotIn("fixture=only", stdout.getvalue())
 
     def test_watcher_propagates_only_readiness(self):
         with patch.object(watcher.os, "geteuid", return_value=0), \
