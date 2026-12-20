@@ -1,0 +1,28 @@
+# Cluster integration design
+
+## Agreed direction
+
+- Single minimal unprivileged Alpine LXC, Node.js backend and prebuilt static frontend; no extra database or Docker runtime.
+- One global share ID, registered on all eligible nodes by default; selected-node restriction remains possible.
+- Local credentials provisioned securely to eligible nodes; no plaintext credentials in pmxcfs, requests, status or logs. Offline nodes are not ready until provisioned.
+- Independent per-node manual, always (startup enabled), and on-demand policies. Mounts may be explicitly requested regardless of guest use. Last attachment removal never implies host unmount.
+- Actual state comes exclusively from the CLI, with observed timestamps, ownership, errors and unknown/stale values. External drift is reported, not automatically reconciled.
+- Structured per-target cluster queue, with authenticated restricted writer and status/provisioning interfaces. No unrestricted shell or whole /etc/pve mount into the web LXC.
+- A synchronous dependency guard must verify host share identity and paths before guest startup or migration. On-demand or always policy may authorize mount preparation; manual policy requires an existing mount. Hooks, LXC shared bind mount flags, VM multi-node directory mappings, native migration and HA behavior require separate testing.
+
+## Intended boundaries
+
+pmxcfs holds global share definitions, node assignments, attachment definitions, explicit operation requests and bounded results. Local records, credentials, units, journal and live snapshots stay on the host. The watcher consumes requests scoped to its node, checks configuration revision, expiry, ownership, and authorization, then invokes the CLI with validated argv. It verifies real state after a mutation. On ambiguous interruption, inspect state rather than blindly replay. Queue writes and claims require a proven cluster synchronization strategy; no local flock used as a distributed lock.
+
+A Python watcher on each PVE node is planned, initially read-only, with independent queue processing and observation. No extra runtime on nodes is expected. Suggested initial intervals: queue 2 seconds, standard inventory 10 seconds, extended probes 30 seconds (to benchmark).
+
+## Implemented first slice
+
+- Optional strict explicit IDs for registration, preserving auto-generated defaults.
+- Additive structured resource IDs in mutation envelopes.
+- Ownership index from /etc/pve/.vmlist; skip remote/unknown probes and fail closed for guest lifecycle mutations.
+- Shared local core lock for mount/unmount and attach/detach; intentionally not held across systemctl calls which invoke the CLI again.
+
+## Next slices and limitations
+
+No global schema/queue writer, secret delivery, watcher or lifecycle guard is installed yet. Local locking does not serialize all registration, service policy, removal and migration transitions; distributed mutation locking and ownership recheck/coordination remain necessary. Existing share removal refuses if any global attachment definition references that ID, including remote definitions; assignment removal needs an explicit safe contract. Existing orphaned guest and migration handoff cleanup need a dedicated design. VM mappings currently only support the existing local mapping semantics, not multi-node mapping mutation. Proxmox live cluster tests and boot/migration/failover validation are required before production deployment.
