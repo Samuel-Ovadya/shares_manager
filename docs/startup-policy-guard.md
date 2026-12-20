@@ -21,14 +21,14 @@ Example (on a host with the existing watcher installation):
     cd /opt/pveshare-watcher
     python3 -B startup_guard.py SHARE_ID | python3 -m json.tool
 
-The existing queue remains preview-only. Future apply must bind explicit
-operator approval to exact preconditions, recheck under cooperating locks,
-and verify postconditions. The service-policy lock update keeps the CLI registration lock through
+The startup-only queue apply now binds explicit root operator approval to
+this exact preflight, rechecks under cooperating locks, and verifies
+postconditions. See reconcile-executor.md for the implemented contract. The service-policy lock update keeps the CLI registration lock through
 share enable/disable, attachment startup/disable/removal, and legacy
 attachment migration. Shared lock order is registration then attachments;
 the latter is never held while waiting for systemd start/stop callbacks,
-which need only the attachments lock. The future startup-only executor
-must hold global-config, registration and attachments locks in that order
+which need only the attachments lock. The startup-only executor
+holds global-config, registration and attachments locks in that order
 during preflight, policy-only enable/disable (never start/stop), and
 postflight; no competing operation may acquire these in reverse order.
 This update addresses cooperating service-policy writers, not every
