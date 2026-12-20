@@ -1,6 +1,6 @@
 # Operation queue — proposed v1 design
 
-Status: standalone preview and background worker passed live validation. Startup-only reconcile-apply implemented and isolated-tested; live no-op/effect validation pending. Earlier phase descriptions below are historical. The read-only watcher remains independent.
+Status: standalone preview and background worker passed live validation. Startup-only reconcile-apply passed isolated and standalone live no-op and both enable/disable correction tests. Earlier phase descriptions below are historical. The read-only watcher remains independent.
 
 ## Current boundaries
 
@@ -97,3 +97,7 @@ The queue worker now retries only known transient local queue-lock contention fo
 ## Implemented phase 3: startup-only apply
 
 See [authorized executor](reconcile-executor.md). The only new request type is reconcile-apply, restricted to one local share with a successful unexpired preview and exact guarded preflight. `prepare-apply PREVIEW_ID --share SHARE_ID` returns a request and approval_digest; `enqueue FILE --approve-digest DIGEST` requires the exact digest of the request. Existing preview request/state records remain readable. Install startup_guard.py and startup_apply.py alongside the updated queue and worker together; old queue readers cannot interpret apply records. The worker holds the global-config, registration and attachment locks during checks/effect/verification and briefly reacquires the queue lock for approval revalidation. No queue lock across systemctl. A verified apply may finish after expiry because the effect was authorized before expiry; never hide the verified outcome. Abandonment or failed postcondition is uncertain, never replayed. Root-only standalone, no browser authorization or multi-node writes yet.
+
+## Live startup-policy apply validation — December 20, 2026
+
+Administrator-provided output confirms a consistent share no-op (`startup-already-consistent`, changed=false, claim to result ~351 ms). A separate disposable share was registered and mounted independently of any guest. Changing its desired policy to on-demand triggered an explicitly approved startup disable; publishing revision 2 with always policy triggered a separate explicitly approved startup enable. Both operations reached durable revision 3 succeeded (`startup-policy-reconciled`, changed=true), claim-to-result approximately 1.14 s and 1.13 s respectively. In both cases the test compared the original mount ID and systemd invocation ID and verified that both were unchanged, with the service remaining active. The final read-only guard confirmed matching mount, desired/actual enabled and unchanged unit hash. No automatic drift repair, mount/guest reconciliation, credential provisioning or clustered writes have been validated by this test.
