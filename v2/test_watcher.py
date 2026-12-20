@@ -273,6 +273,8 @@ class ClusterMembershipTests(unittest.TestCase):
         self.assertEqual(r["membership"], membership)
         self.assertEqual(r["shares"][0]["credential_readiness"], "provisioned")
         self.assertEqual(r["shares"][0]["migration_readiness"], "not-validated")
+        self.assertTrue(r["share_dependencies"]["read_only"])
+        self.assertEqual(r["share_dependencies"]["nodes"][0]["mount_readiness"], "matching")
 
 
 class ObserverTests(unittest.TestCase):
