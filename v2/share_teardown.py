@@ -43,6 +43,11 @@ def path_reference(text, target):
 def dependencies_clear(record, node, observation, root=cm.PVE_ROOT):
     need(not any(a["observed"]["share_id"] == record["id"]
                  for a in observation["attachments"]), "managed-attachment-reference")
+    # Desired-only definitions are dependencies too, even before execution
+    # registration. The watcher read is under the same infrastructure locks.
+    need(not any(a["desired"]["share_id"] == record["id"]
+                 for a in observation.get("attachment_catalog", {}).get("definitions", [])),
+         "desired-attachment-reference")
     paths = []
     for guest_type in ("lxc", "qemu-server"):
         directory = root / "nodes" / node / guest_type
