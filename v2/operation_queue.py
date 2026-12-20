@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone queue metadata foundation. Never executes infrastructure operations."""
+"""Standalone queue metadata and preview claims. Never executes infrastructure operations."""
 import argparse
 import datetime as dt
 import hashlib
@@ -26,7 +26,23 @@ REQUEST_FIELDS = {"schema_version", "operation_id", "operation_type", "target_no
                   "scope", "expected", "requested_at", "expires_at", "actor"}
 STATE_FIELDS = {"schema_version", "operation_id", "request_digest", "target_node",
                 "revision", "status", "updated_at", "result_code"}
-# Phase 1 intentionally has no claim/running/apply interface.
+WORKER_FIELDS = STATE_FIELDS | {"claim", "result"}
+WORKER_CODES = {"succeeded": {"preview-generated"},
+                "blocked": {"configuration-changed", "request-expired", "preview-too-large"},
+                "failed": {"observation-unavailable"},
+                "uncertain": {"abandoned-claim"}}
+FINDINGS = {"unmanaged-local-share", "unexpected-local-registration", "unknown-assignment",
+            "identity-conflict", "missing-registration", "unknown-registration", "mount-conflict",
+            "unknown-mount", "mount-drift", "unknown-startup-policy", "startup-policy-drift",
+            "nas-unreachable", "service-failed", "unknown-owner", "attachment-conflict",
+            "attachment-bookkeeping-mismatch", "unknown-attachment-config", "guest-mount-conflict",
+            "guest-mount-absent", "unknown-guest-runtime", "dependency-inconsistency",
+            "dependency-not-verified"}
+ACTIONS = {"register-after-provisioning", "mount-after-verification",
+           "enable-startup-after-verification", "review-startup-only-disable",
+           "inspect-conflict", "inspect-attachment", "inspect-observation"}
+MAX_PLAN_ITEMS = 128
+# Legacy queued/cancelled/expired state shape remains unchanged.
 TERMINAL = {"cancelled": "cancelled-by-operator", "expired": "request-expired"}
 
 
@@ -83,9 +99,52 @@ def validate_request(req):
     return req
 
 
+def validate_plan(plan, req):
+    fields = {"read_only", "scope", "catalog_fingerprint", "observed_at",
+              "warning_count", "items", "plan_digest"}
+    need(isinstance(plan, dict) and set(plan) == fields and plan["read_only"] is True
+         and plan["scope"] == req["scope"] and cm.matches(SHA, plan["catalog_fingerprint"]),
+         "invalid-preview-plan")
+    if req["scope"]["kind"] == "node":
+        need(plan["catalog_fingerprint"] == req["expected"]["catalog_fingerprint"],
+             "preview-catalog-mismatch")
+    timestamp(plan["observed_at"])
+    need(type(plan["warning_count"]) is int and 0 <= plan["warning_count"] <= watcher.MAX_ROWS,
+         "invalid-preview-warnings")
+    rows = plan["items"]
+    need(isinstance(rows, list) and len(rows) <= MAX_PLAN_ITEMS, "preview-too-large")
+    seen = set()
+    for row in rows:
+        need(isinstance(row, dict) and set(row) == {"kind", "id", "share_id", "desired_revision",
+             "findings", "candidate_actions", "disposition"}, "invalid-preview-item")
+        need(row["kind"] in ("share", "attachment") and watcher.safe_id(row["id"])
+             and watcher.safe_id(row["share_id"]), "invalid-preview-identity")
+        key = (row["kind"], row["id"])
+        need(key not in seen, "duplicate-preview-item")
+        seen.add(key)
+        if row["kind"] == "share":
+            need(row["id"] == row["share_id"], "invalid-preview-identity")
+        if req["scope"]["kind"] == "share":
+            need(row["share_id"] == req["scope"]["share_id"], "preview-outside-scope")
+        rev = row["desired_revision"]
+        if req["scope"]["kind"] == "share":
+            need(rev == req["expected"]["share_revision"], "preview-revision-mismatch")
+        need(rev is None or (type(rev) is int and 1 <= rev <= 2**53-1), "invalid-preview-revision")
+        for field, allowed in (("findings", FINDINGS), ("candidate_actions", ACTIONS)):
+            values = row[field]
+            need(isinstance(values, list) and len(values) <= len(allowed)
+                 and all(isinstance(v, str) and v in allowed for v in values)
+                 and len(set(values)) == len(values), "invalid-preview-codes")
+        need(row["disposition"] in ("consistent", "review-required", "blocked", "unknown"),
+             "invalid-preview-disposition")
+    need(plan["plan_digest"] == digest({k:v for k,v in plan.items() if k != "plan_digest"}),
+         "preview-digest-mismatch")
+    return plan
+
+
 def validate_state(state, req):
     validate_request(req)
-    need(isinstance(state, dict) and set(state) == STATE_FIELDS, "invalid-state-fields")
+    need(isinstance(state, dict) and set(state) in (STATE_FIELDS, WORKER_FIELDS), "invalid-state-fields")
     need(type(state["schema_version"]) is int and state["schema_version"] == 1
          and state["operation_id"] == req["operation_id"]
          and state["target_node"] == req["target_node"]
@@ -94,14 +153,37 @@ def validate_state(state, req):
     need(updated >= timestamp(req["requested_at"]), "invalid-state-timestamp")
     status = state["status"]
     need(type(state["revision"]) is int and isinstance(status, str), "invalid-state")
-    if status == "queued":
-        need(state["revision"] == 1 and state["result_code"] is None
-             and updated < timestamp(req["expires_at"]), "invalid-queued-state")
+    if set(state) == STATE_FIELDS:
+        if status == "queued":
+            need(state["revision"] == 1 and state["result_code"] is None
+                 and updated < timestamp(req["expires_at"]), "invalid-queued-state")
+        else:
+            need(status in TERMINAL and state["revision"] == 2
+                 and state["result_code"] == TERMINAL[status], "unsupported-state")
+            if status == "expired":
+                need(updated >= timestamp(req["expires_at"]), "premature-expiry")
     else:
-        need(status in TERMINAL and state["revision"] == 2
-             and state["result_code"] == TERMINAL[status], "unsupported-state")
-        if status == "expired":
-            need(updated >= timestamp(req["expires_at"]), "premature-expiry")
+        claim = state["claim"]
+        need(isinstance(claim, dict) and set(claim) == {"worker_id", "boot_id", "claimed_at"}
+             and cm.matches(cm.ID, claim["worker_id"]) and cm.matches(cm.ID, claim["boot_id"]),
+             "invalid-worker-claim")
+        claimed = timestamp(claim["claimed_at"])
+        need(timestamp(req["requested_at"]) <= claimed <= updated
+             and claimed < timestamp(req["expires_at"]), "invalid-claim-time")
+        if status == "running":
+            need(state["revision"] == 2 and state["result_code"] is None
+                 and state["result"] is None and claimed == updated, "invalid-running-state")
+        else:
+            need(status in WORKER_CODES and state["revision"] == 3
+                 and isinstance(state["result_code"], str)
+                 and state["result_code"] in WORKER_CODES[status], "invalid-worker-result")
+            if status == "succeeded":
+                need(updated < timestamp(req["expires_at"]), "preview-expired")
+                validate_plan(state["result"], req)
+                observed = timestamp(state["result"]["observed_at"])
+                need(claimed <= observed <= updated, "invalid-preview-time")
+            else:
+                need(state["result"] is None, "unexpected-worker-result")
     return state
 
 
@@ -298,6 +380,39 @@ class Store:
         state = transition(req, prior, revision, status, self.clock())
         self.publish(self.path(oid, "state"), state, prior,
                      before=lambda: transition(req, prior, revision, status, self.clock()))
+        return self.read(oid)
+
+
+    def claim(self, oid, revision, worker_id, boot_id):
+        self.guard()
+        record = self.read(oid)
+        req, prior = record["request"], record["state"]
+        now = self.clock()
+        need(prior["status"] == "queued" and prior["revision"] == revision, "claim-conflict")
+        check_time(req, now)
+        need(now >= timestamp(prior["updated_at"]), "clock-uncertain")
+        state = validate_state({**prior, "status": "running", "revision": 2,
+                                "updated_at": iso(now), "claim": {"worker_id": worker_id,
+                                "boot_id": boot_id, "claimed_at": iso(now)}, "result": None}, req)
+        self.publish(self.path(oid, "state"), state, prior, before=lambda: check_time(req, self.clock()))
+        return self.read(oid)
+
+    def finish(self, oid, claim, status, code, result=None, before=None):
+        self.guard()
+        record = self.read(oid)
+        req, prior = record["request"], record["state"]
+        need(prior["status"] == "running" and prior["claim"] == claim, "claim-conflict")
+        now = self.clock()
+        state = validate_state({**prior, "status": status, "revision": 3, "updated_at": iso(now),
+                                "result_code": code, "result": result}, req)
+        def verify():
+            if status == "succeeded":
+                check_time(req, self.clock())
+                need(req["expected"] == expectation(self.catalog(), req["scope"]),
+                     "desired-configuration-changed")
+            if before:
+                before()
+        self.publish(self.path(oid, "state"), state, prior, before=verify)
         return self.read(oid)
 
 
