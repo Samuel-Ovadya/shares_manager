@@ -3,6 +3,8 @@
 import argparse
 from contextlib import ExitStack
 import getpass
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -103,8 +105,8 @@ def readiness(record, node, base=BASE):
         return "invalid"
 
 
-def publish_new(path, payload):
-    """Local atomic no-clobber publication. Partial outcomes require review."""
+def publish_new(path, payload, *, replace=False):
+    """Local atomic publication under caller-held locks."""
     temp = None
     try:
         fd, name = tempfile.mkstemp(prefix=".credential-", dir=path.parent)
@@ -113,8 +115,11 @@ def publish_new(path, payload):
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        os.link(temp, path, follow_symlinks=False)
-        temp.unlink()
+        if replace:
+            os.replace(temp, path)
+        else:
+            os.link(temp, path, follow_symlinks=False)
+            temp.unlink()
         temp = None
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -149,6 +154,56 @@ def bind(record, node, mode, data=None, base=BASE):
     return True
 
 
+def update_snapshot(record, node, base=BASE):
+    """Non-secret CAS evidence; allow repair of a stale or missing bound file."""
+    cred, manifest = paths(record, base)
+    for directory in (base, cred.parent, manifest.parent):
+        private_dir(directory)
+    manifest_metadata, payload = protected_read(manifest, True)
+    actual = cm.strict_json(payload, MAX_CREDENTIAL)
+    need(isinstance(actual, dict), "invalid-binding")
+    previous = actual.get("file")
+    need(isinstance(previous, dict) and set(previous) == {"dev", "ino", "size", "mtime_ns", "ctime_ns"}
+         and all(type(v) is int for v in previous.values()), "invalid-binding")
+    need(actual == binding(record, node, previous)
+         and type(actual.get("schema_version")) is int, "binding-identity-mismatch")
+    try:
+        metadata, _ = protected_read(cred)
+    except FileNotFoundError:
+        metadata = None
+    # Only file metadata and the immutable binding identity enter this digest.
+    # It is an optimistic concurrency token, NOT a password hash or authentication proof.
+    evidence = {"binding": actual, "manifest_stat": manifest_metadata, "credential_stat": metadata}
+    token = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return token, metadata
+
+
+def update_token(record, node, base=BASE):
+    try:
+        return update_snapshot(record, node, base)[0]
+    except (cm.ConfigError, OSError, ValueError, TypeError):
+        return None
+
+
+def update(record, node, data, expected, base=BASE):
+    """Explicit replacement only: no service, mount, or guest changes."""
+    data = validate_secret(data)
+    cred, manifest = paths(record, base)
+    token, metadata = update_snapshot(record, node, base)
+    need(isinstance(expected, str) and hmac.compare_digest(token, expected),
+         "credential-state-changed")
+    # Recheck before writing; the infrastructure locks serialize cooperating writers.
+    need(update_snapshot(record, node, base)[0] == token, "credential-state-changed")
+    publish_new(cred, data, replace=metadata is not None)
+    new_metadata, raw = protected_read(cred, True)
+    need(raw == data, "credential-publication-unverified")
+    payload = (json.dumps(binding(record, node, new_metadata), sort_keys=True,
+                          separators=(",", ":")) + "\n").encode()
+    publish_new(manifest, payload, replace=True)
+    need(readiness(record, node, base) == "provisioned", "credential-publication-unverified")
+    return True
+
+
 def assigned_record(sid, node):
     need(cm.matches(cm.ID, sid), "invalid-share-id")
     records = cm.list_definitions(cm.DEFAULT_DIRECTORY)
@@ -158,13 +213,14 @@ def assigned_record(sid, node):
     return record
 
 
-def perform(sid, mode, data=None):
+def perform(sid, mode, data=None, expected=None):
     import watcher
     need(os.geteuid() == 0, "credential-command-requires-root")
     node = cm.check_standalone()
     if mode == "status":
-        return {"readiness": readiness(assigned_record(sid, node), node),
-                "authentication_verified": False}
+        record = assigned_record(sid, node)
+        return {"readiness": readiness(record, node),
+                "update_token": update_token(record, node), "authentication_verified": False}
     with ExitStack() as stack:
         for path in LOCKS:
             stack.enter_context(cm.local_writer_lock(path))
@@ -176,7 +232,7 @@ def perform(sid, mode, data=None):
              and observation["warning_count"] == 0 and len(rows) == 1
              and rows[0]["assignment"] == "assigned", "share-observation-unverified")
         row = rows[0]
-        if mode == "adopt":
+        if mode in ("adopt", "update"):
             need(row["registration"] == "present" and row["identity_matches"] is True
                  and "identity-conflict" not in row["findings"], "local-registration-not-verified")
         else:
@@ -184,7 +240,8 @@ def perform(sid, mode, data=None):
                  and row["findings"] == ["missing-registration"], "local-absence-not-verified")
         need(cm.check_standalone() == node and assigned_record(sid, node) == record,
              "desired-configuration-changed")
-        changed = bind(record, node, mode, data)
+        changed = (update(record, node, data, expected) if mode == "update"
+                   else bind(record, node, mode, data))
         return {"readiness": "provisioned", "authentication_verified": False, "changed": changed}
 
 
@@ -199,15 +256,25 @@ def prompt_secret():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "adopt", "provision"))
+    parser.add_argument("command", choices=("status", "adopt", "provision", "update"))
     parser.add_argument("share_id")
+    parser.add_argument("--stdin", action="store_true", help="Read bounded credential record from a private input stream")
+    parser.add_argument("--expected-token", help="Non-secret update token from status")
     args = parser.parse_args()
     try:
         need(os.geteuid() == 0, "credential-command-requires-root")
         need(cm.matches(cm.ID, args.share_id), "invalid-share-id")
         assigned_record(args.share_id, cm.check_standalone())
-        data = prompt_secret() if args.command == "provision" else None
-        result = perform(args.share_id, args.command, data)
+        need(not args.stdin or args.command in ("provision", "update"), "invalid-input-mode")
+        need((args.expected_token is not None) == (args.command == "update"), "update-token-required")
+        if args.command == "update":
+            need(len(args.expected_token) == 64 and all(c in "0123456789abcdef" for c in args.expected_token),
+                 "invalid-update-token")
+        data = None
+        if args.command in ("provision", "update"):
+            data = (validate_secret(sys.stdin.buffer.read(MAX_CREDENTIAL + 1))
+                    if args.stdin else prompt_secret())
+        result = perform(args.share_id, args.command, data, args.expected_token)
         print(json.dumps({"ok": True, "schema_version": 1, "share_id": args.share_id, **result}))
         return 0
     except (cm.ConfigError, OSError, ValueError, EOFError, getpass.GetPassWarning, KeyboardInterrupt):
