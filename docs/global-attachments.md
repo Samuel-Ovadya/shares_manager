@@ -1,0 +1,90 @@
+# Global desired attachments — first slice
+
+The existing pmxcfs `/etc/pve/share-manager/attachments/<id>.conf` records
+remain the CLI's execution records: they contain identity plus mutable
+slot, mapping and attachment bookkeeping. Do not rewrite or migrate them
+automatically. The new catalog is separate:
+
+    /etc/pve/share-manager/attachment-definitions/<id>.json
+
+Example:
+
+    {
+      "schema_version": 1,
+      "revision": 1,
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "share_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "type": "vm",
+      "vmid": "102",
+      "subdir": "",
+      "guest_path": "/mnt/work",
+      "desired_attached": true,
+      "startup_enabled": false
+    }
+
+For LXC, guest_path is required and absolute; for VM it may be empty and
+does not imply a guest mount has been created. Subdir is canonical and
+relative, or empty for share root. VMID is a canonical decimal string.
+A definition can represent registration only (both policy booleans false).
+Startup enabled requires desired attached; immediate runtime detach and
+startup policy are distinct future actions. Identity cannot be changed by
+revision update. Conflicting guest paths (including nesting) or repeated
+share/subdirectory for the same guest are rejected. This is deliberately
+conservative.
+
+There is no owner_node, slot, mapping, credentials, local host path, or
+observed runtime state inside the desired definition. The owner is derived
+from the live Proxmox guest roster, with guest type validation. The
+watcher checks roster and attachment catalog stability across its existing
+CLI poll. An owner change during observation invalidates the snapshot.
+
+## Selected share distribution and migration
+
+An attachment whose desired_attached is true requires its referenced share
+on the current guest owner. This dependency follows the VMID rather than
+the node that created the attachment. If the owner is not selected for
+the share, report required-share-not-assigned. Do not silently edit share
+assignments or provision credentials. In cluster mode the eligible node
+roster is not yet validated, so readiness remains unknown; all mutations
+are still standalone-only. An owner-dependent startup unit and destination
+mount/mapping readiness must be addressed before migration is supported.
+No migration is currently claimed safe.
+
+The watcher adds a separate attachment_catalog object with its own
+fingerprint, desired definitions, owner node, required share node,
+assignment evidence, legacy registration evidence and findings. The
+existing attachments array remains actual CLI observations and the
+share catalog fingerprint is unchanged. The new registration state
+not-observed is not proof that a guest mapping is absent. Existing
+reconcile-preview only plans existing share and legacy attachment
+observations; desired-attachment reconciliation will be added with the
+attachment queue operations.
+
+## Commands
+
+Run with the installed Python modules as root:
+
+    python3 -B attachment_manager.py list
+    python3 -B attachment_manager.py preview-import
+    python3 -B attachment_manager.py validate ATTACHMENT.json
+    python3 -B attachment_manager.py apply ATTACHMENT.json --expected-revision 0
+
+Preview imports only local, recognizable legacy attachments with known
+configuration and startup state; runtime inside a VM need not be known.
+VM directory mapping must match for attached VMs. Unknown or conflicting
+records are reported as skipped. Preview does not publish any records.
+Publication is an explicit local root operation with revision CAS,
+existing share reference, current guest ownership and identity checks,
+and shared global/registration/attachment locks. It never modifies guest
+config, mount, unit or credentials. A new desired record with no legacy
+registration is allowed; this is not an attach action.
+
+Share teardown now conservatively blocks references from desired definitions
+as well as existing legacy execution records. Catalog deletion and guest
+execution are intentionally not exposed yet; do not publish disposable or
+production definitions until the removal workflow is available unless
+prepared to retain them for the next milestone.
+
+Validation: 13 targeted isolated tests, including owner movement, stale
+owner observation, desired-only teardown protection, schema, CAS, and
+legacy import. No full regression suite or live PVE mutation tested.
