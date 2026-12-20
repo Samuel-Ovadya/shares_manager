@@ -6,6 +6,7 @@ import signal
 import subprocess
 
 import attachment_manager as am
+import attachment_startup as policy
 import config_manager as cm
 import share_apply
 import share_teardown
@@ -13,7 +14,7 @@ import startup_apply
 import startup_guard as units
 import watcher
 
-ACTIONS = {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"}
+ACTIONS = {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"} | policy.ACTIONS
 need = cm.require
 ENV = share_apply.ENV
 LEGACY = cm.PVE_ROOT / "share-manager" / "attachments"
@@ -120,7 +121,8 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
             check_cli=startup_apply.verify_cli,get_cli=watcher.trusted_cli,
             definitions=am.list_definitions,shares=None,owners=am.guest_owners,
             check_stopped=stopped,check_no_device=no_device,check_no_unit=no_unit,
-            call=invoke,delete=erase):
+            call=invoke,delete=erase,inspect_policy=policy.inspect_unit,
+            change_policy=policy.change,check_dependency=policy.dependency):
     attempted=False
     try:
         need(action in ACTIONS and os.geteuid()==0 and cm.check_standalone()==node,"invalid-action")
@@ -149,6 +151,33 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 obs=observe()
                 row=legacy_row(record,node,obs)
                 check_request()
+                if action in policy.ACTIONS:
+                    enable=action=="attachment-enable-startup"
+                    need(record["startup_enabled"] is enable and row is not None,
+                         "attachment-startup-not-desired")
+                    if enable:
+                        check_dependency(record,share,node,obs,row,cli)
+                    current=inspect_policy(record,row)
+                    target="enabled" if enable else "absent"
+                    if current==target:
+                        return "succeeded",("attachment-startup-already-enabled" if enable
+                                            else "attachment-startup-already-disabled"),result
+                    check_owner()
+                    check_request()
+                    attempted=True
+                    change_policy(record,current,enable)
+                    check_owner()
+                    post=observe()
+                    after=legacy_row(record,node,post)
+                    need(after is not None and
+                         {k:v for k,v in row.items() if k not in ("service_enabled","unit_file_state","service_active")}
+                         == {k:v for k,v in after.items() if k not in ("service_enabled","unit_file_state","service_active")},
+                         "attachment-device-postcondition")
+                    need(inspect_policy(record,after)==target,"attachment-startup-postcondition")
+                    if enable:
+                        check_dependency(record,share,node,post,after,cli)
+                    return "succeeded",("attachment-startup-enabled" if enable else
+                                        "attachment-startup-disabled"),{**result,"changed":True}
                 if action in ("attachment-register","attachment-attach"):
                     host=share_apply.checked_row(share,node,observe,obs)
                     need(host["registration"]=="present","share-not-registered")
