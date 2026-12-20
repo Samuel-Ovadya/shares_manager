@@ -35,6 +35,7 @@ SHARE accepts name or UUID. Existing registration is used for state-only operati
 
 | Option | Meaning |
 |---|---|
+| `--id ID` | Optional control-plane ID (32 lowercase hexadecimal characters); requires complete noninteractive share definition |
 | `--name NAME` / `--share NAME` | SMB share name or existing UUID |
 | `--dsm-ip HOST` | NAS IP address or hostname |
 | `--username USER` | SMB account |
@@ -45,6 +46,8 @@ SHARE accepts name or UUID. Existing registration is used for state-only operati
 | `--enable`, `--disable` | Startup action (mutually exclusive with one another) |
 
 Names allow letters, digits, dot, underscore and hyphen, excluding `.` and `..`. Mount points must be canonical absolute paths, not the root filesystem. When scripting, supply all definition values and the password explicitly; missing values may prompt on an interactive terminal. Duplicate registration is rejected unless overwrite is explicitly requested.
+
+An explicit ID allows registering the same logical share on multiple nodes without changing the existing auto-generated ID default. The ID must match an existing definition's endpoint and share name if used with `--overwrite`; an endpoint already registered under another ID is rejected. No credentials are replicated by this option. JSON results may include a structured `resource` identity.
 
 ### Example: register, inspect and mount
 
@@ -78,6 +81,8 @@ Registration without action flags leaves it unmounted and disabled. To change st
 | `migrate-attachments --apply` | Explicit legacy record conversion; back up before running |
 
 Attachment registration options:
+
+- `--id`: optional cluster-assigned 32 lowercase hexadecimal attachment ID; existing IDs are rejected.
 
 - `--share` (alias `--name`): existing share name or UUID.
 - `--vmid`: PVE guest ID on the intended node.
@@ -130,6 +135,9 @@ mount -t virtiofs YOUR_TAG /mnt/media
 Replace `YOUR_TAG` with the actual printed identifier. On the host, `pve_share_manager.sh --json status --probe-vms` checks the guest mount via a trusted agent. An absent guest mount does not mean the device is unconfigured. Guest persistence (e.g. fstab) is managed separately by the guest administrator.
 
 ## Safety and automation
+
+- Guest registration and attachment mutation require authoritative local guest ownership/type from `/etc/pve/.vmlist`. Remote, missing and unverified guests are refused before mutation. Orphaned attachment cleanup and migration handoff require later explicit coordination; do not bypass the guard.
+- Mount/unmount and attach/detach core commands share a local lock. This is not a transaction spanning systemd policy changes, configuration writes, migration or multiple nodes.
 
 - `--yes` skips only share-removal confirmation. `--lazy` explicitly permits lazy unmount fallback, not forced unmount. Avoid both unless appropriate.
 - Normal unmount is attempted first; if busy, interactive mode can ask for permission to terminate mount users. Noninteractive automation should not supply a TTY.
