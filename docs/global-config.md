@@ -68,7 +68,7 @@ The CLI's `list` mode avoids unrelated guest-agent probe warnings. Preview prese
 
 Preview never writes, mounts, unregisters, enables or distributes anything. Candidate credential references do not prove that any secret exists. Reconcile the candidates against the global catalog before adoption. An existing duplicate logical share across nodes will require explicit identity reconciliation. Do not feed preview output back into the CLI as commands.
 
-## Standalone publication (experimental until live pmxcfs validation)
+## Standalone publication
 
 As root on a verified standalone PVE node, publish an individually reviewed definition:
 
@@ -82,11 +82,11 @@ Expected revision 0 means create only; the candidate must have revision 1. For a
 
 The writer checks the standalone `/etc/pve/.members` form (nodename and integer version 0), the writable pmxcfs FUSE mount, absence of Corosync configuration and root permission. Unknown, read-only or clustered modes fail closed. A local exclusive lock serializes cooperating standalone writers; validation checks the entire catalog before publishing. The writer rechecks deployment mode before staging and before rename, writes a hidden temporary file in the destination directory, renames it and verifies the published contents. This is not a distributed lock or a guarantee of crash durability. If publication fails or its outcome is uncertain, read the catalog before retrying. Do not manually change the catalog or join/create a cluster concurrently with publication. Abandoned hidden temporary files are ignored by the reader; inspect them before cleanup.
 
-The initial standalone observation was verified on myEnv. Publication is covered by isolated filesystem tests; actual pmxcfs publication and read-back still require live validation. Cluster mode remains supported for read-only operations and cannot publish until a validated native distributed locking and quorum contract is implemented. No destructive fallback is used.
+Administrator-provided standalone live output on December 20, 2026 confirms validation, create-only publication and catalog read-back at revision 1, with the existing host mount, startup state and attached VM runtime unchanged in the final inventory. Publication safety and CAS are covered by 61 isolated tests; live stale-revision rejection, crash durability and concurrent pmxcfs writer testing are not claimed. Cluster mode remains supported for read-only operations and cannot publish until a validated native distributed locking and quorum contract is implemented. No destructive fallback is used.
 
 ## Next implementation
 
-After live standalone publication is verified, design the watcher read-only planning logic (desired definitions versus real CLI observation), then the queue and controlled operations. Establish the distributed write lock and migration/startup guard before production cluster writes. Deletion, assignment removal and credential provisioning require separate safe workflows.
+Standalone publication passed; review the [read-only watcher design](watcher-design.md) before implementing it, then design the queue and controlled operations. Establish the distributed write lock and migration/startup guard before production cluster writes. Deletion, assignment removal and credential provisioning require separate safe workflows.
 
 ## Tests
 
