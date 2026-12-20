@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Standalone reconciliation-preview worker. No mount, service or guest mutations."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import sys
+import time
+
+import config_manager as cm
+import operation_queue as q
+import watcher
+
+WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
+BLOCKERS = {"identity-conflict", "mount-conflict", "unexpected-local-registration",
+            "unmanaged-local-share", "nas-unreachable", "service-failed"}
+
+
+def plan(req, observation):
+    """Produce non-executable candidate descriptions, never CLI argv or repairs."""
+    q.need(observation.get("ok") is True and observation.get("read_only") is True
+           and observation.get("node") == req["target_node"]
+           and observation.get("mode") == "standalone", "invalid-observation")
+    if req["scope"]["kind"] == "node":
+        q.need(observation["catalog_fingerprint"] == req["expected"]["catalog_fingerprint"],
+               "desired-configuration-changed")
+    target = req["scope"].get("share_id")
+    rows = []
+    revisions = {}
+    for share in observation["shares"]:
+        sid = share["id"]
+        if target is not None and sid != target:
+            continue
+        findings = share["findings"]
+        revisions[sid] = share["desired_revision"]
+        if target:
+            q.need(share["desired_revision"] == req["expected"]["share_revision"],
+                   "desired-configuration-changed")
+        proposed = []
+        if any(f in BLOCKERS for f in findings):
+            disposition, proposed = "blocked", ["inspect-conflict"]
+        elif any(f.startswith("unknown-") for f in findings):
+            disposition, proposed = "unknown", ["inspect-observation"]
+        elif findings:
+            disposition = "review-required"
+            if "missing-registration" in findings:
+                # Registration always needs verified provisioned credentials.
+                proposed.append("register-after-provisioning")
+            if "mount-drift" in findings:
+                proposed.append("mount-after-verification")
+            if "startup-policy-drift" in findings:
+                proposed.append("enable-startup-after-verification" if share["mount_policy"] == "always"
+                                else "review-startup-only-disable")
+            if not proposed:
+                proposed.append("inspect-observation")
+        else:
+            disposition = "consistent"
+        rows.append({"kind":"share", "id":sid, "share_id":sid,
+                     "desired_revision":share["desired_revision"], "findings":findings,
+                     "candidate_actions":proposed, "disposition":disposition})
+    if target:
+        q.need(target in revisions, "desired-configuration-changed")
+    for attachment in observation["attachments"]:
+        observed = attachment["observed"]
+        sid = observed["share_id"]
+        if target is not None and sid != target:
+            continue
+        if observed["ownership"] == "remote":
+            continue
+        findings = attachment["findings"]
+        if any(not f.startswith("unknown-") for f in findings):
+            disposition, actions = "blocked", ["inspect-attachment"]
+        elif findings:
+            disposition, actions = "unknown", ["inspect-observation"]
+        else:
+            disposition, actions = "consistent", []
+        rows.append({"kind":"attachment", "id":attachment["id"], "share_id":sid,
+                     "desired_revision":revisions.get(sid), "findings":findings,
+                     "candidate_actions":actions, "disposition":disposition})
+    result = {"read_only": True, "scope": req["scope"],
+              "catalog_fingerprint": observation["catalog_fingerprint"],
+              "observed_at": observation["observed_at"],
+              "warning_count": observation["warning_count"], "items": rows}
+    result["plan_digest"] = q.digest(result)
+    return q.validate_plan(result, req)
+
+
+@contextmanager
+def production_store():
+    node = cm.check_standalone()
+    with cm.local_writer_lock(q.LOCK):
+        store = q.Store(q.DIRECTORY, node, cm.check_standalone,
+                        lambda: cm.list_definitions(cm.DEFAULT_DIRECTORY))
+        store.guard()
+        yield store
+        store.guard()
+
+
+def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_vms=False):
+    """Caller holds dedicated worker lock, not queue lock, across this call."""
+    with open_store() as store:
+        listing = store.list()
+        q.need(not listing["errors"], "queue-incomplete-review-required")
+        # Any existing running record belongs to an abandoned worker, because
+        # the local worker singleton lock is held. Never automatically replay.
+        abandoned = 0
+        for rec in listing["operations"]:
+            state = rec["state"]
+            if state["status"] == "running":
+                store.finish(state["operation_id"], state["claim"], "uncertain", "abandoned-claim")
+                abandoned += 1
+            elif rec["expired_pending"]:
+                store.update(state["operation_id"], state["revision"], "expired")
+        candidates = [r for r in listing["operations"] if r["state"]["status"] == "queued"
+                      and not r["expired_pending"]]
+        if not candidates:
+            return {"processed": False, "abandoned": abandoned}
+        record = min(candidates, key=lambda r: (r["request"]["requested_at"], r["request"]["operation_id"]))
+        req, state = record["request"], record["state"]
+        oid = req["operation_id"]
+        if store.clock() >= q.timestamp(req["expires_at"]):
+            store.update(oid, state["revision"], "expired")
+            return {"processed": False, "abandoned": abandoned}
+        claimed = store.claim(oid, state["revision"], worker_id, boot_id)
+        claim = claimed["state"]["claim"]
+
+    # Read fresh catalog/CLI evidence outside the queue lock. Only fixed read-only probes.
+    result, status, code = None, "failed", "observation-unavailable"
+    try:
+        with open_store() as store:
+            q.need(store.node == req["target_node"], "wrong-target-node")
+            q.check_time(req, store.clock())
+            before = store.catalog()
+            q.need(req["expected"] == q.expectation(before, req["scope"]),
+                   "desired-configuration-changed")
+        observed = observe(True, probe_vms)
+        result = plan(req, observed)
+        # For both scopes require a stable full catalog across the observation,
+        # so dependencies/collisions from other shares cannot be stale.
+        q.need(result["catalog_fingerprint"] == watcher.fingerprint(before),
+               "desired-configuration-changed")
+        status, code = "succeeded", "preview-generated"
+    except (cm.ConfigError, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+        result = None
+        if isinstance(exc, cm.ConfigError):
+            if str(exc) in ("desired-configuration-changed", "catalog-changed-during-poll", "share-not-found"):
+                status, code = "blocked", "configuration-changed"
+            elif str(exc) == "request-expired":
+                status, code = "blocked", "request-expired"
+            elif str(exc) == "preview-too-large":
+                status, code = "blocked", "preview-too-large"
+    with open_store() as store:
+        if status == "succeeded":
+            try:
+                q.check_time(req, store.clock())
+                q.need(result["catalog_fingerprint"] == watcher.fingerprint(store.catalog()),
+                       "desired-configuration-changed")
+            except (cm.ConfigError, OSError) as exc:
+                status, code, result = ("blocked", "request-expired" if str(exc) == "request-expired"
+                                        else "configuration-changed", None)
+        if result is not None and len(json.dumps(result, ensure_ascii=True).encode()) > cm.MAX_DOCUMENT-4096:
+            status, code, result = "blocked", "preview-too-large", None
+        def recheck():
+            if status == "succeeded":
+                q.need(result["catalog_fingerprint"] == watcher.fingerprint(store.catalog()),
+                       "desired-configuration-changed")
+        finished = store.finish(oid, claim, status, code, result, before=recheck)
+        return {"processed": True, "abandoned": abandoned, "operation": finished}
+
+
+def boot_id():
+    value = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    q.need(cm.matches(cm.ID, value), "invalid-boot-id")
+    return value
+
+
+def stop(_signal, _frame):
+    raise SystemExit(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("once", "run"))
+    parser.add_argument("--probe-vms", action="store_true", help="Opt in to trusted local VM agent probes")
+    args = parser.parse_args()
+    try:
+        q.need(os.geteuid() == 0, "worker-requires-root")
+        cm.check_standalone()
+        worker_id, boot = secrets.token_hex(16), boot_id()
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        with cm.local_writer_lock(WORKER_LOCK):
+            while True:
+                result = consume_once(production_store, worker_id, boot, probe_vms=args.probe_vms)
+                if args.command == "once":
+                    print(json.dumps({"ok": True, "read_only": True, **result}, separators=(",", ":")))
+                    return 0
+                if result["processed"] or result["abandoned"]:
+                    # Avoid raw observations in journal.
+                    print("pveshare-queue: preview state updated", file=sys.stderr, flush=True)
+                time.sleep(2)
+    except (cm.ConfigError, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        # A crash/failure after claim leaves running until a later worker
+        # marks it uncertain. No automatic retry or rerouting.
+        print(json.dumps({"ok": False, "read_only": True, "error": "worker-unavailable"}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
