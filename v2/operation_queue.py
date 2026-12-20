@@ -18,6 +18,8 @@ import watcher
 import startup_guard
 import startup_apply
 import share_apply
+import attachment_apply
+import attachment_manager as am
 
 DIRECTORY = cm.PVE_ROOT / "share-manager" / "operations"
 LOCK = cm.LOCK_DIRECTORY / "operations.lock"
@@ -51,7 +53,19 @@ SHARE_CODES = {
                      "blocked": {"share-preconditions-failed", "share-dependency-not-cleared"},
                      "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
 }
-for codes in SHARE_CODES.values():
+ATTACH_CODES = {
+    "attachment-register": {"succeeded": {"attachment-registered","attachment-already-registered"}},
+    "attachment-attach": {"succeeded": {"attachment-attached","attachment-already-attached"}},
+    "attachment-detach": {"succeeded": {"attachment-detached","attachment-already-detached"}},
+    "attachment-remove": {"succeeded": {"attachment-removed"}},
+}
+for codes in ATTACH_CODES.values():
+    codes.update(blocked={"attachment-preconditions-failed"},
+                 uncertain={"attachment-outcome-uncertain","abandoned-claim"})
+ACTION_CODES = {**SHARE_CODES, **ATTACH_CODES}
+MUTATING_ACTIONS = share_apply.ACTIONS | attachment_apply.ACTIONS
+
+for codes in ACTION_CODES.values():
     for status, values in codes.items():
         WORKER_CODES[status].update(values)
 
@@ -104,7 +118,7 @@ def validate_request(req):
     need(cm.matches(cm.ID, req["operation_id"]) and cm.matches(cm.NODE, req["target_node"]),
          "invalid-operation-identity")
     kind = req["operation_type"]
-    need(kind in ("reconcile-preview", "reconcile-apply", *share_apply.ACTIONS), "unsupported-operation")
+    need(kind in ("reconcile-preview", "reconcile-apply", *MUTATING_ACTIONS), "unsupported-operation")
     need(("approval" in req) == (kind == "reconcile-apply"), "invalid-approval-fields")
     need(req["actor"] == "local-root", "invalid-actor")
     scope, expected = req["scope"], req["expected"]
@@ -118,8 +132,17 @@ def validate_request(req):
              and type(expected["share_revision"]) is int
              and 1 <= expected["share_revision"] <= 2**53 - 1
              and cm.matches(SHA, expected["share_digest"]), "invalid-share-scope")
+    elif scope.get("kind") == "attachment":
+        need(set(scope)=={"kind","share_id","attachment_id"}
+             and cm.matches(cm.ID,scope["share_id"]) and cm.matches(cm.ID,scope["attachment_id"])
+             and set(expected)=={"share_revision","share_digest","attachment_revision","attachment_digest"}
+             and all(type(expected[k]) is int and 1<=expected[k]<=2**53-1
+                     for k in ("share_revision","attachment_revision"))
+             and all(cm.matches(SHA,expected[k]) for k in ("share_digest","attachment_digest")),
+             "invalid-attachment-scope")
     else:
         raise cm.ConfigError("invalid-scope")
+    need((scope["kind"] == "attachment") == (kind in attachment_apply.ACTIONS), "invalid-attachment-action-scope")
     if kind in share_apply.ACTIONS:
         need(scope["kind"] == "share", "action-requires-share-scope")
     if kind == "reconcile-apply":
@@ -215,21 +238,23 @@ def validate_state(state, req):
                  and isinstance(state["result_code"], str)
                  and state["result_code"] in WORKER_CODES[status], "invalid-worker-result")
             action = req["operation_type"]
-            if action in share_apply.ACTIONS:
+            if action in MUTATING_ACTIONS:
                 code = state["result_code"]
-                need(code in SHARE_CODES[action].get(status, set()), "operation-result-mismatch")
+                need(code in ACTION_CODES[action].get(status, set()), "operation-result-mismatch")
+                key = "attachment_id" if action in attachment_apply.ACTIONS else "share_id"
                 result = state["result"]
                 if status == "succeeded":
-                    need(isinstance(result, dict) and set(result) == {"share_id", "changed"}
-                         and result["share_id"] == req["scope"]["share_id"]
+                    need(isinstance(result, dict) and set(result) == {key, "changed"}
+                         and result[key] == req["scope"][key]
                          and type(result["changed"]) is bool
-                         and result["changed"] == (code in {"share-registered", "share-mounted", "share-unmounted", "share-removed"}),
+                         and result["changed"] == (code in {"share-registered", "share-mounted", "share-unmounted", "share-removed",
+                                                           "attachment-registered","attachment-attached","attachment-detached","attachment-removed"}),
                          "invalid-share-action-result")
                 else:
                     need(result is None, "unexpected-worker-result")
                 return state
             # New action-specific codes must not be accepted for old requests.
-            need(state["result_code"] not in ({c for codes in SHARE_CODES.values()
+            need(state["result_code"] not in ({c for codes in ACTION_CODES.values()
                  for values in codes.values() for c in values} - {"abandoned-claim"}),
                  "operation-result-mismatch")
             is_apply = action == "reconcile-apply"
@@ -260,13 +285,20 @@ def check_time(req, now):
     need(now < timestamp(req["expires_at"]), "request-expired")
 
 
-def expectation(records, scope):
+def expectation(records, scope, attachments=None):
     cm.validate_collection(records)
     if scope["kind"] == "node":
         return {"catalog_fingerprint": watcher.fingerprint(records)}
     record = next((r for r in records if r["id"] == scope["share_id"]), None)
     need(record is not None, "share-not-found")
-    return {"share_revision": record["revision"], "share_digest": digest(record)}
+    result = {"share_revision": record["revision"], "share_digest": digest(record)}
+    if scope["kind"] == "attachment":
+        items=am.list_definitions() if attachments is None else attachments
+        am.validate_collection(items)
+        item=next((r for r in items if r["id"]==scope["attachment_id"]),None)
+        need(item is not None and item["share_id"]==scope["share_id"],"attachment-not-found")
+        result.update(attachment_revision=item["revision"],attachment_digest=digest(item))
+    return result
 
 
 def prepare(records, node, share_id=None, ttl=MAX_TTL, operation_id=None, now=None):
@@ -285,6 +317,17 @@ def prepare_action(records, node, action, share_id, ttl=MAX_TTL, now=None):
     need(action in share_apply.ACTIONS and cm.matches(cm.ID, share_id), "invalid-share-action")
     req = prepare(records, node, share_id, ttl=ttl, now=now)
     req["operation_type"] = action
+    return validate_request(req)
+
+
+def prepare_attachment(records, attachments, node, action, aid, ttl=MAX_TTL, now=None):
+    need(action in attachment_apply.ACTIONS and cm.matches(cm.ID,aid),"invalid-attachment-action")
+    item=next((r for r in attachments if r["id"]==aid),None)
+    need(item is not None,"attachment-not-found")
+    req=prepare(records,node,item["share_id"],ttl=ttl,now=now)
+    req["operation_type"]=action
+    req["scope"]={"kind":"attachment","share_id":item["share_id"],"attachment_id":aid}
+    req["expected"]=expectation(records,req["scope"],attachments)
     return validate_request(req)
 
 
@@ -324,11 +367,15 @@ def safe_dir(path, create=False):
 
 class Store:
     """Internal storage API; production calls always hold the standalone queue lock."""
-    def __init__(self, root, node, recheck, catalog, clock=utcnow):
+    def __init__(self, root, node, recheck, catalog, clock=utcnow, attachments=am.list_definitions):
         need(cm.matches(cm.NODE, node), "invalid-node")
         self.root, self.node = root, node
         self.directory = root / node
         self.recheck, self.catalog, self.clock = recheck, catalog, clock
+        self.attachments=attachments
+
+    def expected(self,scope):
+        return expectation(self.catalog(),scope,self.attachments() if scope["kind"]=="attachment" else None)
 
     def guard(self):
         need(self.recheck() == self.node, "deployment-changed")
@@ -467,7 +514,7 @@ class Store:
         validate_request(req)
         self.guard()
         is_apply = req["operation_type"] == "reconcile-apply"
-        need(not (is_apply or req["operation_type"] in share_apply.ACTIONS)
+        need(not (is_apply or req["operation_type"] in MUTATING_ACTIONS)
              or approval_digest == digest(req), "explicit-approval-required")
         need(req["target_node"] == self.node, "wrong-target-node")
         oid = req["operation_id"]
@@ -477,7 +524,7 @@ class Store:
             need(record["request"] == req, "operation-id-conflict")
             return {**record, "deduplicated": True}
         check_time(req, self.clock())
-        need(req["expected"] == expectation(self.catalog(), req["scope"]),
+        need(req["expected"] == self.expected(req["scope"]),
              "desired-configuration-changed")
         listing = self.list()
         need(not listing["errors"], "queue-incomplete-review-required")
@@ -493,7 +540,7 @@ class Store:
                 self.verify_preview(req)
                 need(req["approval"]["snapshot"]["state"]["catalog_fingerprint"]
                      == watcher.fingerprint(self.catalog()), "desired-configuration-changed")
-            need(req["expected"] == expectation(self.catalog(), req["scope"]),
+            need(req["expected"] == self.expected(req["scope"]),
                  "desired-configuration-changed")
         check_bound()
         # Two records are not a transaction. A missing counterpart is never
@@ -538,7 +585,7 @@ class Store:
         def verify():
             if status == "succeeded" and req["operation_type"] == "reconcile-preview":
                 check_time(req, self.clock())
-                need(req["expected"] == expectation(self.catalog(), req["scope"]),
+                need(req["expected"] == self.expected(req["scope"]),
                      "desired-configuration-changed")
             if before:
                 before()
@@ -560,6 +607,10 @@ def main(argv=None):
     p.add_argument("action", choices=sorted(share_apply.ACTIONS))
     p.add_argument("--share", required=True)
     p.add_argument("--ttl", type=int, default=MAX_TTL)
+    p=sub.add_parser("prepare-attachment-action",help="Prepare an explicit single-attachment action")
+    p.add_argument("action",choices=sorted(attachment_apply.ACTIONS))
+    p.add_argument("--attachment",required=True)
+    p.add_argument("--ttl",type=int,default=MAX_TTL)
     sub.add_parser("list")
     p = sub.add_parser("enqueue")
     p.add_argument("file", type=Path)
@@ -584,6 +635,12 @@ def main(argv=None):
             elif args.command == "prepare-action":
                 request = prepare_action(store.catalog(), node, args.action, args.share, args.ttl)
                 data = {"request": request, "approval_digest": digest(request)}
+            elif args.command == "prepare-attachment-action":
+                items=store.attachments()
+                item=next((r for r in items if r["id"]==args.attachment),None)
+                need(item is not None and am.owner(item,am.guest_owners())==node,"guest-owner-not-local")
+                request=prepare_attachment(store.catalog(),items,node,args.action,args.attachment,args.ttl)
+                data={"request":request,"approval_digest":digest(request)}
             elif args.command == "prepare-apply":
                 request = store.prepare_apply(args.preview_id, snapshot, args.ttl)
                 data = {"request": request, "approval_digest": digest(request)}
