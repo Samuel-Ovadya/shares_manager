@@ -15,3 +15,5 @@ Reference: Proxmox VE administration guide, pmxcfs special status files (https:/
 133 isolated tests passed: test_watcher, test_watcher_service, test_config_manager and test_attachment_manager. Includes offline membership, invalid evidence, no quorum, ambiguous mode, standalone mode, and local cluster-mode observation. Actual cluster data and live PVE behavior remain unvalidated; do not deploy to a cluster as production-ready.
 
 Next: validate on real PVE (standalone regression plus real cluster fixture), then enrich owner-dependent and forced-placement readiness without mutating assignments. Clustered writer and queue coordination remain separate design work.
+
+Standalone live validation (administrator output, 2026-12-20): pinned checksums passed; two read-only polls on myEnv succeeded with membership null, stable catalog fingerprint, complete inventory, zero warnings, matching active share, and unchanged attached/detached VM observations. Guest runtime was unknown because VM probes were not requested; credential provisioning remained unverified. No actual cluster was tested.
