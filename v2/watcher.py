@@ -258,6 +258,33 @@ def compare(records, inventory, node, eligible, complete, now, mode="standalone"
             "shares": shares, "attachments": attachments}
 
 
+def cluster_members(members):
+    """Normalize membership evidence, not remote host readiness or write permission."""
+    need(isinstance(members, dict) and cm.matches(cm.NODE, members.get("nodename")),
+         "cannot-verify-node")
+    node = members["nodename"]
+    cluster = members.get("cluster")
+    roster = members.get("nodelist")
+    need(isinstance(cluster, dict) and isinstance(roster, dict)
+         and 0 < len(roster) <= 256 and node in roster
+         and type(cluster.get("nodes")) is int and cluster["nodes"] == len(roster)
+         and type(cluster.get("quorate")) is int and cluster["quorate"] in (0, 1),
+         "cluster-membership-unverified")
+    ids = set()
+    nodes = {}
+    for name, row in roster.items():
+        need(cm.matches(cm.NODE, name) and isinstance(row, dict)
+             and type(row.get("id")) is int and row["id"] > 0
+             and row["id"] not in ids and type(row.get("online")) is int
+             and row["online"] in (0, 1), "cluster-membership-unverified")
+        ids.add(row["id"])
+        nodes[name] = bool(row["online"])
+    quorate = bool(cluster["quorate"])
+    # Without quorum, do not derive an authoritative eligible set from stale evidence.
+    need(not quorate or nodes[node], "cluster-membership-unverified")
+    return {"quorate": quorate, "nodes": nodes}
+
+
 def deployment():
     # Do not use a failed clustered check as standalone evidence.
     members = cm.read_json(cm.PVE_ROOT / ".members")
@@ -272,9 +299,15 @@ def deployment():
     need(len(entries) == 1 and entries[0][0][3] == "/"
          and entries[0][1][:2] == ["fuse", "/dev/fuse"], "pmxcfs-unverified")
     if os.path.lexists(cm.PVE_ROOT / "corosync.conf") or os.path.lexists("/etc/corosync/corosync.conf"):
-        return members["nodename"], "clustered-or-ambiguous", None
+        try:
+            evidence = cluster_members(members)
+        except cm.ConfigError:
+            return members["nodename"], "clustered-or-ambiguous", None, None
+        # Offline members remain configured members, never proven ready.
+        eligible = set(evidence["nodes"]) if evidence["quorate"] else None
+        return members["nodename"], "clustered", eligible, evidence
     node = cm.standalone_node(members, mountinfo, False)
-    return node, "standalone", {node}
+    return node, "standalone", {node}, None
 
 
 def registration_manifest():
@@ -347,7 +380,7 @@ def run_inventory(executable, connectivity=False, vm_probe=False, timeout=TIMEOU
 
 def observe(connectivity=False, vm_probe=False):
     need(os.geteuid() == 0, "observer-requires-root")
-    node, mode, eligible = deployment()
+    node, mode, eligible, membership = deployment()
     first = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     desired_attachments = attachment_manager.list_definitions()
     owners = attachment_manager.guest_owners() if desired_attachments else {}
@@ -361,18 +394,19 @@ def observe(connectivity=False, vm_probe=False):
          "attachment-catalog-changed-during-poll")
     if desired_attachments:
         need(owners == attachment_manager.guest_owners(), "guest-owner-changed-during-poll")
-    need(deployment() == (node, mode, eligible), "deployment-changed-during-poll")
+    need(deployment() == (node, mode, eligible, membership), "deployment-changed-during-poll")
     # Require a consistent, complete filename/ID manifest for negative evidence.
     observed_ids = validate_inventory(raw, node, utcnow())["shares"].keys()
     complete = before is not None and before == after and set(before) == set(observed_ids)
     result = compare(first, raw, node, eligible, complete, utcnow(), mode, connectivity, vm_probe)
     # Keep the pure comparison independent of filesystem access. Credentials
     # are local provision evidence only, never proof of current authentication.
-    if mode == "standalone":
+    if eligible is not None:
         desired = {r["id"]: r for r in first}
         for row in result["shares"]:
             if row["assignment"] == "assigned":
                 row["credential_readiness"] = credential_guard.readiness(desired[row["id"]], node)
+    result["membership"] = membership
     result["attachment_catalog"] = attachment_manager.compare(
         desired_attachments, first, result, owners, eligible)
     return result
