@@ -320,7 +320,7 @@ def probe(*args):
         p=subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, timeout=4, text=True, errors="replace")
         if p.returncode == 0 or (args[0]=="systemctl" and p.stdout.strip() in
-                ("disabled","masked","inactive","failed","static","masked-runtime","not-found")):
+                ("disabled","masked","inactive","failed","static","masked-runtime","not-found","activating","deactivating","reloading")):
             return p.stdout.strip()
     except (OSError,subprocess.TimeoutExpired):
         pass
