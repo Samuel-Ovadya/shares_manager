@@ -999,7 +999,9 @@ add_share() (
         log "Share '$name' configured (id=$share_id)."
     fi
 
-    exec {registration_fd}>&-
+    # Retain registration lock through startup policy and unit changes.
+    # systemd callbacks take attachments.lock only; never hold that lock
+    # while synchronously starting or stopping a service.
     # Apply requested state changes using the unique share ID.
     if [[ -n "$share_id" ]]; then
         name="$share_id"
@@ -1159,7 +1161,9 @@ save_attachment() {
 }
 
 migrate_legacy_attachment_records() (
-    local lock_fd cfg old_file id
+    local registration_fd lock_fd cfg old_file id
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     acquire_attachment_lock lock_fd || return 1
     # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     shopt -s nullglob
@@ -1469,16 +1473,19 @@ UNIT
     systemctl daemon-reload
 }
 
-enable_attachment_startup() {
-    local id="$1" service
+enable_attachment_startup() (
+    local id="$1" service registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     create_attachment_service "$id" || return 1
     service="$(attachment_service_name "$id")"
     systemctl enable "$service" || return 1
     systemctl start "$service" || return 1
     attach_configured_attachment "$id"
-}
+)
 
-disable_attachment_startup() {
+# Caller owns registration.lock. Removal must not reacquire it.
+disable_attachment_startup_locked() {
     local id="$1" service
     load_attachment "$id" || return 1
     require_local_guest "$TYPE" "$VMID" || return 1
@@ -1496,17 +1503,26 @@ disable_attachment_startup() {
     log "Startup disabled for attachment '$id'."
 }
 
-remove_configured_attachment() {
-    local id="$1" service
+disable_attachment_startup() (
+    local registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
+    disable_attachment_startup_locked "$@"
+)
+
+remove_configured_attachment() (
+    local id="$1" service registration_fd
+    exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
+    flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     load_attachment "$id" || return 1
     require_local_guest "$TYPE" "$VMID" || return 1
     report_resource attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
-    disable_attachment_startup "$id" || return 1
+    disable_attachment_startup_locked "$id" || return 1
     rm -f -- "$(attachment_config_path "$id")" "$SYSTEMD_DIR/$service" || return 1
     systemctl daemon-reload || return 1
     log "Attachment '$id' configuration removed."
-}
+)
 
 list_attachments() {
     live_inventory attachments | python3 -c '
