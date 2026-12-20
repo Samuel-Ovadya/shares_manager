@@ -6,7 +6,7 @@
 - One global share ID, registered on all eligible nodes by default; selected-node restriction remains possible.
 - Local credentials provisioned securely to eligible nodes; no plaintext credentials in pmxcfs, requests, status or logs. Offline nodes are not ready until provisioned.
 - Independent per-node manual, always (startup enabled), and on-demand policies. Mounts may be explicitly requested regardless of guest use. Last attachment removal never implies host unmount.
-- Actual state comes exclusively from the CLI, with observed timestamps, ownership, errors and unknown/stale values. External drift is reported, not automatically reconciled.
+- Actual state comes exclusively from the CLI, with observed timestamps, ownership, errors and unknown/stale values. External drift is reported, not automatically reconciled. An explicit web UI Reconcile node action previews and queues a repair for one selected node; the node executor checks fresh state, revisions, ownership and safety before performing authorized actions. No implicit repair on other nodes; see the watcher design.
 - Structured per-target cluster queue, with authenticated restricted writer and status/provisioning interfaces. No unrestricted shell or whole /etc/pve mount into the web LXC.
 - A synchronous dependency guard must verify host share identity and paths before guest startup or migration. On-demand or always policy may authorize mount preparation; manual policy requires an existing mount. Hooks, LXC shared bind mount flags, VM multi-node directory mappings, native migration and HA behavior require separate testing.
 
