@@ -1,0 +1,21 @@
+[Unit]
+Description=PVE Share Manager read-only local watcher
+After=pve-cluster.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/pveshare-watcher
+ExecStart=/usr/bin/python3 -B /opt/pveshare-watcher/watcher_service.py run
+RuntimeDirectory=pveshare-watcher
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target
