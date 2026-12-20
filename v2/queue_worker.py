@@ -15,6 +15,7 @@ import operation_queue as q
 import watcher
 import startup_apply
 import share_apply
+import attachment_apply
 
 WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
 LOCK_WAIT_SECONDS = 3
@@ -121,7 +122,8 @@ def production_store():
 
 
 def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_vms=False,
-                 apply_startup=startup_apply.execute, apply_share=share_apply.execute):
+                 apply_startup=startup_apply.execute, apply_share=share_apply.execute,
+                 apply_attachment=attachment_apply.execute):
     """Caller holds dedicated worker lock, not queue lock, across this call."""
     with open_store() as store:
         listing = store.list()
@@ -149,13 +151,13 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
         claimed = store.claim(oid, state["revision"], worker_id, boot_id)
         claim = claimed["state"]["claim"]
 
-    if req["operation_type"] == "reconcile-apply" or req["operation_type"] in share_apply.ACTIONS:
+    if req["operation_type"] == "reconcile-apply" or req["operation_type"] in q.MUTATING_ACTIONS:
         def check_approval():
             with open_store() as store:
                 current = store.read(oid)
                 q.need(current["request"] == req and current["state"]["status"] == "running"
                        and current["state"]["claim"] == claim, "claim-conflict")
-                q.need(req["expected"] == q.expectation(store.catalog(), req["scope"]),
+                q.need(req["expected"] == store.expected(req["scope"]),
                        "desired-configuration-changed")
                 if req["operation_type"] == "reconcile-apply":
                     store.verify_preview(req)
@@ -163,6 +165,9 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
         if req["operation_type"] == "reconcile-apply":
             status, code, result = apply_startup(req["approval"]["snapshot"], req["target_node"],
                                                  req["scope"]["share_id"], check_approval)
+        elif req["operation_type"] in attachment_apply.ACTIONS:
+            status, code, result = apply_attachment(req["operation_type"], req["target_node"],
+                                                     req["scope"]["attachment_id"], check_approval)
         else:
             status, code, result = apply_share(req["operation_type"], req["target_node"],
                                                req["scope"]["share_id"], check_approval)
