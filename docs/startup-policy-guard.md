@@ -23,11 +23,17 @@ Example (on a host with the existing watcher installation):
 
 The existing queue remains preview-only. Future apply must bind explicit
 operator approval to exact preconditions, recheck under cooperating locks,
-and verify postconditions. Existing CLI add/share actions release the
-registration lock before enable/disable; attachment startup can also
-rewrite share units outside that lock. Before enabling mutations, close
-those concurrency gaps without holding a lock across a systemd operation
-that invokes a CLI command requiring the same lock. Root changes outside
+and verify postconditions. The service-policy lock update keeps the CLI registration lock through
+share enable/disable, attachment startup/disable/removal, and legacy
+attachment migration. Shared lock order is registration then attachments;
+the latter is never held while waiting for systemd start/stop callbacks,
+which need only the attachments lock. The future startup-only executor
+must hold global-config, registration and attachments locks in that order
+during preflight, policy-only enable/disable (never start/stop), and
+postflight; no competing operation may acquire these in reverse order.
+This update addresses cooperating service-policy writers, not every
+legacy mount/remove or attachment lifecycle race. Actual systemd callback
+behavior and deployment on all nodes still require validation. Root changes outside
 the manager cannot be fully serialized; ambiguous outcomes must be reported,
 not replayed. No automatic repair or changes to legacy enable/disable
 semantics.
