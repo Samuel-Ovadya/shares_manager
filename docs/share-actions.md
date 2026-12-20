@@ -84,3 +84,41 @@ credential_guard, watcher and CLI changes are prerequisites.
 
 Validation: 16 targeted isolated tests for this feature, no full suite
 rerun. Real systemd and SMB behavior require the future live PVE test.
+
+## Explicit teardown
+
+The standalone queue also accepts share-unmount and share-remove. Both
+require fresh warning-free inventory, assigned identity, and the complete
+global/registration/attachment lock set. Any managed attachment definition,
+even detached, blocks these first conservative operations. A bounded scan
+of local PVE guest configurations, storage configuration and directory
+mappings also blocks detected direct target/ancestor references. This is
+lexical evidence, not proof against arbitrary external aliases, manually
+created bind mounts in other namespaces or concurrent uncoordinated changes.
+Host mountinfo rejects nested mounts, stacked targets and shared mount
+device IDs. Normal unmount is attempted once without force, lazy unmount,
+process termination, guest changes or service policy changes. A verified
+remaining mount yields unmount-failed. Unmount leaves systemd service
+activity unchanged (an active oneshot may remain active); the watcher
+reports actual mount state separately.
+
+Removal requires an already-unmounted registration, inactive disabled
+standard unit and verified bound local credential. It removes only the
+exact local configuration, unit, credential and binding, reloads systemd,
+and verifies absence. The directory, NAS files and global definition are
+not removed. Interrupted teardown is uncertain, never auto-replayed.
+An absent registration with remaining staged artifacts requires review.
+
+The new share-dependency-not-cleared code is actionable in the UI; show
+the operator that references must be reviewed before proceeding. Cluster
+execution remains fail-closed.
+
+Live validation: v2/live-share-actions.sh takes a pinned commit, verifies
+downloaded module checksums, backs up previous code and requires an idle
+standalone queue. It tests a disposable registered share, credential update
+while mounted, mount/unmount, removal and exact production inventory/catalog
+preservation. It stops on failure, preserves evidence, and intentionally
+leaves the worker stopped if it was stopped for the test. No invalid password
+is sent to the NAS. No automatic global definition deletion exists outside
+the tightly scoped test cleanup. 12 new targeted isolated teardown tests passed;
+live behavior remains to be validated.
