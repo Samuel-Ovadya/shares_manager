@@ -2,7 +2,7 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** a root-operated, per-node CLI with an interactive menu, JSON inventory, host mount management, and attachment lifecycle management. The one-shot node watcher passed standalone live validation; its read-only periodic systemd service and first local snapshot passed initial live validation (repeat polls pending). Standalone operation queue metadata is implemented; worker, execution and datacenter-wide UI/backend remain planned.
+**Current implementation:** a root-operated, per-node CLI with an interactive menu, JSON inventory, host mount management, and attachment lifecycle management. The one-shot node watcher passed standalone live validation; its read-only periodic systemd service and first local snapshot passed initial live validation (repeat polls pending). Standalone operation queue metadata passed live validation; read-only preview worker is implemented, pending live validation. Mutating execution and datacenter-wide UI/backend remain planned.
 
 ## Documentation
 
@@ -36,7 +36,7 @@ For existing installations, update the same executable referenced by existing se
 - `v2/pve_share_manager.sh` — current CLI and embedded inventory implementation; use this version for new development.
 - `v2/config_manager.py` — global share schema validator, catalog reader, import preview and standalone configuration writer.
 - `v2/test_config_manager.py` — isolated schema, import and writer tests.
-- `v2/watcher.py` — initial read-only node observer and desired/actual comparison.\n- `v2/test_watcher.py` — isolated watcher tests.\n- `v2/watcher_service.py` and `v2/systemd/pveshare-watcher.service` — periodic read-only service and transient local snapshot.\n- `v2/test_watcher_service.py` — scheduler, failure and snapshot tests.\n- `v2/operation_queue.py` — standalone metadata-only reconciliation preview queue.\n- `v2/test_operation_queue.py` — queue validation, CAS and publication tests.\n- `v2/test_cli.py` — isolated Linux regression tests; run unprivileged.
+- `v2/watcher.py` — initial read-only node observer and desired/actual comparison.\n- `v2/test_watcher.py` — isolated watcher tests.\n- `v2/watcher_service.py` and `v2/systemd/pveshare-watcher.service` — periodic read-only service and transient local snapshot.\n- `v2/test_watcher_service.py` — scheduler, failure and snapshot tests.\n- `v2/operation_queue.py` — standalone metadata-only reconciliation preview queue.\n- `v2/test_operation_queue.py` — queue validation, CAS and publication tests.\n- `v2/queue_worker.py` — standalone read-only preview consumer with persisted claims.\n- `v2/test_queue_worker.py` — preview worker and planner tests.\n- `v2/test_cli.py` — isolated Linux regression tests; run unprivileged.
 - `share_manager.sh`, `PVE_share_manager.sh`, `PVEUI_share_manager.sh` — earlier implementations, retained for reference. Do not mix their configuration assumptions or treat `PVEUI_share_manager.sh` as a web application.
 
 ## Project status
