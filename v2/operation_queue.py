@@ -58,6 +58,8 @@ ATTACH_CODES = {
     "attachment-attach": {"succeeded": {"attachment-attached","attachment-already-attached"}},
     "attachment-detach": {"succeeded": {"attachment-detached","attachment-already-detached"}},
     "attachment-remove": {"succeeded": {"attachment-removed"}},
+    "attachment-enable-startup": {"succeeded": {"attachment-startup-enabled","attachment-startup-already-enabled"}},
+    "attachment-disable-startup": {"succeeded": {"attachment-startup-disabled","attachment-startup-already-disabled"}},
 }
 for codes in ATTACH_CODES.values():
     codes.update(blocked={"attachment-preconditions-failed"},
@@ -248,7 +250,8 @@ def validate_state(state, req):
                          and result[key] == req["scope"][key]
                          and type(result["changed"]) is bool
                          and result["changed"] == (code in {"share-registered", "share-mounted", "share-unmounted", "share-removed",
-                                                           "attachment-registered","attachment-attached","attachment-detached","attachment-removed"}),
+                                                           "attachment-registered","attachment-attached","attachment-detached","attachment-removed",
+                                                           "attachment-startup-enabled","attachment-startup-disabled"}),
                          "invalid-share-action-result")
                 else:
                     need(result is None, "unexpected-worker-result")
