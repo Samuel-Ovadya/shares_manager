@@ -49,6 +49,8 @@ Example (illustrative output; illustrative IDs are not literal IDs to use in com
     "id": "22222222222222222222222222222222",
     "type": "vm",
     "vmid": "901",
+    "owner_node": "pve-example",
+    "ownership": "local",
     "share_id": "11111111111111111111111111111111",
     "subdir": "",
     "guest_path": "/mnt/media",
@@ -87,6 +89,8 @@ The host mount must match the expected CIFS filesystem, source `//HOST/SHARE`, e
 | id, share_id | string | Attachment identity and reference to share |
 | type | string | lxc or vm |
 | vmid | string | Guest ID, encoded as a string |
+| owner_node | string or null | Current guest owner from pmxcfs guest index |
+| ownership | string enum | local, remote, unknown relative to the reporting node |
 | subdir, guest_path | string | Registered relative directory (empty=root) and absolute guest target (may be empty for VM) |
 | recorded_slot, dirid | string | Stored slot and VM mapping ID; empty when not recorded |
 | recorded_attached | boolean | Last recorded intent/bookkeeping; not live proof |
@@ -98,6 +102,8 @@ The host mount must match the expected CIFS filesystem, source `//HOST/SHARE`, e
 | runtime | string enum | matching, absent, conflict, unknown |
 | observed_guest_paths | array of strings or null | Observed matching LXC target or VM paths using exact VirtIO-FS tag; null if table not available |
 | runtime_reason | optional string | Additional explanation of unavailable VM inspection |
+
+The shared attachment definitions remain present in every node's inventory for compatibility. Only locally owned guests are probed. For remote or unknown ownership, observed configuration, runtime, mapping and service fields are unknown/null; do not aggregate them as a negative observation. Missing/unusable ownership is reported as an error. Treat the owner as an observation, not a migration lock.
 
 Runtime is independently derived from guest mount tables, not service activity or config. For LXC, the check matches target, CIFS source and subdirectory root. For VM, it matches filesystem type, exact tag and root. An explicit VM guest path is checked at that target; if omitted the exact tag is searched across mount paths. VM agent inspection is opt-in; stopped/unavailable guests can report unknown (and stopped LXC currently produces a probe warning).
 
@@ -131,6 +137,14 @@ Mutations, help and argument errors use an output envelope without the inventory
 ```
 
 Exit code 0 indicates command success, 2 is used for usage/argument errors, and other nonzero codes indicate failure. Missing Python or failures before JSON serialization may result in non-JSON output. Clients must check process exit code, parse JSON, validate keys and handle partial failure. An action's success is not an atomic guarantee of the entire system state.
+
+Single-resource mutations can additionally return a structured identity, e.g.:
+
+```json
+{"ok":true,"exit_code":0,"output":"...","resource":{"type":"share","id":"11111111111111111111111111111111"}}
+```
+
+The resource identifies the selected or committed record, not proof of completion; it can be present on failure. Registration returns an ID after its record is committed. Multi-resource operations and errors before resource selection can omit it. Use live inventory to verify the outcome. The inventory schema remains version 1 with additive fields.
 
 ## Polling and freshness
 

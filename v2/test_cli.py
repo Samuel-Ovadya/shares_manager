@@ -1,5 +1,5 @@
 """Run with python3 test_cli.py v2/pve_share_manager.sh as an unprivileged Linux user."""
-import json, os, subprocess, sys, tempfile
+import fcntl, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 source = Path(sys.argv[1]).read_bytes()
@@ -44,7 +44,7 @@ pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ $
 qm() { pct "$@"; }
 pvesh() { echo "pvesh $*" >> calls; }
 '''
-script = source.decode().replace('open("/proc/self/mountinfo"','open("mountinfo"').replace('/etc/pve/local/','pve/local/').replace('/etc/pve/mapping/directory.cfg','pve/mapping/directory.cfg').replace('\nmain "$@"',mocks+'\nmain "$@"')
+script = source.decode().replace('open("/proc/self/mountinfo"','open("mountinfo"').replace('/etc/pve/local/','pve/local/').replace('/etc/pve/.vmlist','pve/.vmlist').replace('/etc/pve/.members','pve/.members').replace('/etc/pve/mapping/directory.cfg','pve/mapping/directory.cfg').replace('\nmain "$@"',mocks+'\nmain "$@"')
 failures = []
 def check(title, ok):
     print(('PASS ' if ok else 'GAP  ')+title)
@@ -56,6 +56,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for d in 'shares creds attachments system locks mnt'.split():
         (root/d).mkdir()
     (root/'cli').write_text(script)
+    (root/'pve').mkdir()
+    owners=root/'pve'/'.vmlist'
+    local_node='test-node'
+    (root/'pve'/'.members').write_text(json.dumps({'nodelist':{local_node:{'local':1}}}))
+    def set_owners(remote=False):
+        owners.write_text(json.dumps({'ids':{
+            '101':{'node':'remote-node' if remote else local_node,'type':'lxc'},
+            '102':{'node':local_node,'type':'qemu'},
+            '104':{'node':local_node,'type':'lxc'}}}))
+    set_owners()
     (root/'mountinfo').write_text('1 0 0:1 / / rw - ext4 /dev/root rw\n')
     for tool in ['pct','qm','systemctl','pvesh']:
         f=root/tool
@@ -94,6 +104,7 @@ esac
     check('Combined status flags accepted in either order',all(cli('status',*flags)['ok'] for flags in [('--probe-vms','--check-connectivity'),('--check-connectivity','--probe-vms')]))
     a=add('Media')
     check('Register without mounting or enabling',a['ok'] and calls.read_text().strip()=='daemon-reload')
+    check('Registration returns structured share identity',a['resource']=={'type':'share','id':inventory()[0]['id']})
     row=inventory()[0]
     sid=row['id']
     path=row['mount_point']
@@ -106,9 +117,38 @@ esac
     check('Busy noninteractive unmount fails safely',not cli('unmount',sid,MP='0')['ok'] and calls.read_text().strip()=='umount')
     opts=['attachment','--share',sid,'--type','lxc','--vmid','101','--guest-path','/data']
     check('Reject parent traversal',not cli(*opts,'--subdir','../outside')['ok'])
-    check('Register attachment without guest mutation',cli(*opts)['ok'] and not calls.read_text())
+    reg=cli(*opts)
+    check('Register attachment without guest mutation',reg['ok'] and not calls.read_text())
+    check('Registration returns structured attachment identity',reg['resource']['type']=='attachment')
     record=next((root/'attachments').glob('*.conf'))
     aid=record.stem
+    check('Attachment resource matches record',reg['resource']['id']==aid)
+    set_owners(remote=True)
+    remote=cli('status')['attachments'][0]
+    check('Remote guest is not probed or reported as absent',remote['ownership']=='remote' and remote['owner_node']=='remote-node' and remote['configured'] is None and remote['runtime']=='unknown' and remote['service_enabled'] is None and 'pct ' not in calls.read_text() and 'share-attachment@' not in calls.read_text())
+    check('Remote attachment mutations are refused before changes',all(not cli(action,aid)['ok'] and not calls.read_text() for action in ('attach','detach','enable-attachment','disable-attachment','remove-attachment')))
+    check('Remote attachment registration refused',not cli(*opts,'--subdir','remote')['ok'] and not calls.read_text())
+    owners.unlink()
+    unknown=cli('status')['attachments'][0]
+    check('Unavailable ownership is explicit and prevents probes',unknown['ownership']=='unknown' and unknown['owner_node'] is None and 'pct ' not in calls.read_text())
+    check('Unknown ownership blocks mutation',not cli('attach',aid)['ok'] and not calls.read_text())
+    set_owners()
+    check('Local ownership restored after migration',cli('status')['attachments'][0]['ownership']=='local')
+    # Hold the common local infrastructure lock. Mount/unmount must both wait
+    # for the same lock used by attachment core operations.
+    for operation in ('mount','unmount'):
+        calls.write_text('')
+        with (root/'locks'/'attachments.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            worker=subprocess.Popen(['bash','cli','--json',operation,sid],cwd=root,
+                env=dict(PATH=str(root)+':/usr/bin:/bin',TMPDIR=tmp,LC_ALL='C',MP='0'),
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            time.sleep(0.25)
+            waiting=worker.poll() is None and not calls.read_text()
+            fcntl.flock(lock,fcntl.LOCK_UN)
+            output,_=worker.communicate(timeout=6)
+        check(operation+' waits for common infrastructure lock',waiting and json.loads(output)['resource']['id']==sid)
+
     check('Reject identical registration',not cli(*opts)['ok'])
     check('Prevent referenced share removal',not cli('remove',sid,'--yes')['ok'])
     check('Attach to free slot',cli('attach',aid,MP='0',APPLY='1')['ok'] and 'pct set 101 --mp0 ' in calls.read_text())
@@ -223,6 +263,21 @@ esac
     check('Share removal checks correct service with unrelated attachment',f'is-active --quiet share-manager@{sid}.service' in calls.read_text())
     add('Media')
     sid=inventory()[0]['id']
+    explicit='a'*32
+    result=add('Cluster','nas','--id',explicit)
+    check('Explicit cluster share ID preserved',result['ok'] and result['resource']=={'type':'share','id':explicit} and any(x['id']==explicit for x in inventory()))
+    check('Explicit ID requires strict syntax and full definition',not add('Bad','nas','--id','../escape')['ok'] and not cli('shares','--name','Bad','--id','c'*32)['ok'])
+    check('Reject same endpoint under a different explicit ID',not add('Cluster','nas','--id','d'*32,'--overwrite')['ok'])
+    check('Reject reusing explicit ID for another endpoint',not add('Cluster','nas2','--id',explicit,'--overwrite')['ok'])
+    check('Explicit same-ID overwrite allowed',add('Cluster','nas','--id',explicit,'--overwrite')['ok'])
+    attachment_id='e'*32
+    explicit_opts=['attachment','--share',explicit,'--type','lxc','--vmid','104','--guest-path','/cluster']
+    result=cli(*explicit_opts,'--id',attachment_id)
+    check('Explicit attachment ID preserved',result['ok'] and result['resource']=={'type':'attachment','id':attachment_id})
+    check('Explicit attachment ID collision refused',not cli(*explicit_opts,'--subdir','other','--id',attachment_id)['ok'])
+    check('Explicit attachment removal retains share',cli('remove-attachment',attachment_id)['ok'] and (root/'shares'/(explicit+'.conf')).exists())
+    check('Explicit share removal',cli('remove',explicit,'--yes')['ok'])
+
     add(sid,'nas','--overwrite')
     check('UUID overwrite retains SMB name',inventory()[0]['name']=='Media')
     add('Docs')
