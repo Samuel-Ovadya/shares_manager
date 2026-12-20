@@ -14,6 +14,7 @@ import config_manager as cm
 import operation_queue as q
 import watcher
 import startup_apply
+import share_apply
 
 WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
 LOCK_WAIT_SECONDS = 3
@@ -120,7 +121,7 @@ def production_store():
 
 
 def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_vms=False,
-                 apply_startup=startup_apply.execute):
+                 apply_startup=startup_apply.execute, apply_share=share_apply.execute):
     """Caller holds dedicated worker lock, not queue lock, across this call."""
     with open_store() as store:
         listing = store.list()
@@ -148,7 +149,7 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
         claimed = store.claim(oid, state["revision"], worker_id, boot_id)
         claim = claimed["state"]["claim"]
 
-    if req["operation_type"] == "reconcile-apply":
+    if req["operation_type"] == "reconcile-apply" or req["operation_type"] in share_apply.ACTIONS:
         def check_approval():
             with open_store() as store:
                 current = store.read(oid)
@@ -156,10 +157,15 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
                        and current["state"]["claim"] == claim, "claim-conflict")
                 q.need(req["expected"] == q.expectation(store.catalog(), req["scope"]),
                        "desired-configuration-changed")
-                store.verify_preview(req)
+                if req["operation_type"] == "reconcile-apply":
+                    store.verify_preview(req)
                 q.check_time(req, store.clock())
-        status, code, result = apply_startup(req["approval"]["snapshot"], req["target_node"],
-                                             req["scope"]["share_id"], check_approval)
+        if req["operation_type"] == "reconcile-apply":
+            status, code, result = apply_startup(req["approval"]["snapshot"], req["target_node"],
+                                                 req["scope"]["share_id"], check_approval)
+        else:
+            status, code, result = apply_share(req["operation_type"], req["target_node"],
+                                               req["scope"]["share_id"], check_approval)
         # After an effect, report the verified outcome even if the request
         # expires or desired state changes during final persistence.
         with open_store() as store:
@@ -235,7 +241,7 @@ def main():
             while True:
                 result = consume_once(production_store, worker_id, boot, probe_vms=args.probe_vms)
                 if args.command == "once":
-                    print(json.dumps({"ok": True, "read_only": not (result.get("operation", {}).get("request", {}).get("operation_type") == "reconcile-apply"), **result}, separators=(",", ":")))
+                    print(json.dumps({"ok": True, "read_only": result.get("operation", {}).get("request", {}).get("operation_type") in (None, "reconcile-preview"), **result}, separators=(",", ":")))
                     return 0
                 if result["processed"] or result["abandoned"]:
                     # Avoid raw observations in journal.
