@@ -16,6 +16,7 @@ LOCK_DIR="/run/lock/share-manager"
 MOUNT_BASE="/mnt/nas"
 SCRIPT_PATH="$(readlink -f "$0")"
 JSON_MODE=0
+MUTATION_META=""
 
 # ------------------------------------------------------------
 # Output and common helpers
@@ -23,6 +24,12 @@ JSON_MODE=0
 
 log() { printf '%s\n' "$*"; }
 err() { printf 'ERROR: %s\n' "$*" >&2; }
+
+# Optional machine-readable identity channel, separate from human diagnostics.
+report_resource() {
+    [[ -n $MUTATION_META ]] || return 0
+    printf '%s\n%s\n' "$1" "$2" > "$MUTATION_META"
+}
 
 require_root() {
     if [[ "$EUID" -ne 0 ]]; then
@@ -297,6 +304,15 @@ mode, connectivity, node, vm_probe = sys.argv[1:]
 errors=[]
 shares={}
 attachments=[]
+owners={}
+if mode != "list":
+    try:
+        with open("/etc/pve/.vmlist", encoding="utf-8") as stream:
+            owners=json.load(stream)["ids"]
+        if not isinstance(owners,dict): raise ValueError()
+    except (OSError,ValueError,TypeError,KeyError):
+        errors.append("Cluster guest ownership unavailable")
+        owners={}
 
 @functools.lru_cache(None)
 def probe(*args):
@@ -448,10 +464,19 @@ def guest(a):
     share=shares.get(a["share_id"])
     path=posixpath.normpath(posixpath.join(share["mount_point"],a["subdir"])) if share else None
     tag=a["dirid"] or "sm"+a["id"][:12]
+    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None,
+             observed_guest_paths=None, slot_conflict=None, attached=None,
+             service_enabled=None, unit_file_state=None, service_active=None)
+    owner=owners.get(vmid)
+    valid=isinstance(owner,dict) and owner.get("type")==("lxc" if ct else "qemu") and isinstance(owner.get("node"),str) and bool(owner["node"])
+    a["owner_node"]=owner["node"] if valid else None
+    a["ownership"]="local" if valid and owner["node"]==node else "remote" if valid else "unknown"
+    if a["ownership"]!="local":
+        a["runtime_reason"]="Guest is owned by another node" if valid else "Guest ownership is unavailable"
+        if not valid: errors.append("Guest ownership unavailable: "+vmid)
+        return
     cfg=guest_config(ct,vmid)
     prefix="mp" if ct else "virtiofs"
-    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None,
-             observed_guest_paths=None, slot_conflict=None)
     if cfg is not None and path:
         matches=[]
         conflict=False
@@ -521,10 +546,13 @@ PY
 # Mount and unmount
 # ------------------------------------------------------------
 
-mount_share_core() {
+mount_share_core() (
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
     local name="$1" cred_file
     install_dependencies || return 1
     load_share_config "$name" || return 1
+    report_resource share "$SHARE_ID" || return 1
     cred_file="$(share_credentials_path "$SHARE_ID")"
     if [[ ! -f "$cred_file" || -L "$cred_file" ]]; then
         err "Credentials missing for '$name'."
@@ -553,7 +581,7 @@ mount_share_core() {
     fi
     err "Failed to mount '$name'."
     return 1
-}
+)
 
 get_mount_pids() {
     fuser -m "$1" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u || true
@@ -595,10 +623,13 @@ confirm_unmounted() {
     ((rc == 32)) || { err "Could not verify unmount."; return 1; }
 }
 
-unmount_share_core() {
+unmount_share_core() (
+    local lock_fd
+    acquire_attachment_lock lock_fd || return 1
     local name="$1" allow_lazy="${2:-0}"
     local -a pids=()
     load_share_config "$name" || return 1
+    report_resource share "$SHARE_ID" || return 1
     local rc=0
     mountpoint -q "$MOUNT_POINT" || rc=$?
     if ((rc != 0)); then
@@ -640,10 +671,11 @@ unmount_share_core() {
     fi
     err "Unmount failed; mount remains configured and no forced unmount was attempted."
     return 1
-}
+)
 
 mount_all_shares() {
     local cfg name failed=0 found=0
+    local MUTATION_META=""
     shopt -s nullglob
     for cfg in "$CONFIG_DIR"/*.conf; do
         [[ -f "$cfg" ]] || continue
@@ -742,12 +774,13 @@ add_share() (
     local registration_fd
     exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
     flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
-    local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0
+    local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0 requested_id=""
     local do_mount=0 do_enable=0 do_unmount=0 do_disable=0
     local config_file cred_file tmp_config tmp_cred backup_config="" backup_cred="" old_mount_point="" definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
 
     while (($#)); do
         case "$1" in
+            --id) (($# >= 2)) && [[ $2 =~ ^[a-f0-9]{32}$ && -z $requested_id ]] || { err "--id requires one lowercase 32-hex share ID."; return 2; }; requested_id="$2"; definition_requested=1; shift 2 ;;
             --dsm-ip) (($# >= 2)) || { err "--dsm-ip requires a value."; return 2; }; dsm_ip="$2"; definition_requested=1; shift 2 ;;
             --share|--name) (($# >= 2)) || { err "$1 requires a value."; return 2; }; name="$2"; shift 2 ;;
             --mount-point) (($# >= 2)) || { err "--mount-point requires a value."; return 2; }; mount_point="$2"; definition_requested=1; shift 2 ;;
@@ -762,6 +795,10 @@ add_share() (
         esac
     done
 
+    if [[ -n $requested_id && ( -z $name || -z $dsm_ip || -z $username || $password_stdin != 1 ) ]]; then
+        err "--id requires --name, --dsm-ip, --username and --password-stdin."
+        return 2
+    fi
     [[ -n "$name" ]] || prompt_value "Enter share name or UUID: " name || return 2
     name="$(printf '%s' "$name" | xargs)"
     validate_share_name "$name" || return 2
@@ -780,7 +817,7 @@ add_share() (
         candidate_name="${SHARE_NAME:-}"
         candidate_host="${DSM_IP:-}"
         candidate_id="${SHARE_ID:-$(basename "$cfg" .conf)}"
-        if [[ "$candidate_id" == "$name" ]]; then
+        if [[ "$candidate_id" == "${requested_id:-$name}" ]]; then
             ((exact_count+=1))
             exact_file="$cfg"
         fi
@@ -801,6 +838,13 @@ add_share() (
     elif ((name_count > 1)); then
         err "Share name '$name' is ambiguous. Use the UUID shown by 'list'."
         return 2
+    fi
+    if [[ -n $requested_id && -n $config_file ]]; then
+        read_record "$config_file" share || return 1
+        if [[ $SHARE_ID != "$requested_id" || $SHARE_NAME != "$name" || $DSM_IP != "$dsm_ip" ]]; then
+            err "Requested ID or SMB endpoint conflicts with an existing registration."
+            return 1
+        fi
     fi
     if [[ -n "$config_file" ]]; then
         existing=1
@@ -841,7 +885,12 @@ add_share() (
             # Preserve the identity of an existing definition when overwriting it.
             [[ -n "$share_id" ]] || { err "Could not determine the existing share UUID."; return 1; }
         else
-            share_id="$(new_share_id)"
+            share_id="${requested_id:-$(new_share_id)}"
+            [[ ! -e $(share_config_path "$share_id") && ! -L $(share_config_path "$share_id") &&
+               ! -e $(share_credentials_path "$share_id") && ! -L $(share_credentials_path "$share_id") ]] || {
+                err "Share ID already has local files; inspect before retrying."
+                return 1
+            }
         fi
         config_file="$(share_config_path "$share_id")"
         if [[ -z "$mount_point" ]]; then
@@ -946,6 +995,7 @@ add_share() (
             return 1
         fi
         rm -f -- "$backup_config" "$backup_cred" "$backup_unit"
+        report_resource share "$share_id" || return 1
         log "Share '$name' configured (id=$share_id)."
     fi
 
@@ -954,6 +1004,7 @@ add_share() (
     if [[ -n "$share_id" ]]; then
         name="$share_id"
         SHARE_ID="$share_id"
+        report_resource share "$share_id" || return 1
     fi
     if ((do_mount)); then
         mount_share_core "$name" || return $?
@@ -1050,6 +1101,22 @@ get_local_pve_node() {
     hostname -s
 }
 
+require_local_guest() {
+    local type="$1" vmid="$2" node
+    node="$(get_local_pve_node)" || return 1
+    python3 - "$type" "$vmid" "$node" <<'PY_OWNER' || { err "Guest $vmid is not confirmed as a local $type guest; refusing mutation."; return 1; }
+import json,sys
+try:
+    with open("/etc/pve/.vmlist", encoding="utf-8") as stream:
+        guest=json.load(stream)["ids"][sys.argv[2]]
+    expected="qemu" if sys.argv[1]=="vm" else "lxc"
+    if not sys.argv[3] or guest["node"] != sys.argv[3] or guest["type"] != expected:
+        sys.exit(1)
+except (OSError,ValueError,TypeError,KeyError):
+    sys.exit(1)
+PY_OWNER
+}
+
 load_attachment() {
     local id="$1" file
     [[ "$id" =~ ^[a-fA-F0-9]{32}$ ]] || { err "Invalid attachment ID."; return 2; }
@@ -1126,7 +1193,7 @@ migrate_legacy_attachment_records() (
 )
 
 configure_attachment() (
-    local name="" vmid="" type="" subdir="" guest_path="" id="" cfg target_share_id target_share_name
+    local name="" vmid="" type="" subdir="" guest_path="" id="" requested_id="" cfg target_share_id target_share_name
     local registration_fd
     exec {registration_fd}>"$LOCK_DIR/registration.lock" || return 1
     flock -w 30 -x "$registration_fd" || return 1
@@ -1134,6 +1201,7 @@ configure_attachment() (
     acquire_attachment_lock lock_fd || return 1
     while (($#)); do
         case "$1" in
+            --id) (($# >= 2)) && [[ $2 =~ ^[a-f0-9]{32}$ && -z $requested_id ]] || { err "--id requires one lowercase 32-hex attachment ID."; return 2; }; requested_id="$2"; shift 2 ;;
             --share|--name) (($# >= 2)) || { err "$1 requires a value."; return 2; }; name="$2"; shift 2 ;;
             --vmid) (($# >= 2)) || { err "--vmid requires a value."; return 2; }; vmid="$2"; shift 2 ;;
             --type) (($# >= 2)) || { err "--type requires lxc or vm."; return 2; }; type="$2"; shift 2 ;;
@@ -1159,6 +1227,7 @@ configure_attachment() (
         validate_guest_path "$guest_path" || { err "Guest path must be absolute and cannot contain commas or newlines."; return 2; }
     fi
 
+    require_local_guest "$type" "$vmid" || return 1
     load_share_config "$name" || return 1
     name="$SHARE_NAME"
     target_share_id="$SHARE_ID"
@@ -1180,10 +1249,12 @@ configure_attachment() (
     done
     shopt -u nullglob
 
-    id="$(new_attachment_id)"
+    id="${requested_id:-$(new_attachment_id)}"
+    [[ ! -e $(attachment_config_path "$id") && ! -L $(attachment_config_path "$id") ]] || { err "Attachment ID already exists."; return 1; }
     ATTACHMENT_ID="$id" TYPE="$type" VMID="$vmid" SHARE_NAME="$target_share_name" SHARE_ID="$target_share_id"
     SUBDIR="$subdir" GUEST_PATH="$guest_path" HOST_PATH="" ATTACHED=0 SLOT="" DIRID="" TAG=""
     save_attachment || return 1
+    report_resource attachment "$id" || return 1
     log "Attachment configured (id=$id). No guest mount/device has been created yet."
 )
 
@@ -1218,6 +1289,8 @@ attach_configured_attachment() (
     # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
+    require_local_guest "$TYPE" "$VMID" || return 1
+    report_resource attachment "$id" || return 1
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
     load_share_config "$saved_share_id" || return 1
     [[ "$SHARE_ID" == "$saved_share_id" ]] || { err "Configured share identity mismatch."; return 1; }
@@ -1311,6 +1384,8 @@ detach_configured_attachment() (
     # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     local id="$1" guest_config="" current="" saved_id saved_type saved_vmid saved_slot saved_dirid saved_host saved_guest
     load_attachment "$id" || return $?
+    require_local_guest "$TYPE" "$VMID" || return 1
+    report_resource attachment "$id" || return 1
     if [[ ${ATTACHED:-0} != 1 ]]; then
         if [[ $TYPE == lxc ]]; then
             guest_config="$(pct config "$VMID")" || return 1
@@ -1369,6 +1444,8 @@ detach_configured_attachment() (
 create_attachment_service() {
     local id="$1" service_file tmp_service share_id
     load_attachment "$id" || return 1
+    require_local_guest "$TYPE" "$VMID" || return 1
+    report_resource attachment "$id" || return 1
     share_id="$SHARE_ID"
     create_systemd_service "$share_id" || return 1
     service_file="$SYSTEMD_DIR/$(attachment_service_name "$id")"
@@ -1404,6 +1481,8 @@ enable_attachment_startup() {
 disable_attachment_startup() {
     local id="$1" service
     load_attachment "$id" || return 1
+    require_local_guest "$TYPE" "$VMID" || return 1
+    report_resource attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
     local unit_rc=0
     systemctl is-active --quiet "$service" || unit_rc=$?
@@ -1420,6 +1499,8 @@ disable_attachment_startup() {
 remove_configured_attachment() {
     local id="$1" service
     load_attachment "$id" || return 1
+    require_local_guest "$TYPE" "$VMID" || return 1
+    report_resource attachment "$id" || return 1
     service="$(attachment_service_name "$id")"
     disable_attachment_startup "$id" || return 1
     rm -f -- "$(attachment_config_path "$id")" "$SYSTEMD_DIR/$service" || return 1
@@ -1457,6 +1538,7 @@ remove_share() (
     validate_share_name "$name" || return 2
     load_share_config "$name" || return 1
     local share_id="$SHARE_ID"
+    report_resource share "$share_id" || return 1
     name="$SHARE_NAME"
 
     local attachment attached_share_id attached_id
@@ -1612,6 +1694,7 @@ Attachment lifecycle (same configure / attach / enable convention as shares):
   $0 attachments                      List configured attachments and their states
 
 Attachment options:
+  --id ID               Explicit cluster-wide attachment ID (32 lowercase hex characters)
   --share NAME_OR_UUID  Existing configured share
   --vmid ID             Proxmox guest ID
   --type lxc|vm         Guest type
@@ -1619,6 +1702,7 @@ Attachment options:
   --guest-path PATH     Absolute path, required for LXC and optional for VM inspection
 
 Shares/add options:
+  --id ID             Explicit cluster-wide share ID (32 lowercase hex characters)
   --name NAME         Share name or UUID (alias: --share)
   --dsm-ip HOST       DSM IP address or hostname
   --mount-point PATH  Local mount point (default: $MOUNT_BASE/NAME-UUID)
@@ -1724,9 +1808,10 @@ main() {
     if ((JSON_MODE)); then
         command -v python3 >/dev/null 2>&1 || { err "python3 is required for --json."; return 1; }
         tmp="$(mktemp)" || return 1
+        MUTATION_META="$(mktemp)" || { rm -f "$tmp"; return 1; }
         dispatch "${args[@]}" >"$tmp" 2>&1
         status=$?
-        python3 - "$status" "$tmp" <<'PY'
+        python3 - "$status" "$tmp" "$MUTATION_META" <<'PY'
 import json,sys
 status=int(sys.argv[1])
 with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
@@ -1739,9 +1824,14 @@ try:
         response.update(payload)
 except (json.JSONDecodeError, TypeError):
     pass
+if "output" in response:
+    with open(sys.argv[3], encoding="utf-8") as meta:
+        fields=meta.read().splitlines()
+    if len(fields)==2 and fields[0] in ("share","attachment"):
+        response["resource"]={"type":fields[0],"id":fields[1]}
 print(json.dumps(response, separators=(",", ":")))
 PY
-        rm -f "$tmp"
+        rm -f "$tmp" "$MUTATION_META"
         return "$status"
     fi
 
