@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone reconciliation-preview worker. No mount, service or guest mutations."""
+"""Standalone reconciliation worker; only approved startup policy mutations."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -13,6 +13,7 @@ import time
 import config_manager as cm
 import operation_queue as q
 import watcher
+import startup_apply
 
 WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
 LOCK_WAIT_SECONDS = 3
@@ -118,7 +119,8 @@ def production_store():
         store.guard()
 
 
-def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_vms=False):
+def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_vms=False,
+                 apply_startup=startup_apply.execute):
     """Caller holds dedicated worker lock, not queue lock, across this call."""
     with open_store() as store:
         listing = store.list()
@@ -145,6 +147,24 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
             return {"processed": False, "abandoned": abandoned}
         claimed = store.claim(oid, state["revision"], worker_id, boot_id)
         claim = claimed["state"]["claim"]
+
+    if req["operation_type"] == "reconcile-apply":
+        def check_approval():
+            with open_store() as store:
+                current = store.read(oid)
+                q.need(current["request"] == req and current["state"]["status"] == "running"
+                       and current["state"]["claim"] == claim, "claim-conflict")
+                q.need(req["expected"] == q.expectation(store.catalog(), req["scope"]),
+                       "desired-configuration-changed")
+                store.verify_preview(req)
+                q.check_time(req, store.clock())
+        status, code, result = apply_startup(req["approval"]["snapshot"], req["target_node"],
+                                             req["scope"]["share_id"], check_approval)
+        # After an effect, report the verified outcome even if the request
+        # expires or desired state changes during final persistence.
+        with open_store() as store:
+            finished = store.finish(oid, claim, status, code, result)
+        return {"processed": True, "abandoned": abandoned, "operation": finished}
 
     # Read fresh catalog/CLI evidence outside the queue lock. Only fixed read-only probes.
     result, status, code = None, "failed", "observation-unavailable"
@@ -215,16 +235,16 @@ def main():
             while True:
                 result = consume_once(production_store, worker_id, boot, probe_vms=args.probe_vms)
                 if args.command == "once":
-                    print(json.dumps({"ok": True, "read_only": True, **result}, separators=(",", ":")))
+                    print(json.dumps({"ok": True, "read_only": not (result.get("operation", {}).get("request", {}).get("operation_type") == "reconcile-apply"), **result}, separators=(",", ":")))
                     return 0
                 if result["processed"] or result["abandoned"]:
                     # Avoid raw observations in journal.
-                    print("pveshare-queue: preview state updated", file=sys.stderr, flush=True)
+                    print("pveshare-queue: operation state updated", file=sys.stderr, flush=True)
                 time.sleep(2)
     except (cm.ConfigError, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         # A crash/failure after claim leaves running until a later worker
         # marks it uncertain. No automatic retry or rerouting.
-        print(json.dumps({"ok": False, "read_only": True, "error": "worker-unavailable"}))
+        print(json.dumps({"ok": False, "error": "worker-unavailable"}))
         return 1
 
 
