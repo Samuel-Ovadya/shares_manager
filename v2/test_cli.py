@@ -55,7 +55,7 @@ mount() { [[ -z ${MOUNT_DIAG:-} ]] || printf "%s\n" "$MOUNT_DIAG" >&2; return 1;
 umount() { echo umount >> calls; return 1; }
 fuser() { return 1; }
 findmnt() { if [[ $* == *FSTYPE ]]; then echo cifs; else echo //nas/Media; fi; }
-pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ ${SET:-0} == 0 && ${APPLY:-0} == 1 ]]; then
+pct() { echo "pct $*" >> calls; if [[ $1 == config ]]; then cat guest; elif [[ $1 == status ]]; then echo "status: ${GUEST_STATUS:-running}"; elif [[ ${SET:-0} == 0 && ${APPLY:-0} == 1 ]]; then
     if [[ $3 == --delete ]]; then : > guest; else echo "${3#--}: $4" > guest; fi
     else return "${SET:-0}"; fi; }
 qm() { pct "$@"; }
@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "${0##*/} $*" >> calls
 case "$1" in
     config) cat guest ;;
+    status) echo "status: ${GUEST_STATUS:-running}" ;;
     exec) cat runtime ;;
     get) cat mapping ;;
     guest) cat agent ;;
@@ -117,6 +118,21 @@ esac
         return cli('shares','--name',name,'--dsm-ip',host,'--username','audit','--password-stdin',*args,**env)
     def inventory():
         return cli('list')['shares']
+    if "--attachment-slice" in sys.argv:
+        assert add("Media")["ok"]
+        row=inventory()[0]
+        sid,path=row["id"],row["mount_point"]
+        result=cli("attachment","--share",sid,"--type","lxc","--vmid","101","--guest-path","/data")
+        assert result["ok"],result
+        aid=result["resource"]["id"]
+        (root/"mountinfo").write_text(f"1 0 0:1 / / rw - ext4 /dev/root rw\n2 1 0:4 / {path} rw - cifs //nas/Media rw\n")
+        check("Guard refuses running CT attach",not cli("attach",aid,"--require-stopped",MP="0",GUEST_STATUS="running",APPLY="1")["ok"] and "pct set" not in calls.read_text())
+        check("Guard allows stopped CT attach",cli("attach",aid,"--require-stopped",MP="0",GUEST_STATUS="stopped",APPLY="1")["ok"])
+        observed=cli("status",GUEST_STATUS="stopped")
+        check("Stopped CT reports configured device, absent runtime",observed["attachments"][0]["configured"] and observed["attachments"][0]["runtime"]=="absent" and "pct exec" not in calls.read_text())
+        check("Guard refuses running CT detach",not cli("detach",aid,"--require-stopped",GUEST_STATUS="running",APPLY="1")["ok"] and "pct set" not in calls.read_text())
+        check("Guard allows stopped CT detach",cli("detach",aid,"--require-stopped",GUEST_STATUS="stopped",APPLY="1")["ok"])
+        sys.exit(bool(failures))
     check('Empty inventory',inventory()==[])
     check('Combined status flags accepted in either order',all(cli('status',*flags)['ok'] for flags in [('--probe-vms','--check-connectivity'),('--check-connectivity','--probe-vms')]))
     a=add('Media')
