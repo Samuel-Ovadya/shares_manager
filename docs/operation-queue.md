@@ -1,6 +1,6 @@
 # Operation queue — proposed v1 design
 
-Status: phase 1 standalone metadata queue passed live validation. Phase 2 one-shot read-only preview worker passed live validation. Background worker unit implemented, pending live service validation. Mutating execution remains proposed. The read-only inventory watcher and local snapshot stay independent of mutation execution.
+Status: standalone preview and background worker passed live validation. Startup-only reconcile-apply implemented and isolated-tested; live no-op/effect validation pending. Earlier phase descriptions below are historical. The read-only watcher remains independent.
 
 ## Current boundaries
 
@@ -93,3 +93,7 @@ Administrator-provided output on December 20, 2026 confirmed targeted submission
 The queue worker now retries only known transient local queue-lock contention for up to three seconds at 100 ms intervals; no retry of a failed operation body. Other errors exit fail-closed. v2/systemd/pveshare-queue-worker.service runs the read-only worker independently of pveshare-watcher, with two-second delay between cycles, five-second systemd restart delay and bounded start attempts (5 per 60s). It does not start the Proxmox cluster service, install dependencies or enable VM probes. A failed process after claim leaves running until the next worker marks it uncertain. If the unit hits its start limit, inspect queue state and errors before manually resetting failure/restarting. No periodic pmxcfs writes when no state changes. Live background worker deployment remains unverified; existing queue CLI and preview results are unchanged.
 
 28 isolated worker tests (three new lock-retry tests); all previous regression suites pass; systemd-analyze verify passed locally. The proposed next mutation milestone is [authorized reconciliation executor](reconcile-executor.md), not yet implemented.
+
+## Implemented phase 3: startup-only apply
+
+See [authorized executor](reconcile-executor.md). The only new request type is reconcile-apply, restricted to one local share with a successful unexpired preview and exact guarded preflight. `prepare-apply PREVIEW_ID --share SHARE_ID` returns a request and approval_digest; `enqueue FILE --approve-digest DIGEST` requires the exact digest of the request. Existing preview request/state records remain readable. Install startup_guard.py and startup_apply.py alongside the updated queue and worker together; old queue readers cannot interpret apply records. The worker holds the global-config, registration and attachment locks during checks/effect/verification and briefly reacquires the queue lock for approval revalidation. No queue lock across systemctl. A verified apply may finish after expiry because the effect was authorized before expiry; never hide the verified outcome. Abandonment or failed postcondition is uncertain, never replayed. Root-only standalone, no browser authorization or multi-node writes yet.
