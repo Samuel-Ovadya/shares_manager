@@ -1,6 +1,6 @@
 # Watcher — read-only observation and decision logic
 
-Status: design for approval; no watcher implementation or deployment in this slice.
+Status: approved design; initial one-shot read-only observer and pure comparison implemented in v2/watcher.py. Live pilot, scheduling, local snapshot persistence, transport and operation execution remain pending.
 
 ## Responsibilities and trust boundaries
 
@@ -85,3 +85,27 @@ This is a future explicit queue operation, not part of the initial read-only wat
 - Later: restricted status transport and aggregation; credentials/queue/distributed locking, operator-triggered node reconciliation and dependency/migration coordination as separate designs and tests.
 
 Test cases must include valid always/manual/on-demand policies, missing and duplicate registrations, corrupted catalog, foreign identity/mount conflict, incomplete inventory, warnings unrelated to successful resources, remote/unknown ownership, unknown guest runtime, stale extended observations, unassigned nodes, migration destination eligibility, credential evidence unknown, and zero mutation calls. Live multi-node validation is deferred until a real cluster exists.
+
+## Initial one-shot implementation
+
+Run the checked files from the same trusted root-controlled directory (the observer imports config_manager.py). The installed CLI must be available at /usr/local/sbin/pveshare, resolving to the root-owned verified executable. No worker/service is installed.
+
+```bash
+# On the standalone PVE host as root:
+python3 v2/watcher.py
+python3 v2/watcher.py --check-connectivity
+# Opt in only for trusted locally owned VM guests:
+python3 v2/watcher.py --check-connectivity --probe-vms
+```
+
+Produces one JSON comparison on stdout: schema and watcher version, node, observed/generated timestamps, catalog fingerprint, probe-request flags, per-share desired/observed state, registration/assignment/policy, findings, and local/remote attachment observations. No CLI raw warning strings, credential references or passwords are forwarded. Warning count is retained; use the CLI for detailed troubleshooting. Unavailable catalog, invalid/old observation, unsupported deployment or racing catalog changes produce a structured nonzero failure, not an empty catalog. Membership with Corosync is conservatively labeled clustered-or-ambiguous and eligibility remains unknown; a verified cluster eligibility provider is future work. The one-shot observer does not cache last-good observations, calculate per-field stale history, publish a file, or schedule repeated probes. Those are the next slice. Missing registration evidence requires stable local config filename metadata plus complete warning-free inventory. This is a conservative check, not atomic locking. Local mounts/guest states remain time-of-observation evidence.
+
+The CLI process runs with fixed read-only arguments, a 60-second deadline and a 2 MiB stdout limit. Cleanup terminates its process group; an uninterruptible kernel task or CLI-internal temporary files after forced termination are residual limitations. Do not treat this timeout as a guarantee that every kernel/remote action is bounded. No credentials, queue operations, mount changes or pmxcfs writes are performed by this observer.
+
+```bash
+python3 v2/test_watcher.py
+python3 v2/test_config_manager.py
+python3 v2/test_cli.py v2/pve_share_manager.sh
+```
+
+36 isolated watcher tests, 61 configuration tests and 80 CLI regression checks passed. No actual PVE watcher run yet; live validation remains required. No new dependency or service is installed.
