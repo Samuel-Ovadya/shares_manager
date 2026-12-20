@@ -1,6 +1,6 @@
 # Watcher — read-only observation and decision logic
 
-Status: initial one-shot observer passed standalone live validation. Periodic read-only service and atomic local snapshot are implemented; service live validation, transport and operation execution remain pending.
+Status: initial one-shot observer passed standalone live validation. Periodic read-only service and atomic local snapshot passed initial standalone startup/publication; repeat polling, transport and operation execution remain pending.
 
 ## Responsibilities and trust boundaries
 
@@ -129,3 +129,7 @@ python3 -B /opt/pveshare-watcher/watcher_service.py status | python3 -m json.too
 The versioned snapshot has independent base and extended streams with last attempt, finish, error and last successful observation. A failed poll retains the prior success without refreshing its observed timestamp. A normal poll cannot overwrite the extended stream. Read-time freshness is unknown, fresh, degraded after a newer failed poll, stale after three configured intervals, or clock-uncertain. Fresh means age, not healthy: check per-resource findings, warning count and nullable observations. The reader reports whether extended and base node/mode/catalog fingerprints match; consumers must additionally check resource identity and owner continuity before displaying extended information alongside newer base state. There is no automatic field merge or repair. A partial successful poll may replace a previous observation with unknown fields; historical per-field last-known-good caching remains a future refinement. No dashboard transport yet. Snapshots are transient local runtime state: a new service run starts unknown, and systemd may remove /run state on stop/reboot. Do not treat a retained snapshot or a systemd active state as proof of an online node; future aggregation needs authenticated receipt timestamps.
 
 Validation: 17 isolated service/scheduler/snapshot tests, 36 watcher tests, 61 config tests, 80 CLI checks; systemd-analyze verify passed in the development environment. Live service start, actual polling/permissions, restart and workload preservation remain to validate on the standalone host. Cluster eligibility, authorization, queue, reconcile execution, synchronous guard and multi-node tests remain deferred.
+
+### Initial periodic service live result
+
+Administrator-provided output on December 20, 2026 showed the systemd unit loaded, enabled and active, one Python task, 10 MB current memory (19.6 MB peak), initial extended/base poll completed in approximately 237 ms, both streams freshly read about six seconds after startup, no observation errors/warnings, consistent catalog fingerprint, and no host-share drift. VM-agent probing was disabled as configured, so guest runtime remained unknown while native guest configuration was observed. This confirms service startup and first snapshot only, not later 10/30-second polls, restart or failure recovery on real PVE. The next design is the [operation queue](operation-queue.md).
