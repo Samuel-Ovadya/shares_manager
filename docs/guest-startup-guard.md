@@ -1,5 +1,7 @@
 # Guest startup and migration — non-blocking observation
 
+**2026-12-20 handoff:** the read-only discovery, advisory readiness and aggregation milestones are merged. Next is the [on-demand node API](node-api-design.md); see [tracker](development-status.md). The non-blocking invariant below remains unchanged; historical next-step text is retained for context.
+
 Status: approved direction corrected after PR #5. This supersedes the proposed blocking pre-start hook. No runtime hook was implemented or installed.
 
 ## Non-negotiable user decisions

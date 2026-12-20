@@ -1,5 +1,7 @@
 # Operation queue — proposed v1 design
 
+**2026-12-20 target update:** durable queue and independent worker remain; status is pulled on demand over restricted HTTPS, not SSH, not via queue or periodic pmxcfs snapshots. Later narrow broker publishes writes; initial API is read-only. Clustered writes stay disabled. See [architecture](architecture.md), [node API design](node-api-design.md), and [tracker](development-status.md) for implemented share/attachment actions and validation.
+
 Status: standalone preview and background worker passed live validation. Startup-only reconcile-apply passed isolated and standalone live no-op and both enable/disable correction tests. Earlier phase descriptions below are historical. The read-only watcher remains independent.
 
 ## Current boundaries

@@ -1,5 +1,7 @@
 # Authorized reconciliation executor — proposed design
 
+**2026-12-20 handoff:** later guarded share and attachment actions are merged; see [tracker](development-status.md). Verification remains local and mandatory; UI status refresh is on demand, not normal periodic monitoring in target. No migration/startup veto, no SSH and no automatic repair. Earlier staged proposals below are historical.
+
 Status: startup-only reconcile-apply implemented and isolated-tested. The standalone read-only preview and background service passed live validation. Standalone live no-op and both startup-policy correction directions passed; original design and next stages below.
 
 ## Contract and safety boundary

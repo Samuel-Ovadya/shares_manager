@@ -1,5 +1,7 @@
 # Watcher — read-only observation and decision logic
 
+**2026-12-20 target update:** [node API design](node-api-design.md) supersedes recurring status collection as the target: use demand-driven authenticated local API, no SSH/beacon/pmxcfs status replication. The periodic implementation and historical validation below are preserved until a verified migration. The standalone queue worker, credential guard, advisory dependency discovery and aggregation are now merged; see [tracker](development-status.md).
+
 Status: initial one-shot observer passed standalone live validation. Periodic read-only service and atomic local snapshot passed initial standalone startup/publication; repeat polling, transport and operation execution remain pending.
 
 ## Responsibilities and trust boundaries
