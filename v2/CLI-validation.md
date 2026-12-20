@@ -9,7 +9,11 @@ bash -n v2/pve_share_manager.sh
 python3 v2/test_cli.py v2/pve_share_manager.sh
 ```
 
-The harness replaces command boundaries and configuration paths in a temporary copy. It uses no cluster credentials. The 60 checks include revised guest mocks that apply writes and a concurrency barrier before the registration lock. Bash syntax is checked separately. These are isolated checks, not an end-to-end PVE cluster test.
+The harness replaces command boundaries and configuration paths in a temporary copy. It uses no cluster credentials. The current 80 checks include the original 60 plus explicit-ID, structured resource identity, remote/unknown guest ownership and common local core lock checks. The harness mocks guest ownership and applies native guest writes, and includes a concurrency barrier before the registration lock. Bash syntax is checked separately. These are isolated checks, not an end-to-end PVE cluster test.
+
+## Cluster CLI foundation validation
+
+On December 20, 2026, the Bash syntax check and the expanded isolated Python harness completed with 80 PASS and zero gaps. The older live validation record below applies to the stated earlier SHA only. No live cluster or single-node PVE test was run for the new cluster CLI foundation. In particular, ownership, migration and locking semantics must still be validated on real nodes.
 
 ## Live validation record
 
