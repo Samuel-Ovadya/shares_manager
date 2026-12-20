@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import config_manager as cm
 
@@ -259,6 +260,149 @@ class FileTests(unittest.TestCase):
         self.assertEqual(proc.returncode,1)
         self.assertFalse(json.loads(proc.stdout)["ok"])
         self.assertNotIn("DO-NOT-LOG",proc.stdout+proc.stderr)
+
+class WriterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.directory = self.root / "share-manager" / "shares"
+        self.target = self.directory / (SID + ".json")
+        self.record = example(distribution="selected-nodes")
+
+    def publish(self, record=None, expected=0, recheck=lambda: NODE):
+        return cm.publish_definition(self.directory, record or self.record,
+                                     expected, NODE, recheck)
+
+    def test_create_and_update(self):
+        self.assertEqual(self.publish(), self.record)
+        revised = dict(self.record, revision=2, nodes={NODE: {"mount_policy": "manual"}})
+        self.assertEqual(self.publish(revised, 1), revised)
+        self.assertEqual(cm.list_definitions(self.directory), [revised])
+
+    def test_stale_and_missing_revision(self):
+        self.publish()
+        original = self.target.read_bytes()
+        with self.assertRaisesRegex(cm.ConfigError, "Revision conflict"):
+            self.publish()
+        with self.assertRaisesRegex(cm.ConfigError, "Revision conflict"):
+            self.publish(example(id=OTHER, revision=2), 1)
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_revision_increment(self):
+        with self.assertRaises(cm.ConfigError):
+            self.publish(dict(self.record, revision=2))
+        self.assertFalse(self.directory.exists())
+
+    def test_immutable_identity(self):
+        self.publish()
+        for field, value in (("server", "other"), ("name", "media"),
+                             ("mount_point", "/mnt/nas/other"), ("credential_ref", OTHER)):
+            with self.subTest(field=field), self.assertRaisesRegex(cm.ConfigError, "Identity"):
+                self.publish(dict(self.record, revision=2, **{field: value}), 1)
+
+    def test_distribution_removal(self):
+        self.publish(example())
+        with self.assertRaisesRegex(cm.ConfigError, "assignment removal"):
+            self.publish(dict(self.record, revision=2), 1)
+
+    def test_foreign_node(self):
+        with self.assertRaisesRegex(cm.ConfigError, "local node"):
+            self.publish(dict(self.record, nodes={"pve02": {"mount_policy": "always"}}))
+        self.assertFalse(self.directory.exists())
+
+    def test_outside_mount_root(self):
+        with self.assertRaisesRegex(cm.ConfigError, "Mount path outside"):
+            self.publish(dict(self.record, mount_point="/etc/example"))
+        self.assertFalse(self.directory.exists())
+
+    def test_duplicate_endpoint(self):
+        self.publish()
+        with self.assertRaisesRegex(cm.ConfigError, "Duplicate SMB endpoint"):
+            self.publish(dict(self.record, id=OTHER, mount_point="/mnt/nas/other"))
+
+    def test_mode_changes_before_rename(self):
+        self.publish()
+        original = self.target.read_bytes()
+        with patch.object(cm, "check_standalone", side_effect=[NODE, "other"]) as check:
+            with self.assertRaisesRegex(cm.ConfigError, "Deployment changed"):
+                self.publish(dict(self.record, revision=2), 1, check)
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(list(self.directory.iterdir()), [self.target])
+
+    def test_failed_rename(self):
+        self.publish()
+        original = self.target.read_bytes()
+        with patch.object(cm.os, "replace", side_effect=OSError("bad")):
+            with self.assertRaisesRegex(cm.ConfigError, "failed or uncertain"):
+                self.publish(dict(self.record, revision=2), 1)
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(list(self.directory.iterdir()), [self.target])
+
+    def test_symlink_parent(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        self.directory.parent.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(cm.ConfigError, "Unsafe configuration parent"):
+            self.publish()
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_symlink_target(self):
+        self.directory.mkdir(parents=True)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.write_text("unmodified")
+        self.target.symlink_to(elsewhere)
+        with self.assertRaises(cm.ConfigError):
+            self.publish()
+        self.assertEqual(elsewhere.read_text(), "unmodified")
+
+    def test_local_lock_serializes(self):
+        lock = self.root / "lock" / "writer"
+        with cm.local_writer_lock(lock):
+            with self.assertRaisesRegex(cm.ConfigError, "busy"):
+                with cm.local_writer_lock(lock):
+                    self.fail("second writer acquired lock")
+        with cm.local_writer_lock(lock):
+            pass
+
+    def test_unsafe_lock_file(self):
+        lock = self.root / "lock" / "writer"
+        lock.parent.mkdir()
+        lock.symlink_to(self.root / "missing")
+        with self.assertRaises(cm.ConfigError):
+            with cm.local_writer_lock(lock):
+                self.fail("unsafe lock acquired")
+
+    def test_nonroot_publication_denied(self):
+        with patch.object(cm.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(cm.ConfigError, "requires root"):
+                cm.apply_standalone(self.record, 0)
+
+class DeploymentTests(unittest.TestCase):
+    members = {"nodename": NODE, "version": 0}
+    mountinfo = "31 22 0:30 / /etc/pve rw,nosuid,nodev - fuse /dev/fuse rw,user_id=0"
+
+    def test_standalone(self):
+        self.assertEqual(cm.standalone_node(self.members, self.mountinfo, False), NODE)
+
+    def test_cluster_config(self):
+        with self.assertRaisesRegex(cm.ConfigError, "distributed lock"):
+            cm.standalone_node(self.members, self.mountinfo, True)
+
+    def test_ambiguous_members(self):
+        for members in ({}, {"nodename": NODE, "version": False},
+                        {"nodename": NODE, "version": 2},
+                        dict(self.members, cluster={"quorate": 1})):
+            with self.subTest(members=members), self.assertRaises(cm.ConfigError):
+                cm.standalone_node(members, self.mountinfo, False)
+
+    def test_unverified_mount(self):
+        for mount in ("", self.mountinfo.replace("fuse /dev/fuse", "ext4 /dev/root"),
+                      self.mountinfo.replace("rw", "ro"),
+                      self.mountinfo + "\n" + self.mountinfo,
+                      self.mountinfo.replace("/ /etc/pve", "/other /etc/pve")):
+            with self.subTest(mount=mount), self.assertRaises(cm.ConfigError):
+                cm.standalone_node(self.members, mount, False)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
