@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only global share configuration contract for Share Manager.
+"""Global share configuration contract for Share Manager.
 
-No credentials, PVE mutations, queue submission or runtime reconciliation.
-The eventual authenticated writer must enforce authorization and revision locks.
+Read-only validation/import plus root-only standalone configuration publication.
+No credentials, runtime mutations, queue submission or runtime reconciliation.
 """
 import argparse
+import fcntl
 import ipaddress
 import json
 import os
@@ -12,10 +13,16 @@ import posixpath
 import re
 import stat
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
+from contextlib import contextmanager
 
-DEFAULT_DIRECTORY = Path("/etc/pve/share-manager/shares")
+PVE_ROOT = Path("/etc/pve")
+DEFAULT_DIRECTORY = PVE_ROOT / "share-manager" / "shares"
+LOCK_DIRECTORY = Path("/run/lock/share-manager")
+LOCK_FILE = LOCK_DIRECTORY / "global-config.lock"
+ALLOWED_MOUNT_ROOT = "/mnt/nas"
 MAX_DOCUMENT = 64 * 1024
 MAX_INVENTORY = 2 * 1024 * 1024
 MAX_DEFINITIONS = 1024
@@ -222,6 +229,157 @@ def preview_import(inventory):
     return validate_collection(records)
 
 
+def standalone_node(members, mountinfo, corosync_present):
+    """Classify only the verified standalone shape; refuse ambiguous states."""
+    require(not corosync_present, "Cluster writes require a validated distributed lock")
+    require(isinstance(members, dict) and set(members) == {"nodename", "version"}
+            and type(members["version"]) is int and members["version"] == 0
+            and matches(NODE, members["nodename"]),
+            "Cannot confirm standalone pmxcfs; refusing write")
+    entries = []
+    for line in mountinfo.splitlines():
+        fields = line.split(" - ", 1)
+        if len(fields) == 2:
+            left, right = fields[0].split(), fields[1].split()
+            if len(left) >= 6 and left[4] == "/etc/pve":
+                entries.append((left, right))
+    require(len(entries) == 1, "Cannot confirm mounted pmxcfs; refusing write")
+    left, right = entries[0]
+    require(len(right) >= 3 and right[:2] == ["fuse", "/dev/fuse"]
+            and left[3] == "/" and "rw" in left[5].split(",")
+            and "rw" in right[2].split(","),
+            "pmxcfs is not confirmed writable; refusing write")
+    return members["nodename"]
+
+
+def check_standalone():
+    try:
+        members = read_json(PVE_ROOT / ".members")
+        with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+            mountinfo = stream.read(MAX_INVENTORY + 1)
+        require(len(mountinfo) <= MAX_INVENTORY, "Mount observation exceeds limit")
+        # Check both known Corosync config paths; a dangling symlink counts
+        # as ambiguous too. No fallback to standalone if either is present.
+        def present(path):
+            try:
+                path.lstat()
+                return True
+            except FileNotFoundError:
+                return False
+        corosync_present = (present(PVE_ROOT / "corosync.conf") or
+                            present(Path("/etc/corosync/corosync.conf")))
+    except OSError as exc:
+        raise ConfigError("Cannot verify standalone deployment") from exc
+    return standalone_node(members, mountinfo, corosync_present)
+
+
+@contextmanager
+def local_writer_lock(path):
+    """Serialize cooperating standalone writers; never a distributed lock."""
+    fd = None
+    try:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        st = path.parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+                and not (st.st_mode & 0o022), "Unsafe local lock directory")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                and not (st.st_mode & 0o077), "Unsafe local lock file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ConfigError("Configuration writer is busy; retry after inspection") from exc
+        yield
+    except OSError as exc:
+        raise ConfigError("Local configuration lock unavailable") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def proposed_catalog(records, candidate, expected_revision, node):
+    """Validate one CAS publication with no runtime side effects."""
+    validate_collection(records)
+    validate_share(candidate)
+    require(type(expected_revision) is int and 0 <= expected_revision < 2**53 - 1,
+            "Invalid expected revision")
+    require(candidate["revision"] == expected_revision + 1,
+            "Candidate revision must increment expected revision by one")
+    require(candidate["mount_point"].startswith(ALLOWED_MOUNT_ROOT + "/"),
+            "Mount path outside initial authorized root /mnt/nas")
+    require(matches(NODE, node) and set(candidate["nodes"]) <= {node},
+            "Standalone assignments must refer to the local node")
+    old = next((item for item in records if item["id"] == candidate["id"]), None)
+    require((old is None and expected_revision == 0) or
+            (old is not None and old["revision"] == expected_revision),
+            "Revision conflict; reload configuration")
+    if old is not None:
+        immutable = ("id", "protocol", "server", "name", "mount_point", "credential_ref")
+        require(all(old[key] == candidate[key] for key in immutable),
+                "Identity, location and credential reference changes require a dedicated workflow")
+        require(not (old["distribution"] == "all-eligible-nodes" and
+                     candidate["distribution"] == "selected-nodes")
+                and (candidate["distribution"] == "all-eligible-nodes"
+                     or set(old["nodes"]) <= set(candidate["nodes"])),
+                "Node assignment removal requires a dedicated workflow")
+    return validate_collection([item for item in records if item["id"] != candidate["id"]] + [candidate])
+
+
+def publish_definition(directory, candidate, expected_revision, node, recheck):
+    """Publish under the caller's exclusive standalone writer lock."""
+    temp = None
+    try:
+        # Never follow a symlink for the application configuration directories.
+        parent = directory.parent
+        if os.path.lexists(parent):
+            require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
+        exists = os.path.lexists(directory)
+        records = list_definitions(directory) if exists else []
+        proposed_catalog(records, candidate, expected_revision, node)
+        require(recheck() == node, "Deployment changed; refusing write")
+        if not exists:
+            parent.mkdir(exist_ok=True)
+            require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
+            directory.mkdir(exist_ok=True)
+            require(directory.is_dir() and not directory.is_symlink(), "Unsafe configuration directory")
+        target = directory / (candidate["id"] + ".json")
+        payload = (json.dumps(candidate, indent=2, ensure_ascii=True) + "\n").encode()
+        require(len(payload) <= MAX_DOCUMENT, "JSON document exceeds size limit")
+        # Same-directory, randomized unpublished file then rename; do not
+        # depend on pmxcfs O_EXCL for distributed locking or fsync durability.
+        fd, name = tempfile.mkstemp(prefix=".share-manager-", dir=directory)
+        temp = Path(name)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+        require(recheck() == node, "Deployment changed; refusing write")
+        os.replace(temp, target)
+        temp = None
+        try:
+            require(read_json(target) == candidate,
+                    "Publication outcome uncertain; reload catalog before retrying")
+        except ConfigError as exc:
+            raise ConfigError("Publication outcome uncertain; reload catalog before retrying") from exc
+        return candidate
+    except OSError as exc:
+        raise ConfigError("Publication failed or uncertain; inspect catalog before retrying") from exc
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+
+def apply_standalone(candidate, expected_revision):
+    require(os.geteuid() == 0, "Configuration publication requires root")
+    node = check_standalone()
+    with local_writer_lock(LOCK_FILE):
+        require(check_standalone() == node, "Deployment changed; refusing write")
+        return publish_definition(DEFAULT_DIRECTORY, candidate, expected_revision,
+                                  node, check_standalone)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -230,12 +388,18 @@ def main(argv=None):
     listing = sub.add_parser("list", help="Read and validate published share definitions")
     listing.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY)
     sub.add_parser("preview-import", help="Read CLI list JSON from stdin and preview candidate definitions")
+    apply = sub.add_parser("apply", help="Publish a single definition (root-only, verified standalone)")
+    apply.add_argument("file", type=Path)
+    apply.add_argument("--expected-revision", required=True, type=int)
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
             result = {"share": validate_share(read_json(args.file))}
         elif args.command == "list":
             result = {"shares": list_definitions(args.directory)}
+        elif args.command == "apply":
+            result = {"published": True, "share": apply_standalone(
+                validate_share(read_json(args.file)), args.expected_revision)}
         else:
             result = {"preview": True, "shares": preview_import(
                 strict_json(sys.stdin.buffer.read(MAX_INVENTORY + 1), MAX_INVENTORY))}
