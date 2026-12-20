@@ -95,7 +95,7 @@ case "$1" in
     get) cat mapping ;;
     guest) cat agent ;;
     is-enabled) [[ $UNIT ]] || exit 4; echo "$UNIT"; [[ $UNIT != not-found ]] || exit 4 ;;
-    is-active) echo inactive; exit 3 ;;
+    is-active) echo "${ACTIVE_STATE:-inactive}"; exit 3 ;;
     *) exit 1 ;;
 esac
 """)
@@ -118,6 +118,13 @@ esac
         return cli('shares','--name',name,'--dsm-ip',host,'--username','audit','--password-stdin',*args,**env)
     def inventory():
         return cli('list')['shares']
+    if "--startup-slice" in sys.argv:
+        assert add("Media")["ok"]
+        sid=inventory()[0]["id"]
+        assert cli("attachment","--share",sid,"--type","vm","--vmid","102")["ok"]
+        d=cli("status",ACTIVE_STATE="activating",UNIT="enabled")
+        check("Transitional startup service is observable without warning",d["ok"] and not d["errors"] and d["attachments"][0]["service_active"]=="activating")
+        sys.exit(bool(failures))
     if "--attachment-slice" in sys.argv:
         assert add("Media")["ok"]
         row=inventory()[0]
