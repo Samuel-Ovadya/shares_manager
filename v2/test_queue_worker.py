@@ -203,5 +203,50 @@ class WorkerTests(unittest.TestCase):
                 with w.production_store():
                     self.fail("cluster worker")
 
+class LockRetryTests(unittest.TestCase):
+    def test_busy_then_acquired(self):
+        clock = [0.0]
+        calls = []
+        @contextmanager
+        def lock(_):
+            calls.append("enter")
+            if len(calls) == 1:
+                raise cm.ConfigError(w.LOCK_BUSY)
+            try:
+                yield
+            finally:
+                calls.append("exit")
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(w.cm, "local_writer_lock", lock):
+            with w.queue_lock(wait=1, clock=lambda: clock[0], sleep=sleep):
+                calls.append("body")
+        self.assertEqual(calls, ["enter", "enter", "body", "exit"])
+
+    def test_bounded_busy(self):
+        clock = [0.0]
+        @contextmanager
+        def lock(_):
+            raise cm.ConfigError(w.LOCK_BUSY)
+            yield
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(w.cm, "local_writer_lock", lock), self.assertRaises(cm.ConfigError):
+            with w.queue_lock(wait=.25, clock=lambda: clock[0], sleep=sleep):
+                self.fail("acquired busy lock")
+        self.assertAlmostEqual(clock[0], .25)
+
+    def test_nonbusy_or_body_error_not_retried(self):
+        calls = []
+        @contextmanager
+        def lock(_):
+            calls.append(1)
+            yield
+        with patch.object(w.cm, "local_writer_lock", lock), self.assertRaises(cm.ConfigError):
+            with w.queue_lock():
+                raise cm.ConfigError(w.LOCK_BUSY)
+        self.assertEqual(calls, [1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
