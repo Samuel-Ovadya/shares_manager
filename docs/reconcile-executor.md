@@ -1,0 +1,40 @@
+# Authorized reconciliation executor — proposed design
+
+Status: design for approval, no mutating queue executor implemented. Standalone read-only preview passed live validation. Manual node reconciliation is an explicit user operation; the observation watcher never repairs drift.
+
+## Contract and safety boundary
+
+The authenticated UI requests reconcile-preview for one node (or one selected share), displays typed findings and candidate effects, then accepts explicit operator approval for a separate reconcile-apply operation. The first trusted approval interface is root-only local tooling, not arbitrary JSON approved by an untrusted client. Future backend broker derives authenticated actor and authorization, checks target/scope, and owns request publication. Queue records never contain credentials, shell strings or unrestricted argv. Successful preview is not readiness, authorization, or a reservation.
+
+Bind the approval/request to immutable preview operation ID, exact preview result digest, target node, scope, catalog fingerprint and each desired revision, approved resource/action IDs, expected effect, authenticated actor and short expiry. The current preview includes candidate codes and revision/identity references only, not executable preconditions. Extend the plan contract (versioned, with backwards-compatible reads where appropriate) to include exact observed mount identity/state, startup state and verified unit identity, relevant attachment/ownership and readiness facts, and deterministic action keys. Do not accept existing v1 preview plans as executable approvals. Allow explicit review of safe subsets; exclude unknown/conflicting/unsupported actions. New drift after preview does not expand approved scope. Re-observe after claim and immediately before each effect; if an expected precondition changed, block or return verified no-op only if the approved postcondition already holds and identity still matches. Catalog or target change invalidates the approval. Retain distinct no-op, blocked, failed, partial and uncertain outcomes, not just success.
+
+## Initial scope and required CLI work
+
+Start with a small non-disruptive mutation subset on a verified standalone node. Existing CLI enable starts a systemd unit (may mount); disable stops it (ExecStop can unmount). Existing mount command may install dependencies and checks credential file presence, not the global reference/provisioning evidence, canonical real path or guarded expected state. Neither is safe to call generically from preview. Do not execute either as a raw "reconcile" verb.
+
+| Candidate | Proposed first executable policy |
+|---|---|
+| Startup enabled when manual/on-demand requested | New startup-only disable operation, never stop/unmount, only a verified manager-owned unit |
+| Startup disabled when always requested and matching mount already verified | New startup-only enable operation, never start/stop; verified manager-owned unit and same desired/observed identity |
+| Always policy, matching registration but mount absent | Later guarded mount-only verb, after credential readiness/path/dependency and concurrency safeguards |
+| Missing registration | Block pending credential provisioning and a dedicated validated register workflow |
+| Unexpected/unmanaged resource, wrong filesystem, conflicting identity | Block; separate explicit review workflow, no implicit remove/overwrite/unmount |
+| Attachment discrepancies or unknown guest runtime | Inspect only; no attach/detach/restart or global config edits |
+
+Startup-only commands must ensure existing unit exactly matches the expected manager-generated identity and trusted CLI path, including checking for conflicting aliases/overrides/drop-ins before modifying unit enablement. Do not replace an unknown/missing unit silently. Verify actual enablement afterwards and confirm the previously matching host mount remains matching, without stopping or starting a unit. A manual/on-demand matching mounted share is valid; no "last guest" unmount. A force-mount on an assigned eligible node without attachments is a separate explicit mount action independent of reconciliation and startup policy, subject to identical guarded mount conditions.
+
+Guarded mount-only requires protected provisioned credential evidence for the exact global credential_ref and local share ID (without reading/logging secrets through queue), exact endpoint/name/path identity, authorized canonical real mountlocation under /mnt/nas, safe directory ancestry/no symlink or unexpected existing data, matching or known absent mount with no conflicting stack, preinstalled dependencies (no implicit package management), and known eligible assignment. Check guest dependencies and migration coordination; absent host mount must not be assumed safe under a running guest. Never unmount/remount an existing filesystem or overlay a populated/conflicting target. Block unresolved ownership or dependencies.
+
+## Concurrency and execution
+
+A queue worker has one local singleton lock; the short queue lock protects claim/state changes only, never spans infrastructure observation or mutation. The standalone config writer has a separate local lock. Existing CLI has registration and attachment/core mount locks and systemd calls that recursively invoke CLI. It does not serialize all registration, removal, mount and startup-policy transitions. Introduce guarded native CLI actions with common local lock ordering and exact desired precondition checks inside the protected scope; do not wrap a CLI lock around a command that reacquires it, or hold attachment lock across systemctl start/stop. Review direct CLI/manual root and systemd interactions; out-of-band operations can still race and must be verified/treated uncertain. Joining a cluster concurrently is unsupported. Future distributed coordination requires quorum, per-resource serialization and migration/HA guard; don't reuse local flock as a global lock.
+
+Worker records durable claim before effect and persists per-step intent/result, including exact action ID and pre/postcondition summary. Execute only fixed vetted verbs and validated resource IDs. No automatic retry after uncertain effect; recover using fresh CLI state and explicit operator review. If deadline expires, stop safely before the next step. Recheck postconditions even if command reports success; never infer actual state from queue status. Record sanitized bounded result, then let normal watcher refresh observed state. Keep credentials on hosts through dedicated provisioning; never send them in plans, results or logs. No automatic corrective action from the watcher or worker without explicit approval.
+
+## Staged implementation proposed
+
+1. Add and test safe CLI startup-only operations (verify unit identity, no start/stop/unmount, coordinated locking and expected-state guard) and extend preview/action schema with executable preconditions. Preserve existing commands and existing units. Use isolated fixtures then disposable standalone resources for live testing; do not alter user's working share for a test.
+2. Implement approval contract + reconcile-apply queue type for startup-only allowlist, with exact digest/approval binding, fresh per-step authorization and postcondition verification, partial/uncertain recovery. Test stale approvals, duplicate/malformed requests, conflicting identities, concurrent changes, interruption, expired jobs and no hidden effects. Live preview/apply against disposable share only with explicit operator approval.
+3. Implement local credential provisioning evidence, guarded mount-only and separate explicit mount operation; verify mount on an unused assigned node and active guest protection. Registration, destructive actions, attachment reconciliation, migration/HA, clustered writes and authenticated web broker require separate workflows/tests.
+
+No background auto-reconciliation. No additional database, broker daemon or network listener is required by this proposed executor. Keep operation execution standalone-only until distributed semantics are validated on a real cluster.
