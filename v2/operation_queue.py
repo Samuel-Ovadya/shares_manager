@@ -17,6 +17,7 @@ import config_manager as cm
 import watcher
 import startup_guard
 import startup_apply
+import share_apply
 
 DIRECTORY = cm.PVE_ROOT / "share-manager" / "operations"
 LOCK = cm.LOCK_DIRECTORY / "operations.lock"
@@ -34,6 +35,19 @@ WORKER_CODES = {"succeeded": {"preview-generated", "startup-already-consistent",
                 "blocked": {"configuration-changed", "request-expired", "preview-too-large", "startup-preconditions-failed"},
                 "failed": {"observation-unavailable"},
                 "uncertain": {"abandoned-claim", "startup-outcome-uncertain"}}
+SHARE_CODES = {
+    "share-register": {"succeeded": {"share-registered", "share-already-registered"},
+                       "blocked": {"share-preconditions-failed", "credential-not-provisioned"},
+                       "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
+    "share-mount": {"succeeded": {"share-mounted", "share-already-mounted"},
+                    "blocked": {"share-preconditions-failed", "credential-not-provisioned"},
+                    "failed": {"access-denied", "credential-missing", "mount-failed"},
+                    "uncertain": {"share-outcome-uncertain", "abandoned-claim"}},
+}
+for codes in SHARE_CODES.values():
+    for status, values in codes.items():
+        WORKER_CODES[status].update(values)
+
 FINDINGS = {"unmanaged-local-share", "unexpected-local-registration", "unknown-assignment",
             "identity-conflict", "missing-registration", "unknown-registration", "mount-conflict",
             "unknown-mount", "mount-drift", "unknown-startup-policy", "startup-policy-drift",
@@ -83,7 +97,7 @@ def validate_request(req):
     need(cm.matches(cm.ID, req["operation_id"]) and cm.matches(cm.NODE, req["target_node"]),
          "invalid-operation-identity")
     kind = req["operation_type"]
-    need(kind in ("reconcile-preview", "reconcile-apply"), "unsupported-operation")
+    need(kind in ("reconcile-preview", "reconcile-apply", *share_apply.ACTIONS), "unsupported-operation")
     need(("approval" in req) == (kind == "reconcile-apply"), "invalid-approval-fields")
     need(req["actor"] == "local-root", "invalid-actor")
     scope, expected = req["scope"], req["expected"]
@@ -99,6 +113,8 @@ def validate_request(req):
              and cm.matches(SHA, expected["share_digest"]), "invalid-share-scope")
     else:
         raise cm.ConfigError("invalid-scope")
+    if kind in share_apply.ACTIONS:
+        need(scope["kind"] == "share", "action-requires-share-scope")
     if kind == "reconcile-apply":
         need(scope["kind"] == "share", "apply-requires-share-scope")
         approval = req["approval"]
@@ -191,7 +207,25 @@ def validate_state(state, req):
             need(status in WORKER_CODES and state["revision"] == 3
                  and isinstance(state["result_code"], str)
                  and state["result_code"] in WORKER_CODES[status], "invalid-worker-result")
-            is_apply = req["operation_type"] == "reconcile-apply"
+            action = req["operation_type"]
+            if action in share_apply.ACTIONS:
+                code = state["result_code"]
+                need(code in SHARE_CODES[action].get(status, set()), "operation-result-mismatch")
+                result = state["result"]
+                if status == "succeeded":
+                    need(isinstance(result, dict) and set(result) == {"share_id", "changed"}
+                         and result["share_id"] == req["scope"]["share_id"]
+                         and type(result["changed"]) is bool
+                         and result["changed"] == (code in {"share-registered", "share-mounted"}),
+                         "invalid-share-action-result")
+                else:
+                    need(result is None, "unexpected-worker-result")
+                return state
+            # New action-specific codes must not be accepted for old requests.
+            need(state["result_code"] not in ({c for codes in SHARE_CODES.values()
+                 for values in codes.values() for c in values} - {"abandoned-claim"}),
+                 "operation-result-mismatch")
+            is_apply = action == "reconcile-apply"
             need(state["result_code"] not in ({"preview-generated", "configuration-changed",
                  "observation-unavailable", "preview-too-large"} if is_apply else
                  {"startup-already-consistent", "startup-policy-reconciled",
@@ -237,6 +271,13 @@ def prepare(records, node, share_id=None, ttl=MAX_TTL, operation_id=None, now=No
            "operation_type": "reconcile-preview", "target_node": node, "scope": scope,
            "expected": expectation(records, scope), "requested_at": iso(now),
            "expires_at": iso(now+dt.timedelta(seconds=ttl)), "actor": "local-root"}
+    return validate_request(req)
+
+
+def prepare_action(records, node, action, share_id, ttl=MAX_TTL, now=None):
+    need(action in share_apply.ACTIONS and cm.matches(cm.ID, share_id), "invalid-share-action")
+    req = prepare(records, node, share_id, ttl=ttl, now=now)
+    req["operation_type"] = action
     return validate_request(req)
 
 
@@ -419,7 +460,8 @@ class Store:
         validate_request(req)
         self.guard()
         is_apply = req["operation_type"] == "reconcile-apply"
-        need(not is_apply or approval_digest == digest(req), "explicit-approval-required")
+        need(not (is_apply or req["operation_type"] in share_apply.ACTIONS)
+             or approval_digest == digest(req), "explicit-approval-required")
         need(req["target_node"] == self.node, "wrong-target-node")
         oid = req["operation_id"]
         if self.available() and (os.path.lexists(self.path(oid, "request"))
@@ -507,6 +549,10 @@ def main(argv=None):
     p.add_argument("preview_id")
     p.add_argument("--share", required=True)
     p.add_argument("--ttl", type=int, default=MAX_TTL)
+    p = sub.add_parser("prepare-action", help="Prepare an explicit single-share registration or mount")
+    p.add_argument("action", choices=sorted(share_apply.ACTIONS))
+    p.add_argument("--share", required=True)
+    p.add_argument("--ttl", type=int, default=MAX_TTL)
     sub.add_parser("list")
     p = sub.add_parser("enqueue")
     p.add_argument("file", type=Path)
@@ -528,6 +574,9 @@ def main(argv=None):
             store.guard()
             if args.command == "prepare":
                 data = {"request": prepare(store.catalog(), node, args.share, args.ttl)}
+            elif args.command == "prepare-action":
+                request = prepare_action(store.catalog(), node, args.action, args.share, args.ttl)
+                data = {"request": request, "approval_digest": digest(request)}
             elif args.command == "prepare-apply":
                 request = store.prepare_apply(args.preview_id, snapshot, args.ttl)
                 data = {"request": request, "approval_digest": digest(request)}
