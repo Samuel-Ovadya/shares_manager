@@ -80,10 +80,31 @@ config, mount, unit or credentials. A new desired record with no legacy
 registration is allowed; this is not an attach action.
 
 Share teardown now conservatively blocks references from desired definitions
-as well as existing legacy execution records. Catalog deletion and guest
-execution are intentionally not exposed yet; do not publish disposable or
-production definitions until the removal workflow is available unless
-prepared to retain them for the next milestone.
+as well as existing legacy execution records. The standalone queue now exposes explicit register, attach, detach and
+remove actions. Each request binds both share and attachment revisions and
+digests, and requires explicit approval. For example:
+
+    python3 -B operation_queue.py prepare-attachment-action attachment-register --attachment ATTACHMENT_ID
+
+Enqueue the request with its approval digest using the existing queue protocol.
+Device changes require stopped local guests; the desired record must already
+request the operation. Attach requires a matching host mount. Detach and remove
+require startup disabled, and remove requires verified absence of device,
+mapping and unit. Remove deletes only the detached legacy and desired records.
+The worker never initiates a guest start/stop, share mount or guest mount.
+
+Attachment startup policy execution and cluster/migration coordination are
+not implemented in this increment. Direct external Proxmox operations are not
+serialized by manager locks; avoid concurrent guest starts or administration.
+The optional CT live test requires an existing disposable stopped CT. A
+disposable VM is created without a disk, so this validates device/configuration
+lifecycle, not guest runtime mounts. The existing mounted share is never
+unmounted. Run the pinned `v2/live-attachment-actions.sh` as root after reviewing
+the script; failure retains evidence and stops queue processing.
+
+Targeted validation: 13 new executor/queue tests and five CLI checks for
+stopped-CT observations and guarded attach/detach. No prior unrelated suite
+was repeated.
 
 Validation: 13 targeted isolated tests, including owner movement, stale
 owner observation, desired-only teardown protection, schema, CAS, and
