@@ -4,18 +4,19 @@ set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 && -t 0 && $# == 0 ]] || { echo "Usage (interactive root): bash live-node-api.sh"; exit 1; }
 commit=3548a3a316cb99de44ebdb4469c8c345865e1969
-dest=/opt/pveshare-watcher
+installed_dest=/opt/pveshare-watcher
+dest=/opt/pveshare-api-pilot
 conf=/etc/pveshare-api
 units=/etc/systemd/system
 api=pveshare-api.service
 sock=pveshare-api-broker.socket
 account=pveshare-api
-[[ -d $dest && ! -L $dest ]]
+[[ -d $installed_dest && ! -L $installed_dest ]]
 for command in curl openssl systemctl systemd-analyze /usr/bin/python3 sha256sum runuser useradd userdel groupdel getent findmnt dpkg-query ps; do
     command -v "$command" >/dev/null || { echo "Missing prerequisite: $command"; exit 1; }
 done
 # Never overwrite a prior installation, unit override, socket, or account.
-for p in "$conf" /run/pveshare-api "$dest"/node_api{,_broker,_protocol}.py \
+for p in "$conf" /run/pveshare-api "$dest" "$installed_dest"/node_api{,_broker,_protocol}.py \
     "$units"/pveshare-api{.service,-broker.socket,-broker@.service}; do
     [[ ! -e $p && ! -L $p ]] || { echo "Existing path; refusing pilot: $p"; exit 1; }
 done
@@ -41,14 +42,21 @@ if ! /usr/bin/python3 -E -s -c 'import uvicorn,h11; print("Uvicorn",uvicorn.__ve
     exit 1
 fi
 dpkg-query -W python3-uvicorn python3-h11
-for file in /opt "$dest" "$dest"/*.py; do
+for file in /opt "$installed_dest" "$installed_dest"/*.py; do
     [[ ! -L $file && $(stat -c %u "$file") == 0 ]]
     mode=$(stat -c %a "$file")
     (( (8#$mode & 022) == 0 )) || { echo "Unsafe installed module path: $file"; exit 1; }
 done
-cd "$dest"
+cd "$installed_dest"
+read -r installed_watcher _ < <(sha256sum watcher.py)
+case "$installed_watcher" in
+    b1edae4ab503d97f62dea65b5e0c87248260f7bfa7dd37fb8554f169e7efad94)
+        echo "Known installed standalone watcher revision; pilot will stage the newer observer privately." ;;
+    285715cd285478842cc4cec9a752ab39d76cf57c28dc8a1e88b34acc3dc691be)
+        echo "Installed watcher matches API baseline; pilot still uses verified private copy." ;;
+    *) echo "Unknown installed watcher digest: $installed_watcher; refusing pilot"; exit 1 ;;
+esac
 sha256sum -c - <<'BASELINE'
-285715cd285478842cc4cec9a752ab39d76cf57c28dc8a1e88b34acc3dc691be  watcher.py
 c540e394f46fe768a885be76a2b76be45ea4f62b3809f7a30adf83186a6cd7d1  config_manager.py
 96bdeebb75d6af26a7e9191d79595b2b215da91ab33efa23eb2f2cdb34c89935  attachment_manager.py
 94cedb013f7e1fae144e94b018b38839b08402cc11680914b27fcf93173fda7f  credential_guard.py
@@ -62,7 +70,7 @@ echo "Verify the installed distro package security status (including h11) before
 read -rp 'No concurrent admin/guest changes/queue requests; packages reviewed. Type TEST: ' confirm
 [[ $confirm == TEST ]]
 tmp=$(mktemp -d /root/pveshare-api-live.XXXXXX)
-created_account=0 created_conf=0 installed=0 started=0
+created_account=0 created_conf=0 created_stage=0 installed=0 started=0
 cleanup(){
     local rc=$? cleanup_failed=0
     trap - EXIT
@@ -75,9 +83,11 @@ cleanup(){
         [[ -z $(systemctl list-units 'pveshare-api-broker@*.service' --state=running,activating,deactivating --no-legend --plain) ]] || cleanup_failed=1
     fi
     if ((installed)) && ((cleanup_failed == 0)); then
-        rm -f -- "$dest"/node_api{,_broker,_protocol}.py "$units"/pveshare-api{.service,-broker.socket,-broker@.service} || cleanup_failed=1
+        rm -f -- "$units"/pveshare-api{.service,-broker.socket,-broker@.service} || cleanup_failed=1
         systemctl daemon-reload || cleanup_failed=1
     fi
+    cd /root || cleanup_failed=1
+    if ((created_stage)) && ((cleanup_failed == 0)); then rm -rf -- "$dest" || cleanup_failed=1; fi
     if ((created_conf)) && ((cleanup_failed == 0)); then rm -rf -- "$conf" || cleanup_failed=1; fi
     if ((created_account)) && ((cleanup_failed == 0)); then
         userdel "$account" || cleanup_failed=1
@@ -96,7 +106,7 @@ trap 'exit 143' TERM
 pass(){ printf 'PASS: %s\n' "$*"; }
 
 idle_queue(){
-    /usr/bin/python3 -B operation_queue.py list > "$tmp/queue-$1.json"
+    (cd "$installed_dest"; /usr/bin/python3 -B operation_queue.py list) > "$tmp/queue-$1.json"
     /usr/bin/python3 - "$tmp/queue-$1.json" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -131,8 +141,6 @@ Path(sys.argv[1]).write_text(json.dumps({"observation":d,"mounts":mounts,"files"
 PY
 }
 idle_queue before
-snapshot before
-pass "Existing mounts, guest configs, pmxcfs files and worker/watcher identities captured"
 
 mkdir "$tmp/download" "$tmp/tls"
 base="https://raw.githubusercontent.com/Samuel-Ovadya/shares_manager/$commit/v2"
@@ -140,6 +148,10 @@ while read -r hash file; do
     curl --proto '=https' --tlsv1.2 -fsSL "$base/$file" -o "$tmp/download/${file##*/}"
     printf '%s  %s\n' "$hash" "$tmp/download/${file##*/}" | sha256sum -c -
 done <<'HASHES'
+285715cd285478842cc4cec9a752ab39d76cf57c28dc8a1e88b34acc3dc691be  watcher.py
+c540e394f46fe768a885be76a2b76be45ea4f62b3809f7a30adf83186a6cd7d1  config_manager.py
+96bdeebb75d6af26a7e9191d79595b2b215da91ab33efa23eb2f2cdb34c89935  attachment_manager.py
+94cedb013f7e1fae144e94b018b38839b08402cc11680914b27fcf93173fda7f  credential_guard.py
 d277366820dd5d930ad81b59fab7ad525528520c33cf15645beb845e3155ce7f  node_api.py
 b87d030bcc03c50a2d145800ac1c7b150c4cd23534c3737a223f587c3ac5ba9e  node_api_protocol.py
 2ca55ae1dfe5fd729d93ad0cc4b18652bb8be0b4fe6030f4865f4dfe16a953a1  node_api_broker.py
@@ -148,7 +160,16 @@ db60427047b0ccb56837bef60f7b6b2f42a96f47c0f119d0bbe65295a71dd319  systemd/pvesha
 ac0281a8953155588bdeaa4831d4d89a863bd50046f3862aa29f2e829ac0a22c  systemd/pveshare-api.service
 HASHES
 /usr/bin/python3 -m compileall -q "$tmp/download"
-pass "Pinned code and units verified"
+pass "Pinned code, observer modules and units verified"
+# Stage all imports separately, preserving the running manager and its on-disk version.
+install -d -o root -g root -m 0755 "$dest"
+created_stage=1
+for file in watcher.py config_manager.py attachment_manager.py credential_guard.py node_api.py node_api_broker.py node_api_protocol.py; do
+    install -o root -g root -m 0644 "$tmp/download/$file" "$dest/$file"
+done
+cd "$dest"
+snapshot before
+pass "Existing mounts, guest configs, pmxcfs files and worker/watcher identities captured"
 
 # Generate separate, disposable CAs. Node key and backend key never share an issuer.
 (
@@ -178,11 +199,10 @@ for file in node.key node.crt backend-client-ca.crt; do
 done
 printf 'PVESHARE_API_BIND=127.0.0.1\nPVESHARE_API_NODE=%s\nPVESHARE_API_PORT=%s\n' "$node" "$port" > "$conf/api.conf"
 installed=1
-for file in node_api.py node_api_broker.py node_api_protocol.py; do
-    install -o root -g root -m 0644 "$tmp/download/$file" "$dest/$file"
-done
 for unit in "$api" "$sock" pveshare-api-broker@.service; do
-    install -o root -g root -m 0644 "$tmp/download/$unit" "$units/$unit"
+    # The only pilot-specific unit change is the isolated module directory.
+    sed 's@/opt/pveshare-watcher/@/opt/pveshare-api-pilot/@g' "$tmp/download/$unit" > "$tmp/download/pilot-$unit"
+    install -o root -g root -m 0644 "$tmp/download/pilot-$unit" "$units/$unit"
 done
 systemd-analyze verify "$units/$api" "$units/$sock" "$units/pveshare-api-broker@.service"
 systemctl daemon-reload
@@ -291,4 +311,6 @@ def normalize(d):
     return {k:v for k,v in d.items() if k not in ("observed_at","generated_at")}
 assert normalize(a["observation"])==normalize(load("base.json"))==normalize(b["observation"]), "Observation differs from direct CLI evidence or external state drifted"
 PY
-pass "Existing mount IDs, guest configurations, pmxcfs files, watcher/worker identities and direct observations unchanged"
+read -r final_watcher _ < <(sha256sum "$installed_dest/watcher.py")
+[[ $final_watcher == "$installed_watcher" ]]
+pass "Existing watcher file, mount IDs, guest configurations, pmxcfs files, services and direct observations unchanged"
