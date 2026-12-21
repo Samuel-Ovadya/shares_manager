@@ -61,7 +61,7 @@ This section and [node API design](node-api-design.md) supersede older transport
 
 ```mermaid
 flowchart TD
-    Browser[Administrator browser] --> Web[Static UI + Node.js backend in one HA unprivileged LXC]
+    Browser[Administrator browser] --> Proxy[Operator-managed reverse proxy]\n    Proxy --> Web[Static UI + Node.js backend in one HA unprivileged LXC]
     Web -->|Authenticated HTTPS on demand| APIA[Node A micro API]
     Web -->|Authenticated HTTPS on demand| APIB[Node B micro API]
     APIA --> OA[Local read-only observer]
@@ -85,7 +85,7 @@ flowchart TD
 | Layer | Responsibility |
 |---|---|
 | Web frontend | Global inventory, definitions, independent share/attachment lifecycle actions, requested and observed state, errors, explicit per-node reconciliation |
-| Node.js backend | Authenticate operator, authorize node/resources, discover trusted nodes, request and aggregate fresh observations, submit authorized structured intent via restricted host interface |
+| Node.js backend | Serve the read-only dashboard and aggregate trusted node observations. Browser access control is delegated to the operator-managed reverse proxy; no application login, session store or user database. Future write authorization remains a separate design. |
 | Node micro API (planned) | Small idle Python/systemd service on each PVE host, receives authenticated requests and invokes fixed local observation or, later, narrow broker functions; never a shell |
 | Local observer | Existing watcher.py reads catalog and actual PVEShare CLI inventory, produces timestamped typed evidence and advisory findings |
 | Local worker | Independently consumes explicit durable operations targeted to its node, validates current revisions/ownership/expiry/approval and executes through existing guarded local functions |
