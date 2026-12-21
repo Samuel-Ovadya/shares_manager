@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
-import {DemandCollector,requestNode,validateConfig} from './node-client.mjs';
+import {DemandCollector,requestNode,requestNodeHttp,validateConfig} from './node-client.mjs';
 
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const str=(x,max=4096)=>typeof x==='string'&&x.length<=max?x:null;
@@ -44,7 +44,13 @@ export function loadCollector(configDir='/etc/pveshare-web') {
   let raw;
   try{raw=readFileSync(resolve(configDir,'nodes.json'),'utf8');}
   catch(e){if(e.code==='ENOENT')return null;throw e;}
-  const config=validateConfig(JSON.parse(raw));
+  const parsed=JSON.parse(raw);
+  const config=validateConfig(parsed);
+  if(parsed.transport==='http') {
+    if(config.nodes.some(e=>isIP(e.host)!==4))throw Error('http-requires-ipv4');
+    return new DemandCollector(config,(e,k)=>requestNodeHttp(e,k));
+  }
+  if(parsed.transport!==undefined&&parsed.transport!=='https')throw Error('invalid-transport');
   const tls={ca:readFileSync(resolve(configDir,'tls/server-ca.crt')),
     cert:readFileSync(resolve(configDir,'tls/backend.crt')),key:readFileSync(resolve(configDir,'tls/backend.key'))};
   return new DemandCollector(config,(e,k)=>requestNode(e,k,tls));
