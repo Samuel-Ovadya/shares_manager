@@ -54,7 +54,13 @@ Use a reviewed checkout of this exact code commit plus matching baseline watcher
 4. Root-owned /etc/pveshare-api/api.conf must explicitly specify PVESHARE_API_BIND=<management IP>, PVESHARE_API_NODE=<exact PVE node name>, PVESHARE_API_PORT=9443 (no wildcard bind). Limit firewall to WebApp backend source(s) before listener starts; never expose to WAN. Health reflects configured node; node/status verify live node identity.
 5. Install dependency only after review; reload systemd and verify unit syntax. Start API for pilot (not enable at boot yet). API requires local socket; no guest service dependence. On rollback stop API and socket only, leaving CLI, periodic watcher, worker and mounts unchanged.
 
-### Live acceptance (next, not performed)
+### Runnable live acceptance (provided with implementation; not performed)
+
+Run the pinned [live-node-api.sh](../v2/live-node-api.sh) on standalone PVE as interactive root. It is a **disposable loopback pilot**, not a production deployment: checks installed baseline SHA-256 and distro package availability, downloads and verifies six implementation files from code commit 3548a3a3, provisions throwaway separate TLS CAs and dedicated user, starts only the new API/socket, tests 35 seconds idle and health with zero broker activations, denies untrusted TLS and local UID, exercises actual socket-activated node/base/extended observation, compares mount IDs, native guest configurations, pmxcfs manager files and existing watcher/worker invocation identities, and cleans pilot files/credentials/account on exit. Retains root-only evidence, never stops existing watcher/worker. Refuses an existing API installation, non-standalone mode, incompatible baseline or queued/running operations. Requires at least one existing matching mount and no concurrent administration. Review dependencies separately; no apt installation is automated. Live concurrency and injected failure tests remain additional coverage.
+
+Script SHA-256: `b64d518126f3627323c5e496fda27c209586a758dd958ec20fd26b113323d504`. Bash syntax check and disposable OpenSSL CA generation passed in development; script has not run on Proxmox.
+
+Manual acceptance checklist (including further cases):
 
 - Inspect unit/user and certificate permissions, dependency versions and firewall; API process non-root; broker activated only after an accepted local request, never a network listener.
 - With API idle for >35s, confirm no broker invocations; existing periodic watcher is still running separately, so this is not yet a whole-host zero-poll claim. Health also does not start broker.

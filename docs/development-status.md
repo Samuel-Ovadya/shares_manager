@@ -1,6 +1,6 @@
 # Development status and handoff — 2026-12-20
 
-**Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), pending live standalone validation/merge. See [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
+**Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), pending live standalone validation/merge. Runnable [live-node-api.sh](../v2/live-node-api.sh) is delivered with this slice; see [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
 
 **Code baseline:** [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c2065678334e358f62b1e66be9104dd4e0be3ea) on main (merged PR #9). This documentation update is design-only. No new executable, systemd unit, configuration, live probe or deployment performed here. Start a new implementation branch from the updated main, not an older retained branch. [Commit history index](commit-history.md) records the repository's development history. [Architecture](architecture.md) and [node API design](node-api-design.md) are the authoritative target.
 
@@ -66,7 +66,7 @@ All branches below were compared directly against baseline main on 2026-12-20. N
 
 1. Read architecture.md, node-api-design.md and this tracker first. Verify actual current main head and branch changes since baseline (do not repeat all historical audit work).
 2. Read the feature/status-transport branch runtime notes and code commit. Inspect only relevant changed files, verify current branch head, and prepare the standalone live API pilot. No merge until review/live validation.
-3. The read-only slice is implemented; 168 isolated tests passed, including 15 new. Next validate the actual systemd Unix socket, host TLS provisioning, no API-triggered idle probes, fresh evidence and no pmxcfs writes or guest changes. No SSH. Do not alter queue/cluster write guards. See node-api-runtime.md.
+3. The read-only slice is implemented; 168 isolated tests passed, including 15 new. Execute the supplied pinned live-node-api.sh to validate the actual systemd Unix socket, disposable host TLS provisioning, no API-triggered idle probes, fresh evidence and no pmxcfs writes or guest changes. Every future implementation slice must deliver its runnable live-validation procedure alongside the code; do not defer preparing it to another turn. No SSH. Do not alter queue/cluster write guards. See node-api-runtime.md.
 4. After validation, migrate periodic observation to demand-based API, preserving CLI and independent worker. Then test real multi-node read-only behavior; design broker/distributed writes separately. UI/backend later uses the same API. Do not block guest startup/migration at any stage.
 5. After each feature, update this tracker with commit(s), files, purpose, exact tests run/results, remaining limitations and next step. Update commit-history.md or link the new PR/commit; do not mark planned work as implemented. Do not repeat full regression suites solely for documentation; choose relevant validation and explicitly state what was not rerun.
 
