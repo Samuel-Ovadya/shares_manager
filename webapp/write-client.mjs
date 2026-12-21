@@ -10,7 +10,7 @@ const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
 const COMMANDS=new Set(['catalog','create-share','set-policy','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
-export function loadWriter(configDir='/etc/pveshare-web'){
+export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   let config;
   try{config=JSON.parse(readFileSync(resolve(configDir,'nodes.json'),'utf8'));}
   catch(e){if(e.code==='ENOENT')return null;throw e;}
@@ -18,12 +18,12 @@ export function loadWriter(configDir='/etc/pveshare-web'){
   if(config.transport!=='http')throw fail('explicit-http-write-config-required');
   const origin=new URL(config.write_origin);
   if(!['http:','https:'].includes(origin.protocol)||origin.origin!==config.write_origin)throw fail('invalid-write-origin');
-  const endpoints=validateConfig(config).nodes;
-  if(endpoints.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
+  const fixed=getConfig?[]:validateConfig(config).nodes;
+  if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
   return {origin:origin.origin,request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
-    const endpoint=endpoints.find(n=>n.node===message.node);
+    const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
     if(!endpoint)return Promise.reject(fail('invalid-target-node'));
     return requestWrite(endpoint,message);
   }};
