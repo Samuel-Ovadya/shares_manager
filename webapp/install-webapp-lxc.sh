@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Native Proxmox bootstrap. No SSH, host package installs, or existing-guest changes.
+set -Eeuo pipefail
+export LC_ALL=C
+tag=pveshare-web-bootstrap
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+pass() { printf 'PASS: %s\n' "$*"; }
+usage() {
+    cat <<'HELP'
+Usage (as root on the chosen Proxmox node):
+  bash install-webapp-lxc.sh           # interactive new CT creation + live checks
+  bash install-webapp-lxc.sh --verify CTID  # read-only checks, running managed CT
+Creates an unprivileged Alpine CT: 1 core, 512 MiB RAM, 4 GiB disk.
+Select storage, template and network explicitly; no app listener or HA yet.
+HELP
+}
+[[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
+[[ $# == 0 || ( $# == 2 && $1 == --verify ) ]] || { usage; exit 2; }
+[[ $EUID == 0 ]] || die "Run locally as root on Proxmox."
+for cmd in pct pvesm pvesh pveam python3 ip; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
+[[ -r /etc/pve/.vmlist ]] || die "Proxmox guest inventory unavailable."
+valid_id() { [[ $1 =~ ^[1-9][0-9]{2,8}$ ]] && (( 10#$1 <= 999999999 )); }
+valid_name() { [[ $1 =~ ^[[:alnum:]][[:alnum:]_.-]{0,63}$ ]]; }
+verify() {
+    local id=$1 conf
+    valid_id "$id" || die "Invalid CTID"
+    conf=$(pct config "$id")
+    grep -qx "tags: $tag" <<<"$conf" || die "CT is not an installer-tagged container."
+    grep -qx 'unprivileged: 1' <<<"$conf" || die "CT must be unprivileged."
+    grep -qx 'ostype: alpine' <<<"$conf" || die "CT must be Alpine."
+    grep -qx 'cores: 1' <<<"$conf" && grep -qx 'memory: 512' <<<"$conf" &&
+        grep -qx 'swap: 0' <<<"$conf" || die "Unexpected resource configuration."
+    grep -Eq '^rootfs: .*,size=4G(,|$)' <<<"$conf" || die "Unexpected rootfs size."
+    if grep -Eq '^(mp[0-9]+|dev[0-9]+|lxc\..*|features|hookscript):' <<<"$conf"; then
+        die "Unexpected passthrough, custom LXC configuration or features."
+    fi
+    if grep -Eq '^onboot: 1$' <<<"$conf"; then die "Unexpected boot activation."; fi
+    [[ $(pct status "$id") == 'status: running' ]] || die "CT must already be running."
+    pass "Unprivileged Alpine CT, expected resources, no host bind mounts or extra features"
+    pct exec "$id" -- /bin/sh -ec '
+        awk "\$1 == 0 && \$2 != 0 {ok=1} END {exit !ok}" /proc/self/uid_map
+        test -f /opt/pveshare-web/.bootstrap-v1
+        test "$(stat -c "%u:%a" /opt/pveshare-web)" = 0:755
+        test "$(stat -c "%u:%a" /opt/pveshare-web/.bootstrap-v1)" = 0:644
+        test "$(stat -c "%u:%a" /etc/pveshare-web)" = 0:750
+        test "$(stat -c "%g" /etc/pveshare-web)" = "$(id -g pveshare-web)"
+        test "$(stat -c "%u:%a" /var/lib/pveshare-web)" = "$(id -u pveshare-web):700"
+        apk info -e nodejs >/dev/null
+        apk info -e ca-certificates >/dev/null
+        if apk info | grep -Eq "^openssh(-server.*)?$|^dropbear(-.*)?$"; then exit 1; fi
+        test -s /etc/ssl/certs/ca-certificates.crt
+        test "$(id -u pveshare-web)" != 0
+        su -s /bin/sh -c "node -e '\''if (!process.getuid() || +process.versions.node.split(\".\")[0] < 22) process.exit(1); console.log(\"Node.js\", process.version, \"uid\", process.getuid())'\''" pveshare-web
+        su -s /bin/sh -c "test ! -w /opt/pveshare-web && test ! -w /etc/pveshare-web && test -w /var/lib/pveshare-web" pveshare-web
+        printf "Alpine "; cat /etc/alpine-release
+        apk info -v nodejs ca-certificates
+    '
+    pass "Signed distro runtime, CA bundle, non-root app identity and restricted directories; no SSH server package"
+}
+
+if [[ $# == 2 ]]; then verify "$2"; exit; fi
+[[ -t 0 ]] || die "Interactive terminal required."
+read -rp "New CTID (suggested $(pvesh get /cluster/nextid --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin))')): " id
+valid_id "$id" || die "Invalid CTID"
+python3 - "$id" <<'PY'
+import json, sys
+with open('/etc/pve/.vmlist') as f:
+    ids = json.load(f)['ids']
+if sys.argv[1] in ids:
+    sys.exit('CTID is already in use; refusing to modify an existing guest.')
+PY
+printf '\nTemplate storage options:\n'
+pvesm status --content vztmpl
+read -rp "Template storage: " tmpl_storage
+valid_name "$tmpl_storage" || die "Invalid storage name"
+pvesm status --content vztmpl | awk -v s="$tmpl_storage" '$1==s && $3=="active" {ok=1} END {exit !ok}' || die "Template storage not active"
+printf '\nRoot filesystem storage options:\n'
+pvesm status --content rootdir
+read -rp "Root filesystem storage: " root_storage
+valid_name "$root_storage" || die "Invalid storage name"
+pvesm status --content rootdir | awk -v s="$root_storage" '$1==s && $3=="active" {ok=1} END {exit !ok}' || die "Root storage not active"
+printf '\nInstalled Alpine templates:\n'
+pveam list "$tmpl_storage" | awk '$1 ~ /:vztmpl\/alpine-/ {print $1}'
+printf '\nAvailable Alpine templates (official Proxmox catalog):\n'
+pveam available --section system | awk '$2 ~ /^alpine-/ {print $2}'
+read -rp "Exact Alpine template filename (choose a supported release with Node.js >=22): " template
+[[ $template =~ ^alpine-[[:alnum:]_.-]+\.tar\.(xz|zst|gz)$ ]] || die "Invalid Alpine template filename"
+volume="$tmpl_storage:vztmpl/$template"
+download=0
+if ! pveam list "$tmpl_storage" | awk -v t="$volume" '$1==t {ok=1} END {exit !ok}'; then
+    pveam available --section system | awk -v t="$template" '$2==t {ok=1} END {exit !ok}' || die "Not in official template catalog"
+    download=1
+fi
+printf '\nLinux bridges:\n'
+ip -br link show type bridge
+read -rp "Management bridge: " bridge
+valid_name "$bridge" && [[ -d /sys/class/net/$bridge/bridge ]] || die "Select an existing Linux bridge"
+read -rp "IPv4 CIDR (e.g. 192.168.1.50/24) or dhcp: " addr
+net="name=eth0,bridge=$bridge,ip=$addr,firewall=1"
+if [[ $addr != dhcp ]]; then
+    read -rp "IPv4 default gateway: " gateway
+    python3 - "$addr" "$gateway" <<'PY'
+import ipaddress, sys
+assert '/' in sys.argv[1], 'IPv4 CIDR required'
+a=ipaddress.IPv4Interface(sys.argv[1])
+g=ipaddress.IPv4Address(sys.argv[2])
+assert g in a.network and g != a.ip, 'Gateway must be on-link and distinct'
+PY
+    net="$net,gw=$gateway"
+fi
+printf '\nCreate CT %s (pveshare-web), %s, rootfs %s:4, %s\n' "$id" "$template" "$root_storage" "$net"
+printf '1 core, 512 MiB, 0 swap; no HA/onboot, SSH, mounts or guest startup hooks.\n'
+printf 'Requires container Internet/DNS access for Alpine packages. No host DNS or DNSMasq changes.\n'
+printf 'Choose an unused static address or existing DHCP, trusted template/storage, no parallel admin changes.\n'
+read -rp "Type CREATE to create and start ONLY the new CT: " confirm
+[[ $confirm == CREATE ]] || die "Cancelled before changes."
+snapshot() {
+    python3 - "$id" <<'PY'
+from pathlib import Path
+import hashlib, sys
+for p in sorted(Path('/etc/pve/nodes').glob('*/*/*.conf')):
+    if p.parent.name not in ('lxc', 'qemu-server') or p.stem == sys.argv[1]:
+        continue
+    print(p, hashlib.sha256(p.read_bytes()).hexdigest())
+PY
+}
+before=$(snapshot)
+if (( download )); then pveam download "$tmpl_storage" "$template"; fi
+# No reuse, clone, host network adjustment, or automatic deletion on failure.
+trap 'printf "Bootstrap interrupted/failed. Inspect new CTID %s; nothing will be destroyed automatically.\n" "$id" >&2' ERR
+pct create "$id" "$volume" --hostname pveshare-web --ostype alpine \
+    --unprivileged 1 --cores 1 --memory 512 --swap 0 --rootfs "$root_storage:4" \
+    --net0 "$net" --onboot 0 --tags "$tag"
+pct start "$id"
+pct exec "$id" -- /bin/sh -ec '
+    # Stable distribution repositories only; apk verifies signed packages.
+    awk '\''/^[[:space:]]*(#|$)/ {next} $0 !~ /^https?:\/\/[^[:space:]]+\/alpine\/v[0-9]+\.[0-9]+\/(main|community)\/?$/ {bad=1} {n++} END {exit (bad || !n)}'\'' /etc/apk/repositories
+    apk upgrade --no-cache
+    apk add --no-cache nodejs ca-certificates
+    addgroup -S pveshare-web
+    adduser -S -D -H -s /sbin/nologin -G pveshare-web pveshare-web
+    mkdir /opt/pveshare-web /etc/pveshare-web /var/lib/pveshare-web
+    chown root:root /opt/pveshare-web
+    chmod 755 /opt/pveshare-web
+    chown root:pveshare-web /etc/pveshare-web
+    chmod 750 /etc/pveshare-web
+    chown pveshare-web:pveshare-web /var/lib/pveshare-web
+    chmod 700 /var/lib/pveshare-web
+    touch /opt/pveshare-web/.bootstrap-v1
+    chmod 644 /opt/pveshare-web/.bootstrap-v1
+'
+verify "$id"
+[[ $(snapshot) == "$before" ]] || die "Other guest configuration changed during bootstrap; investigate (no automatic repair)."
+pass "Existing guest configuration hashes unchanged"
+printf 'PASS: WebApp LXC bootstrap; CTID=%s (left running, no web application deployed)\n' "$id"

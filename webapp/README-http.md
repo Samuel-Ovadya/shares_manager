@@ -1,0 +1,8 @@
+# Private HTTP connection (standalone)
+The base WebApp uses normal HTTP to the node API. No certificate generation, TLS, tokens, login, or CA infrastructure. The read-only Uvicorn service accepts only the configured WebApp IPv4 TCP peer, ignores forwarded headers, and invokes the existing fixed local socket broker. This is network-based access control, not cryptographic authentication: inventory is plaintext and a compromised or impersonated internal peer can read it. The operator must restrict TCP 9080 to the WebApp source and keep the link on a trusted isolated network. Traefik handles browser ingress separately.
+
+Install the base dashboard first (if not already running): bash install-dashboard.sh CTID.
+Then close browser tabs and run on the PVE host:
+    bash connect-dashboard-http.sh CTID NODE_MANAGEMENT_IPV4 WEBAPP_IPV4
+
+The script verifies the known dashboard and CLI/observer revisions, stages pinned API modules separately, installs only new systemd API/socket units and updates dashboard source/settings. Live checks include denied host/forwarded peer, actual service-user base/extended observation, exact observation count, unchanged mounts, native guest configurations, catalogs and existing service invocation identities. Failed checks trigger rollback. On success the new node API is enabled at boot, dashboard is configured and running. No existing watcher, queue worker, DNSMasq, host firewall or guest-start behavior is modified. The standalone proof is not cluster write support; this remains read-only. For emergency stop on PVE: systemctl disable --now pveshare-api.service; systemctl stop pveshare-api-broker.socket. This does not uninstall the files or remove existing dashboard configuration.
