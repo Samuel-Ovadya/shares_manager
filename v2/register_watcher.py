@@ -32,7 +32,7 @@ def destination(url):
                    parsed.path in ("", "/") and not parsed.query and not parsed.fragment,
                    "use the direct private HTTP WebApp origin")
         host = private_ipv4(parsed.hostname)
-        port = parsed.port or 80
+        port = parsed.port if parsed.port is not None else 80
         cm.require(1 <= port <= 65535, "invalid WebApp port")
         return host, port
     except (ValueError, TypeError) as exc:
