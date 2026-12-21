@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {DemandCollector,requestNode,requestNodeHttp,validateConfig} from './node-client.mjs';
 import {loadWriter} from './write-client.mjs';
+import {loadRegistry} from './node-registry.mjs';
 
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const str=(x,max=4096)=>typeof x==='string'&&x.length<=max?x:null;
@@ -56,9 +57,10 @@ export function loadCollector(configDir='/etc/pveshare-web') {
     cert:readFileSync(resolve(configDir,'tls/backend.crt')),key:readFileSync(resolve(configDir,'tls/backend.key'))};
   return new DemandCollector(config,(e,k)=>requestNode(e,k,tls));
 }
-export function createApp({collector=null,writer=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
+export function createApp({collector=null,writer=null,registry=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
   const staticFiles=new Map([...assets].map(([url,[name,type]])=>[url,{bytes:readFileSync(resolve(publicDir,name)),type}]));
   let active=0,writing=false;
+  const configured=()=>collector!==null&&(collector.isConfigured?.()??true);
   const server=http.createServer({maxHeaderSize:8192,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
       'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -68,6 +70,25 @@ export function createApp({collector=null,writer=null,publicDir=fileURLToPath(ne
       const bytes=Buffer.isBuffer(body)?body:Buffer.from(JSON.stringify(body));
       res.writeHead(code,{...headers,'Content-Type':type,'Content-Length':bytes.length});res.end(bytes);
     };
+    if(req.url==='/api/v1/nodes/register'){
+      if(!registry){send(404,{error:'registration-disabled'});return;}
+      if(req.method!=='POST'){res.setHeader('Allow','POST');send(405,{error:'method-not-allowed'});return;}
+      if(req.headers.origin||req.headers['sec-fetch-site']||req.headers.forwarded||req.headers['x-forwarded-for']){
+        send(403,{error:'direct-node-request-required'});return;
+      }
+      const length=Number(req.headers['content-length']);
+      if(req.headers['content-type']!=='application/json'||req.headers['transfer-encoding']||
+         !Number.isInteger(length)||length<1||length>1024){send(400,{error:'invalid-request-body'});return;}
+      try{
+        const chunks=[];let total=0;
+        for await(const chunk of req){total+=chunk.length;if(total>1024){send(413,{error:'request-too-large'});return;}chunks.push(chunk);}
+        if(total!==length){send(400,{error:'invalid-request-body'});return;}
+        let message;
+        try{message=JSON.parse(Buffer.concat(chunks));}catch{send(400,{error:'invalid-json'});return;}
+        send(200,await registry.register(req.socket.remoteAddress,message));
+      }catch(e){send([400,403,409,429].includes(e.status)?e.status:503,{error:e.status?e.code:'registration-unavailable'});}
+      return;
+    }
     if(req.url==='/api/v1/ops'){
       if(!writer){send(404,{error:'write-disabled'});return;}
       if(req.method!=='POST'){res.setHeader('Allow','POST');send(405,{error:'method-not-allowed'});return;}
@@ -98,7 +119,7 @@ export function createApp({collector=null,writer=null,publicDir=fileURLToPath(ne
     }
     const url=req.url;
     if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
-    if(url==='/api/v1/health'){send(200,{ok:true,configured:collector!==null,read_only:writer===null,...(writer?{write_enabled:true}:{})});return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true}:{})});return;}
     if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
       send(404,{error:'not-found'});return;
     }
@@ -106,7 +127,7 @@ export function createApp({collector=null,writer=null,publicDir=fileURLToPath(ne
     if(req.headers['x-pveshare-ui']!=='1'||(req.headers['sec-fetch-site']&&!['same-origin','none'].includes(req.headers['sec-fetch-site']))){
       send(403,{error:'request-not-allowed'});return;
     }
-    if(!collector){send(503,{error:'node-source-not-configured'});return;}
+    if(!configured()){send(503,{error:'node-source-not-configured'});return;}
     if(active>=8){send(429,{error:'busy'});return;}
     active++;
     try{
@@ -125,8 +146,9 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     const host=process.env.PVESHARE_WEB_BIND||'127.0.0.1';
     const port=Number(process.env.PVESHARE_WEB_PORT||8080);
     if(!isIP(host)||!Number.isInteger(port)||port<1024||port>65535)throw Error('invalid-listen-config');
-    const collector=loadCollector();
-    const server=createApp({collector,writer:loadWriter()});
+    const registry=loadRegistry();
+    const collector=registry??loadCollector();
+    const server=createApp({collector,registry,writer:loadWriter(undefined,registry?.getConfig)});
     server.on('error',()=>{console.error('WebApp listener failed');process.exitCode=1;});
     server.listen(port,host,()=>console.log('PVE Share Manager ready; node source '+(collector?'configured':'not configured')));
   }catch(e){console.error('WebApp startup failed: check runtime and source configuration');process.exitCode=1;}
