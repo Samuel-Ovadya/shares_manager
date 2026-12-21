@@ -1,6 +1,6 @@
 # Node micro API — approved pull-based architecture
 
-Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, standalone loopback live validation passed 2026-12-21; production deployment/merge pending. See [runtime and test notes](node-api-runtime.md). Main remains the prior code baseline until reviewed merge. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
+Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, standalone loopback live validation passed 2026-12-21; merged by PR #10; production deployment pending. See [runtime and test notes](node-api-runtime.md). Main includes the validated API milestone after PR #10. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
 
 ## Current implementation and transition
 

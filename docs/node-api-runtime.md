@@ -1,6 +1,6 @@
 # Read-only node API — first implementation (2026-12-21)
 
-Code commit: [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969). Branch: feature/status-transport. Based on main `6fb100c9`. Standalone loopback pilot passed on 2026-12-21; production deployment and multi-node validation remain pending. Existing watcher service, queue worker, CLI, guest and cluster write behavior are unchanged.
+Code commit: [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969). Merged by PR #10 (df94b3ae). Based on main `6fb100c9`. Standalone loopback pilot passed on 2026-12-21; production deployment and multi-node validation remain pending. Existing watcher service, queue worker, CLI, guest and cluster write behavior are unchanged.
 
 ## Runtime boundary
 

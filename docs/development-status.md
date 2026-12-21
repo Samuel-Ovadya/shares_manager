@@ -1,6 +1,6 @@
 # Development status and handoff — 2026-12-20
 
-**Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), standalone live pilot passed; merge pending. Runnable [live-node-api.sh](../v2/live-node-api.sh) is delivered with this slice; first live run stopped at the earlier installed watcher checksum. Revised isolated pilot passed all checks on 2026-12-21, preserving installed manager; see [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
+**Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), standalone live pilot passed and merged by PR #10 (df94b3ae). Runnable [live-node-api.sh](../v2/live-node-api.sh) is delivered with this slice; first live run stopped at the earlier installed watcher checksum. Revised isolated pilot passed all checks on 2026-12-21, preserving installed manager; see [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
 
 **Code baseline:** [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c2065678334e358f62b1e66be9104dd4e0be3ea) on main (merged PR #9). This documentation update is design-only. No new executable, systemd unit, configuration, live probe or deployment performed here. Start a new implementation branch from the updated main, not an older retained branch. [Commit history index](commit-history.md) records the repository's development history. [Architecture](architecture.md) and [node API design](node-api-design.md) are the authoritative target.
 
@@ -28,7 +28,7 @@ Legend: **Merged** = in baseline main; **Live standalone** = prior administrator
 | Cluster membership/node discovery (watcher.py) | Merged read-only | 133 isolated tests and two standalone live polls; real cluster pending | b64878d5, 4188a26f, 4d834724 |
 | Advisory owner-dependent share readiness (watcher.py) | Merged read-only | 140 isolated tests + standalone live; never guest-start/migration veto | a7b4483b, da74b65e, 9dbbee41 |
 | Local and pure multi-node-shaped aggregation (status_aggregator.py) | Merged read-only | 153 isolated tests + daemon/fresh standalone live, remote inputs only isolated fixtures; fresh base does not invent extended observations | 787bfbbf, 232be706, 1c206567 |
-| HTTPS node API / authenticated remote status collection | Implemented on feature branch; not merged | 15 isolated new tests incl. loopback mTLS; actual named socket/systemd and standalone loopback live pilot passed | 3548a3a3 |
+| HTTPS node API / authenticated remote status collection | Merged via PR #10 | 15 isolated new tests incl. loopback mTLS; actual named socket/systemd and standalone loopback live pilot passed | 3548a3a3 |
 | Demand-driven status service / remove periodic polls after validation | Planned | Requires idle, visibility, failure and migration tests; do not stop legacy service on production yet | [node API design](node-api-design.md) |
 | HA LXC web frontend/backend | Planned | No WebUI, auth/session/CSRF implementation or deployment | [architecture](architecture.md) |
 | Restricted catalog/queue broker and remote credential provisioning | Planned | No network write interface; local root tools only | [operation queue](operation-queue.md), [credential provisioning](credential-provisioning.md) |
@@ -48,6 +48,8 @@ Legend: **Merged** = in baseline main; **Live standalone** = prior administrator
 | [#8](https://github.com/Samuel-Ovadya/shares_manager/pull/8) | [9dbbee41](https://github.com/Samuel-Ovadya/shares_manager/commit/9dbbee41) | Owner-dependent share readiness, no enforcement; 140 isolated plus standalone live. |
 | [#9](https://github.com/Samuel-Ovadya/shares_manager/pull/9) | [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c206567) | Trusted aggregation and local fresh/snapshot collection; 153 isolated and standalone live. |
 
+| [#10](https://github.com/Samuel-Ovadya/shares_manager/pull/10) | [df94b3ae](https://github.com/Samuel-Ovadya/shares_manager/commit/df94b3ae1d7793be81de1aa7c2dadc97f22879ea) | Read-only node API with TLS, root-socket broker and standalone live validation; no runtime deployment, migration or cluster writes. |
+
 ## Branch inventory (at code baseline)
 
 All branches below were compared directly against baseline main on 2026-12-20. No unmerged ahead commits were reported. Retained refs not deleted by this update.
@@ -65,9 +67,9 @@ All branches below were compared directly against baseline main on 2026-12-20. N
 ## Resume here — next agent checklist
 
 1. Read architecture.md, node-api-design.md and this tracker first. Verify actual current main head and branch changes since baseline (do not repeat all historical audit work).
-2. Read the feature/status-transport branch runtime notes and code commit. Inspect only relevant changed files, verify current branch head, and prepare the standalone live API pilot. Standalone live validation passed; merge only after user approval.
+2. Read the feature/status-transport branch runtime notes and code commit. Inspect only relevant changed files, verify current branch head, and prepare the standalone live API pilot. Standalone live validation passed and PR #10 merged; next backend authenticated client and demand-based aggregation.
 3. The read-only slice is implemented; 168 isolated tests passed, including 15 new. The supplied pinned live-node-api.sh passed actual systemd Unix socket, disposable host TLS provisioning, no API-triggered idle probes, fresh evidence and no pmxcfs writes or guest changes. Preserve this result; no need to repeat for documentation-only merges. Production management-network deployment and backend demand-driven aggregation remain pending. Every future implementation slice must deliver its runnable live-validation procedure alongside the code; do not defer preparing it to another turn. No SSH. Do not alter queue/cluster write guards. See node-api-runtime.md.
-4. After validation, migrate periodic observation to demand-based API, preserving CLI and independent worker. Then test real multi-node read-only behavior; design broker/distributed writes separately. UI/backend later uses the same API. Do not block guest startup/migration at any stage.
+4. Implement backend-side bounded authenticated pull/aggregation first; provide runnable live-client verification with code. Only migrate periodic observation after explicit deployment approval and end-to-end demand validation, preserving CLI and independent worker. Then test real multi-node read-only behavior; design broker/distributed writes separately. UI/backend later uses the same API. Do not block guest startup/migration at any stage.
 5. After each feature, update this tracker with commit(s), files, purpose, exact tests run/results, remaining limitations and next step. Update commit-history.md or link the new PR/commit; do not mark planned work as implemented. Do not repeat full regression suites solely for documentation; choose relevant validation and explicitly state what was not rerun.
 
 Prior validation sources are linked in the module-specific design docs and [CLI validation](../v2/CLI-validation.md). Reported historical test counts refer to distinct snapshots/suites and must not be summed.

@@ -2,14 +2,15 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, read-only watcher, standalone guarded queue operations and local/trusted status aggregation. Prior standalone live tests passed for the indicated features; actual multi-node writes and migration remain unvalidated.
+**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, read-only watcher, standalone guarded queue operations local/trusted status aggregation and authenticated read-only node micro API (standalone loopback live validated). Prior standalone live tests passed for the indicated features; actual multi-node writes and migration remain unvalidated.
 
 **Approved direction:** one HA unprivileged web LXC, demand-driven authenticated node micro API, independent durable operation worker, shared pmxcfs intent and bounded results. No SSH, continuous status monitoring in the target, database, automatic repair or guest-start veto. The current periodic local observer remains until a tested migration.
 
 ## Start developing here
 
 - [Architecture](docs/architecture.md) — canonical design and component boundaries.
-- [Node API design](docs/node-api-design.md) — next read-only slice, on-demand status and security.
+- [Node API design](docs/node-api-design.md) — on-demand status and security.
+- [Node API runtime and live validation](docs/node-api-runtime.md) — validated standalone API and deployment limits.
 - [Development status / handoff](docs/development-status.md) — implemented features, validation, branch inventory, milestones, next tasks.
 - [Commit history index](docs/commit-history.md) — historical commits and purposes.
 

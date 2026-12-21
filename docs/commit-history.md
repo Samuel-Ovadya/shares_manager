@@ -179,3 +179,6 @@ This is a searchable historical index retrieved from GitHub commit search for th
 | [6453feb](https://github.com/Samuel-Ovadya/shares_manager/commit/6453febb363491d05960cc4b6fdf36c8cabfcdd9) | API runtime and validation handoff documentation |
 | [3008699](https://github.com/Samuel-Ovadya/shares_manager/commit/3008699c104590616850ade4e2e449894cda2fbf) | Pinned standalone live-validation pilot delivered with implementation |
 | [96c7a03](https://github.com/Samuel-Ovadya/shares_manager/commit/96c7a03db34114e17eb48b7f52f3f09eefe2a1f9) | Isolate verified API observer from earlier installed watcher. Administrator-reported standalone live pilot passed 2026-12-21. |
+
+| [e33b181](https://github.com/Samuel-Ovadya/shares_manager/commit/e33b18128365c0cc44282a9e0354c2eb16b0e016) | Record successful standalone API live pilot |
+| [df94b3ae](https://github.com/Samuel-Ovadya/shares_manager/commit/df94b3ae1d7793be81de1aa7c2dadc97f22879ea) | Merge PR #10: authenticated on-demand read-only node API |
