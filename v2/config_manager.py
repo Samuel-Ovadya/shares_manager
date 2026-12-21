@@ -298,7 +298,7 @@ def local_writer_lock(path):
             os.close(fd)
 
 
-def proposed_catalog(records, candidate, expected_revision, node):
+def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None):
     """Validate one CAS publication with no runtime side effects."""
     validate_collection(records)
     validate_share(candidate)
@@ -308,8 +308,16 @@ def proposed_catalog(records, candidate, expected_revision, node):
             "Candidate revision must increment expected revision by one")
     require(candidate["mount_point"].startswith(ALLOWED_MOUNT_ROOT + "/"),
             "Mount path outside initial authorized root /mnt/nas")
-    require(matches(NODE, node) and set(candidate["nodes"]) <= {node},
-            "Standalone assignments must refer to the local node")
+    # Only callers holding the relevant writer lock may supply a verified roster.
+    if eligible_nodes is None:
+        require(matches(NODE, node) and set(candidate["nodes"]) <= {node},
+                "Standalone assignments must refer to the local node")
+    else:
+        require(isinstance(eligible_nodes, (set, frozenset)) and
+                1 <= len(eligible_nodes) <= 256 and
+                all(matches(NODE, n) for n in eligible_nodes) and
+                node in eligible_nodes and set(candidate["nodes"]) <= eligible_nodes,
+                "Assignments must refer to verified cluster members")
     old = next((item for item in records if item["id"] == candidate["id"]), None)
     require((old is None and expected_revision == 0) or
             (old is not None and old["revision"] == expected_revision),
@@ -326,8 +334,8 @@ def proposed_catalog(records, candidate, expected_revision, node):
     return validate_collection([item for item in records if item["id"] != candidate["id"]] + [candidate])
 
 
-def publish_definition(directory, candidate, expected_revision, node, recheck):
-    """Publish under the caller's exclusive standalone writer lock."""
+def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None):
+    """Publish under the caller's exclusive writer lock; roster is verified externally."""
     temp = None
     try:
         # Never follow a symlink for the application configuration directories.
@@ -336,7 +344,7 @@ def publish_definition(directory, candidate, expected_revision, node, recheck):
             require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
         exists = os.path.lexists(directory)
         records = list_definitions(directory) if exists else []
-        proposed_catalog(records, candidate, expected_revision, node)
+        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes)
         require(recheck() == node, "Deployment changed; refusing write")
         if not exists:
             parent.mkdir(exist_ok=True)
