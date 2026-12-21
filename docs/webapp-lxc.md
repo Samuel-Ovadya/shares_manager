@@ -44,7 +44,7 @@ The repeat check does not start a stopped container, install packages or snapsho
 
 - Code: [webapp/install-webapp-lxc.sh](../webapp/install-webapp-lxc.sh).
 - Local validation: Bash syntax, both embedded POSIX shell syntax checks, help path, non-root refusal. No real PVE/Alpine runtime available in the development workspace.
-- Live standalone validation: pending administrator execution; do not infer any successful deployment yet.
-- Next: implement the dependency-light backend mTLS client and demand-triggered bounded aggregation with real cross-CT live validation. The deployed production node API still needs deliberate management-network binding and certificate provisioning; no SSH and no observer migration until validated.
+- Live standalone acceptance: passed. Permanent WebApp deployment and HA remain outside this test.
+- Next: the dependency-light backend mTLS client and demand-triggered aggregation are implemented; see [client pilot](../webapp/README-client-pilot.md). Permanent node API installation and certificate provisioning remain pending. No SSH or observer migration until separately validated.
 
 References: [Proxmox pct](https://pve.proxmox.com/pve-docs/pct.1.html), [Proxmox pveam](https://pve.proxmox.com/pve-docs/pveam.1.html), [Alpine packages](https://pkgs.alpinelinux.org/packages?name=nodejs), [Alpine release support](https://alpinelinux.org/releases/).
