@@ -4,7 +4,7 @@
 
 **Code baseline:** [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c2065678334e358f62b1e66be9104dd4e0be3ea) on main (merged PR #9). This documentation update is design-only. No new executable, systemd unit, configuration, live probe or deployment performed here. Start a new implementation branch from the updated main, not an older retained branch. [Commit history index](commit-history.md) records the repository's development history. [Architecture](architecture.md) and [node API design](node-api-design.md) are the authoritative target.
 
-**Next slice (2026-12-21):** Native WebApp LXC bootstrap on `feature/webapp-lxc`; see [runtime design and live instructions](webapp-lxc.md). Installer and built-in verification implemented; local shell syntax/help/non-root checks passed; real Proxmox installation pending. No existing guest, DNSMasq, watcher, worker, queue or host package changes performed by development. No application/backend deployment yet.
+**Next slice (2026-12-21):** Native WebApp LXC bootstrap on `feature/webapp-lxc`, code commit [`d8a1e4a2`](https://github.com/Samuel-Ovadya/shares_manager/commit/d8a1e4a2bafd8918cb06e515f046ce1a0612d84f) — adds native container bootstrap, embedded live checks and runtime documentation; see [runtime design and live instructions](webapp-lxc.md). Installer and built-in verification implemented; local shell syntax/help/non-root checks passed; real Proxmox installation pending. No existing guest, DNSMasq, watcher, worker, queue or host package changes performed by development. No application/backend deployment yet.
 
 ## Feature tracker
 
