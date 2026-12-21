@@ -1,0 +1,101 @@
+// Minimal read-only WebApp. Browser access is controlled by the reverse proxy.
+// No credentials, private node evidence, or dynamic destination from the browser.
+import http from 'node:http';
+import {readFileSync} from 'node:fs';
+import {isIP} from 'node:net';
+import {fileURLToPath} from 'node:url';
+import {resolve} from 'node:path';
+import {DemandCollector,requestNode,validateConfig} from './node-client.mjs';
+
+const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+const str=(x,max=4096)=>typeof x==='string'&&x.length<=max?x:null;
+const bool=x=>typeof x==='boolean'?x:null;
+const num=x=>Number.isFinite(x)?x:null;
+const findings=x=>Array.isArray(x)?x.slice(0,128).filter(v=>typeof v==='string'&&v.length<=128):[];
+const assets=new Map([
+  ['/',['index.html','text/html; charset=utf-8']],
+  ['/app.js',['app.js','text/javascript; charset=utf-8']],
+  ['/style.css',['style.css','text/css; charset=utf-8']]
+]);
+function projection(d) {
+  return {kind:d.kind,generated_at:str(d.generated_at),mode:str(d.mode),roster_verified:bool(d.roster_verified),
+    expected_node_count:num(d.expected_node_count),current_node_count:num(d.current_node_count),
+    nodes:d.nodes.map(n=>{
+      const e=n.evidence;
+      return {node:str(n.node,63),member_online:bool(n.member_online),current:n.current===true,
+        age_seconds:num(n.age_seconds),error:str(n.error,64),received_at:str(n.received_at),
+        roster_matches:bool(n.roster_matches),catalog_matches:bool(n.catalog_matches),
+        observed_at:str(e?.observed_at),warning_count:num(e?.warning_count),
+        complete_for_absence:bool(e?.inventory_complete_for_absence),shares:e?e.shares.map(r=>({
+          id:str(r.id,128),name:str(r.observed?.name??r.desired?.name,128),mount_point:str(r.observed?.mount_point??r.desired?.mount_point),
+          mount_state:str(r.observed?.mount_state,64),service_enabled:bool(r.observed?.service_enabled),
+          nas_reachable:bool(r.observed?.nas_reachable),assignment:str(r.assignment,64),mount_policy:str(r.mount_policy,64),
+          registration:str(r.registration,64),findings:findings(r.findings)
+        })):null,attachments:e?e.attachments.map(r=>({
+          id:str(r.id,128),share_id:str(r.observed?.share_id,128),type:str(r.observed?.type,8),
+          vmid:str(r.observed?.vmid,16)??num(r.observed?.vmid),owner_node:str(r.observed?.owner_node,63),
+          ownership:str(r.observed?.ownership,64),guest_path:str(r.observed?.guest_path),
+          configured:bool(r.observed?.configured),runtime:str(r.observed?.runtime,64),
+          service_enabled:bool(r.observed?.service_enabled),findings:findings(r.findings)
+        })):null};
+    })};
+}
+export function loadCollector(configDir='/etc/pveshare-web') {
+  let raw;
+  try{raw=readFileSync(resolve(configDir,'nodes.json'),'utf8');}
+  catch(e){if(e.code==='ENOENT')return null;throw e;}
+  const config=validateConfig(JSON.parse(raw));
+  const tls={ca:readFileSync(resolve(configDir,'tls/server-ca.crt')),
+    cert:readFileSync(resolve(configDir,'tls/backend.crt')),key:readFileSync(resolve(configDir,'tls/backend.key'))};
+  return new DemandCollector(config,(e,k)=>requestNode(e,k,tls));
+}
+export function createApp({collector=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
+  const staticFiles=new Map([...assets].map(([url,[name,type]])=>[url,{bytes:readFileSync(resolve(publicDir,name)),type}]));
+  let active=0;
+  const server=http.createServer({maxHeaderSize:8192,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
+    const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+      'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      'X-Frame-Options':'DENY'};
+    const send=(code,body,type='application/json; charset=utf-8')=>{
+      if(res.destroyed||res.writableEnded)return;
+      const bytes=Buffer.isBuffer(body)?body:Buffer.from(JSON.stringify(body));
+      res.writeHead(code,{...headers,'Content-Type':type,'Content-Length':bytes.length});res.end(bytes);
+    };
+    if(req.method!=='GET'||req.headers['transfer-encoding']||Number(req.headers['content-length']||0)!==0){
+      res.setHeader('Allow','GET');send(405,{error:'method-not-allowed'});return;
+    }
+    const url=req.url;
+    if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:collector!==null,read_only:true});return;}
+    if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
+      send(404,{error:'not-found'});return;
+    }
+    // Reject cross-origin browser triggers; this is not authentication.
+    if(req.headers['x-pveshare-ui']!=='1'||(req.headers['sec-fetch-site']&&!['same-origin','none'].includes(req.headers['sec-fetch-site']))){
+      send(403,{error:'request-not-allowed'});return;
+    }
+    if(!collector){send(503,{error:'node-source-not-configured'});return;}
+    if(active>=8){send(429,{error:'busy'});return;}
+    active++;
+    try{
+      const result=await collector.collect(url.endsWith('?extended=true')?'extended':'base');
+      send(200,projection(result));
+    }catch(e){send(e.code==='busy'?429:503,{error:e.code==='busy'?'busy':'observation-unavailable'});}
+    finally{active--;}
+  });
+  server.keepAliveTimeout=5000;
+  server.maxConnections=64;
+  return server;
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  try{
+    if(process.getuid()===0)throw Error('refusing-root');
+    const host=process.env.PVESHARE_WEB_BIND||'127.0.0.1';
+    const port=Number(process.env.PVESHARE_WEB_PORT||8080);
+    if(!isIP(host)||!Number.isInteger(port)||port<1024||port>65535)throw Error('invalid-listen-config');
+    const collector=loadCollector();
+    const server=createApp({collector});
+    server.on('error',()=>{console.error('WebApp listener failed');process.exitCode=1;});
+    server.listen(port,host,()=>console.log('PVE Share Manager ready; node source '+(collector?'configured':'not configured')));
+  }catch(e){console.error('WebApp startup failed: check runtime and source configuration');process.exitCode=1;}
+}
