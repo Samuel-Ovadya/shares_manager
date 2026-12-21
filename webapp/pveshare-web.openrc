@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="PVE Share Manager read-only dashboard"
+supervisor=supervise-daemon
+command="/usr/bin/node"
+command_args="/opt/pveshare-web/dashboard/server.mjs"
+command_user="pveshare-web:pveshare-web"
+directory="/opt/pveshare-web/dashboard"
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+export PVESHARE_WEB_BIND="${PVESHARE_WEB_BIND:-127.0.0.1}"
+export PVESHARE_WEB_PORT="${PVESHARE_WEB_PORT:-8080}"
+depend() { need net; }
