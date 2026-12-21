@@ -1,0 +1,28 @@
+[Unit]
+Description=PVE Share Manager authenticated node read API
+Requires=pveshare-api-broker.socket
+After=pveshare-api-broker.socket network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pveshare-api
+Group=pveshare-api
+EnvironmentFile=/etc/pveshare-api/api.conf
+ExecStart=/usr/bin/python3 -E -s -B /opt/pveshare-watcher/node_api.py --bind ${PVESHARE_API_BIND} --node ${PVESHARE_API_NODE} --port ${PVESHARE_API_PORT}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/pve -/etc/share_manager
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+MemoryMax=192M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
