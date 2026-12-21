@@ -1,0 +1,49 @@
+// Opt-in browser-to-node forwarding for an explicitly configured private HTTP node.
+// The caller must enforce the configured browser origin; this is not user auth.
+import http from 'node:http';
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {isIP} from 'node:net';
+import {validateConfig} from './node-client.mjs';
+
+const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
+const COMMANDS=new Set(['catalog','create-share','set-policy','prepare-action','prepare-preview',
+  'prepare-startup-apply','enqueue','get-operation','list-operations']);
+function fail(code){return Object.assign(Error(code),{code});}
+export function loadWriter(configDir='/etc/pveshare-web'){
+  let config;
+  try{config=JSON.parse(readFileSync(resolve(configDir,'nodes.json'),'utf8'));}
+  catch(e){if(e.code==='ENOENT')return null;throw e;}
+  if(config.enable_writes!==true)return null;
+  if(config.transport!=='http')throw fail('explicit-http-write-config-required');
+  const origin=new URL(config.write_origin);
+  if(!['http:','https:'].includes(origin.protocol)||origin.origin!==config.write_origin)throw fail('invalid-write-origin');
+  const endpoints=validateConfig(config).nodes;
+  if(endpoints.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
+  return {origin:origin.origin,request(message){
+    if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
+      return Promise.reject(fail('invalid-command'));
+    const endpoint=endpoints.find(n=>n.node===message.node);
+    if(!endpoint)return Promise.reject(fail('invalid-target-node'));
+    return requestWrite(endpoint,message);
+  }};
+}
+export function requestWrite(endpoint,message){
+  const body=Buffer.from(JSON.stringify(message));
+  if(body.length>MAX_BODY)return Promise.reject(fail('request-too-large'));
+  return new Promise((resolve,reject)=>{
+    let done=false,timeout;
+    const finish=(err,value)=>{if(done)return;done=true;clearTimeout(timeout);err?reject(err):resolve(value);};
+    const req=http.request({hostname:endpoint.host,port:endpoint.port,path:'/api/v1/write',method:'POST',agent:false,
+      headers:{'Content-Type':'application/json','Content-Length':body.length,Connection:'close'}},res=>{
+      let size=0;const chunks=[];
+      if(!/^application\/json(?:\s*;|$)/i.test(res.headers['content-type']??'')){finish(fail('write-unavailable-or-uncertain'));res.destroy();return;}
+      res.on('data',chunk=>{size+=chunk.length;if(size>MAX_RESPONSE){finish(fail('write-unavailable-or-uncertain'));res.destroy();}else chunks.push(chunk);});
+      res.on('aborted',()=>finish(fail('write-unavailable-or-uncertain')));
+      res.on('error',()=>finish(fail('write-unavailable-or-uncertain')));
+      res.on('end',()=>{try{const data=JSON.parse(Buffer.concat(chunks));if(typeof data.ok!=='boolean')throw Error();finish(null,{status:res.statusCode,data});}catch{finish(fail('write-unavailable-or-uncertain'));}});
+    });
+    timeout=setTimeout(()=>{finish(fail('write-unavailable-or-uncertain'));req.destroy();},90000);
+    req.on('error',()=>finish(fail('write-unavailable-or-uncertain')));req.end(body);
+  });
+}
