@@ -2,6 +2,10 @@
 
 Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, standalone loopback live validation passed 2026-12-21; merged by PR #10; production deployment pending. See [runtime and test notes](node-api-runtime.md). Main includes the validated API milestone after PR #10. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
 
+## Transport decision — private HTTP mode
+
+The base WebApp deployment may use an explicitly configured plain HTTP node endpoint on the private management network, restricted by a fixed TCP source IPv4 address and operator-managed firewall. No reverse proxy headers are trusted by the node service. This is network-based access control, not cryptographic authentication: inventory is unencrypted, and trusted peers can read it. The existing mTLS implementation remains available but is not required by the private HTTP deployment. The fixed read-only broker, demand-driven behavior, no-SSH rule and all existing guest/worker safeguards remain unchanged. Browser ingress remains operator-managed. Write endpoints are outside this decision and require separate design and approval. No public listener, certificate provisioning, or automatic firewall changes. The private HTTP installer is staged for standalone live acceptance; do not treat development tests as live validation.
+
 ## Current implementation and transition
 
 - watcher.py: one-shot read-only observation and comparison (CLI source).
