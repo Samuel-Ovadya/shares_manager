@@ -1,5 +1,7 @@
 # Development status and handoff — 2026-12-20
 
+**Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), pending live standalone validation/merge. See [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
+
 **Code baseline:** [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c2065678334e358f62b1e66be9104dd4e0be3ea) on main (merged PR #9). This documentation update is design-only. No new executable, systemd unit, configuration, live probe or deployment performed here. Start a new implementation branch from the updated main, not an older retained branch. [Commit history index](commit-history.md) records the repository's development history. [Architecture](architecture.md) and [node API design](node-api-design.md) are the authoritative target.
 
 ## Feature tracker
@@ -26,7 +28,7 @@ Legend: **Merged** = in baseline main; **Live standalone** = prior administrator
 | Cluster membership/node discovery (watcher.py) | Merged read-only | 133 isolated tests and two standalone live polls; real cluster pending | b64878d5, 4188a26f, 4d834724 |
 | Advisory owner-dependent share readiness (watcher.py) | Merged read-only | 140 isolated tests + standalone live; never guest-start/migration veto | a7b4483b, da74b65e, 9dbbee41 |
 | Local and pure multi-node-shaped aggregation (status_aggregator.py) | Merged read-only | 153 isolated tests + daemon/fresh standalone live, remote inputs only isolated fixtures; fresh base does not invent extended observations | 787bfbbf, 232be706, 1c206567 |
-| HTTPS node API / authenticated remote status collection | Planned, **next** | No deployment, transport implementation, or remote live validation | feature/status-transport identical to baseline |
+| HTTPS node API / authenticated remote status collection | Implemented on feature branch; not merged | 15 isolated new tests incl. loopback mTLS; named socket/systemd and live PVE pending | 3548a3a3 |
 | Demand-driven status service / remove periodic polls after validation | Planned | Requires idle, visibility, failure and migration tests; do not stop legacy service on production yet | [node API design](node-api-design.md) |
 | HA LXC web frontend/backend | Planned | No WebUI, auth/session/CSRF implementation or deployment | [architecture](architecture.md) |
 | Restricted catalog/queue broker and remote credential provisioning | Planned | No network write interface; local root tools only | [operation queue](operation-queue.md), [credential provisioning](credential-provisioning.md) |
@@ -63,8 +65,8 @@ All branches below were compared directly against baseline main on 2026-12-20. N
 ## Resume here — next agent checklist
 
 1. Read architecture.md, node-api-design.md and this tracker first. Verify actual current main head and branch changes since baseline (do not repeat all historical audit work).
-2. Start read-only node API design/implementation against current main; inspect relevant watcher, aggregation, CLI invocation/test contracts and service unit. Do not reuse a stale branch without verifying base. Present the framework/privilege/TLS bootstrap decisions and data-flow before code.
-3. Implement only the agreed read slice; isolated tests + pinned live standalone test with idle no-probes, trusted/untrusted peer, fresh evidence and no pmxcfs writes or guest changes. No SSH. Do not alter queue/cluster write guards. See acceptance in node-api-design.md.
+2. Read the feature/status-transport branch runtime notes and code commit. Inspect only relevant changed files, verify current branch head, and prepare the standalone live API pilot. No merge until review/live validation.
+3. The read-only slice is implemented; 168 isolated tests passed, including 15 new. Next validate the actual systemd Unix socket, host TLS provisioning, no API-triggered idle probes, fresh evidence and no pmxcfs writes or guest changes. No SSH. Do not alter queue/cluster write guards. See node-api-runtime.md.
 4. After validation, migrate periodic observation to demand-based API, preserving CLI and independent worker. Then test real multi-node read-only behavior; design broker/distributed writes separately. UI/backend later uses the same API. Do not block guest startup/migration at any stage.
 5. After each feature, update this tracker with commit(s), files, purpose, exact tests run/results, remaining limitations and next step. Update commit-history.md or link the new PR/commit; do not mark planned work as implemented. Do not repeat full regression suites solely for documentation; choose relevant validation and explicitly state what was not rerun.
 

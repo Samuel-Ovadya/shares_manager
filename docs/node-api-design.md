@@ -1,6 +1,6 @@
 # Node micro API — approved pull-based architecture
 
-Status: design approved 2026-12-20; **not implemented**. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
+Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, pending live standalone validation. See [runtime and test notes](node-api-runtime.md). Main remains the prior code baseline until reviewed merge. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
 
 ## Current implementation and transition
 
@@ -12,7 +12,7 @@ Status: design approved 2026-12-20; **not implemented**. Baseline: main at 1c206
 
 ## Node API v1 (proposed contract)
 
-All requests backend-to-host, authenticated HTTPS. Prefer mutual TLS with a dedicated management trust domain and per-node identities; exact certificate bootstrap/revocation, framework and service privilege design must be reviewed before implementation. Restrict listener to management interfaces/network, do not expose to browser or public internet. Backend validates peer identity against an authorized node/endpoint mapping, not a self-reported JSON node or arbitrary user-supplied URL. Discovery uses verified PVE membership as roster evidence; membership alone does not authorize a node or prove API health. No SSH (including SSH command wrappers), unrestricted PVE token, shell strings or raw argv.
+All requests backend-to-host, authenticated HTTPS. Prefer mutual TLS with a dedicated management trust domain and per-node identities; first implementation selects unprivileged Uvicorn/h11 with separate backend-only client CA, server CA and socket-activated fixed root broker; see runtime notes for rotation and residual constraints. Restrict listener to management interfaces/network, do not expose to browser or public internet. Backend validates peer identity against an authorized node/endpoint mapping, not a self-reported JSON node or arbitrary user-supplied URL. Discovery uses verified PVE membership as roster evidence; membership alone does not authorize a node or prove API health. No SSH (including SSH command wrappers), unrestricted PVE token, shell strings or raw argv.
 
 | Method / route (proposed) | Behavior |
 |---|---|
@@ -23,7 +23,7 @@ All requests backend-to-host, authenticated HTTPS. Prefer mutual TLS with a dedi
 | GET /api/v1/status/attachments | Attachment view; owner-local evidence only |
 | GET /api/v1/status/extended | Explicit connectivity probe; VM probes separate explicit authorization/opt-in, default off |
 
-Implement health, node, base status first; filtered views may be derived by backend rather than separate endpoints if that reduces code. Do not add write endpoints to the initial slice. The read API has no catalog/queue/guest/service mutation, credential exposure or automatic reconciliation. Use versioned bounded JSON; include authenticated local node, mode, actual observed_at and request receipt time at backend, catalog/attachment fingerprints, membership, resource findings, warnings and probe errors. Return typed errors (401/403 auth, 429 busy, 503 unavailable, 504 deadline as appropriate), not raw CLI stderr. Unknown/partial data is not absence. Reject mismatched source identity/schema, cross-node evidence, unsafe/oversized payload, stale/mismatched revisions. GET operations may be coalesced while in flight; never return cached values as fresh. Preserve timestamps. Base and extended evidence age separately.
+Implemented first slice: health, node/cluster, base and explicit extended connectivity; no VM probe or write endpoints. filtered views may be derived by backend rather than separate endpoints if that reduces code. Do not add write endpoints to the initial slice. The read API has no catalog/queue/guest/service mutation, credential exposure or automatic reconciliation. Use versioned bounded JSON; include authenticated local node, mode, actual observed_at and request receipt time at backend, catalog/attachment fingerprints, membership, resource findings, warnings and probe errors. Return typed errors (401/403 auth, 429 busy, 503 unavailable, 504 deadline as appropriate), not raw CLI stderr. Unknown/partial data is not absence. Reject mismatched source identity/schema, cross-node evidence, unsafe/oversized payload, stale/mismatched revisions. GET operations may be coalesced while in flight; never return cached values as fresh. Preserve timestamps. Base and extended evidence age separately.
 
 ## Refresh lifecycle and failure behavior
 

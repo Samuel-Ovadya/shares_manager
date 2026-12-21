@@ -168,3 +168,10 @@ This is a searchable historical index retrieved from GitHub commit search for th
 | [600650e1](https://github.com/Samuel-Ovadya/shares_manager/commit/600650e16f06031478edad5c2ef81fd5bced5508) | Document aggregation contract and transport boundary |
 | [232be706](https://github.com/Samuel-Ovadya/shares_manager/commit/232be706fb970fcce6f412c4ce104265659e894d) | Record standalone live aggregation validation |
 | [1c206567](https://github.com/Samuel-Ovadya/shares_manager/commit/1c2065678334e358f62b1e66be9104dd4e0be3ea) | Merge pull request #9 from Samuel-Ovadya/feature/status-aggregation |
+
+## Subsequent feature branch work
+
+| Commit | Purpose / changes |
+|---|---|
+| [6fb100c](https://github.com/Samuel-Ovadya/shares_manager/commit/6fb100c9baecd7b9dd079ef223eec5b1d1ba76a8) | Documentation-only approved pull-based design and handoff |
+| [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969) | Read-only node micro API; unprivileged HTTPS, client-auth TLS, fixed root Unix broker, systemd units, isolated tests; no existing runtime files modified. Pending live PVE test. |
