@@ -1,6 +1,6 @@
 # Node micro API — approved pull-based architecture
 
-Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, pending live standalone validation. See [runtime and test notes](node-api-runtime.md). Main remains the prior code baseline until reviewed merge. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
+Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, standalone loopback live validation passed 2026-12-21; production deployment/merge pending. See [runtime and test notes](node-api-runtime.md). Main remains the prior code baseline until reviewed merge. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
 
 ## Current implementation and transition
 
@@ -41,7 +41,7 @@ Backend authenticates operator and checks resource/node RBAC and CSRF/session co
 ## Implementation sequence and acceptance
 
 1. Review existing CLI observer/aggregation and service units against this contract, choose minimal maintained HTTP/TLS implementation and privilege boundary. Implement read-only API using existing observation functions, isolated mocked fixtures, identity/authorization, timeout, malformed/oversized responses and zero-mutation tests. No SSH.
-2. Adapt backend-side trusted aggregation to demand-based freshness, bounded fanout and independent extended/guest fields. First live standalone API test: health no probe, single fresh status matching CLI, idle no probes/no pmxcfs writes, denial for untrusted peer, errors and timeouts; verify existing mounts and guest configuration unchanged.
+2. Adapt backend-side trusted aggregation to demand-based freshness, bounded fanout and independent extended/guest fields. First live standalone API test passed the idle/health/authentication/actual observation/workload preservation checks; live fault/concurrency cases remain pending. Acceptance scope: health no probe, single fresh status matching CLI, idle no probes/no pmxcfs writes, denial for untrusted peer, errors and timeouts; verify existing mounts and guest configuration unchanged.
 3. Replace scheduled watcher service only after validating on-demand path and rollback, retaining one-shot CLI and operation worker; no stop/restart of share or guest services. Demonstrate idle WebUI closed = zero scheduled observations, visible refresh = only demand-driven probes. Keep prior unit documented as legacy, uninstall/disable only with explicit deployment approval.
 4. When a real cluster is available, verify roster, authenticated peer binding, partial outage, owner change, per-node data, no writes and no SSH. Then design restricted write broker, distributed queue coordination/credential transport with separate acceptance. Build UI/backend against read contract and add writes only after safety gates are met.
 

@@ -175,3 +175,7 @@ This is a searchable historical index retrieved from GitHub commit search for th
 |---|---|
 | [6fb100c](https://github.com/Samuel-Ovadya/shares_manager/commit/6fb100c9baecd7b9dd079ef223eec5b1d1ba76a8) | Documentation-only approved pull-based design and handoff |
 | [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969) | Read-only node micro API; unprivileged HTTPS, client-auth TLS, fixed root Unix broker, systemd units, isolated tests; no existing runtime files modified. Pending live PVE test. |
+
+| [6453feb](https://github.com/Samuel-Ovadya/shares_manager/commit/6453febb363491d05960cc4b6fdf36c8cabfcdd9) | API runtime and validation handoff documentation |
+| [3008699](https://github.com/Samuel-Ovadya/shares_manager/commit/3008699c104590616850ade4e2e449894cda2fbf) | Pinned standalone live-validation pilot delivered with implementation |
+| [96c7a03](https://github.com/Samuel-Ovadya/shares_manager/commit/96c7a03db34114e17eb48b7f52f3f09eefe2a1f9) | Isolate verified API observer from earlier installed watcher. Administrator-reported standalone live pilot passed 2026-12-21. |

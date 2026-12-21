@@ -1,6 +1,6 @@
 # Read-only node API — first implementation (2026-12-21)
 
-Code commit: [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969). Branch: feature/status-transport. Based on main `6fb100c9`. Not yet deployed or live validated on Proxmox. Existing watcher service, queue worker, CLI, guest and cluster write behavior are unchanged.
+Code commit: [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969). Branch: feature/status-transport. Based on main `6fb100c9`. Standalone loopback pilot passed on 2026-12-21; production deployment and multi-node validation remain pending. Existing watcher service, queue worker, CLI, guest and cluster write behavior are unchanged.
 
 ## Runtime boundary
 
@@ -54,11 +54,11 @@ Use a reviewed checkout of this exact code commit plus matching baseline watcher
 4. Root-owned /etc/pveshare-api/api.conf must explicitly specify PVESHARE_API_BIND=<management IP>, PVESHARE_API_NODE=<exact PVE node name>, PVESHARE_API_PORT=9443 (no wildcard bind). Limit firewall to WebApp backend source(s) before listener starts; never expose to WAN. Health reflects configured node; node/status verify live node identity.
 5. Install dependency only after review; reload systemd and verify unit syntax. Start API for pilot (not enable at boot yet). API requires local socket; no guest service dependence. On rollback stop API and socket only, leaving CLI, periodic watcher, worker and mounts unchanged.
 
-### Runnable live acceptance (provided with implementation; not performed)
+### Runnable live acceptance (standalone pilot passed)
 
 Run the pinned [live-node-api.sh](../v2/live-node-api.sh) on standalone PVE as interactive root. It is a **disposable loopback pilot**, not a production deployment: checks installed baseline SHA-256 and distro package availability, recognizes either the exact earlier standalone watcher or the current watcher hash, downloads and verifies ten implementation/observer files from code commit 3548a3a3, stages all imports in /opt/pveshare-api-pilot rather than modifying the installed watcher, provisions throwaway separate TLS CAs and dedicated user, starts only the new API/socket, tests 35 seconds idle and health with zero broker activations, denies untrusted TLS and local UID, exercises actual socket-activated node/base/extended observation, compares mount IDs, native guest configurations, pmxcfs manager files and existing watcher/worker invocation identities, and cleans pilot files/credentials/account on exit. Retains root-only evidence, never stops existing watcher/worker. Refuses an existing API installation/staging directory, non-standalone mode, unknown installed watcher checksum, incompatible remaining baseline or queued/running operations. The only pilot-specific unit edit is the module directory; snapshots use the same pinned observer as the broker. Existing watcher file and service are preserved. Requires at least one existing matching mount and no concurrent administration. Review dependencies separately; no apt installation is automated. Live concurrency and injected failure tests remain additional coverage.
 
-Script SHA-256: `3cb8d8c52b62b5c85e67c0f5d10f0fd1c64887580210ef9b0bcb093d5e5f1623`. Bash syntax check and disposable OpenSSL CA generation passed in development; first live run reached baseline checks and stopped safely because the deployed watcher was an earlier known revision (b1edae4a). The revised staging pilot passes syntax validation but has not yet run on Proxmox.
+Script SHA-256: `3cb8d8c52b62b5c85e67c0f5d10f0fd1c64887580210ef9b0bcb093d5e5f1623`. Bash syntax check and disposable OpenSSL CA generation passed in development; first live run reached baseline checks and stopped safely because the deployed watcher was an earlier known revision (b1edae4a). The revised staging pilot passed on the standalone node on 2026-12-21.
 
 Manual acceptance checklist (including further cases):
 
@@ -77,4 +77,18 @@ python3 -B -m unittest -v test_node_api test_watcher test_status_aggregator test
 systemd-analyze verify systemd/pveshare-api.service systemd/pveshare-api-broker.socket systemd/pveshare-api-broker@.service
 ```
 
-168 isolated tests passed (15 new, 153 existing). Actual loopback Uvicorn mTLS tested valid client, no client, foreign client CA, wrong server CA. On-demand API routes, idle health, method/query rejection, concurrency, deadline/size limits, broker fixed commands and peer UID checked. Workspace forbids creating named Unix sockets, so client stream tests use mocks and broker tests use a real socketpair; actual named socket/systemd activation requires PVE live testing. Unit static verifier exit 0. Original local Python modules/tests were matched against GitHub baseline blob hashes. No deployment, guest changes, actual Proxmox or cluster test performed.
+168 isolated tests passed (15 new, 153 existing). Actual loopback Uvicorn mTLS tested valid client, no client, foreign client CA, wrong server CA. On-demand API routes, idle health, method/query rejection, concurrency, deadline/size limits, broker fixed commands and peer UID checked. Workspace forbids creating named Unix sockets, so client stream tests use mocks and broker tests use a real socketpair; actual named socket/systemd activation was subsequently confirmed by the standalone live pilot. Unit static verifier exit 0. Original local Python modules/tests were matched against GitHub baseline blob hashes. No deployment, guest changes or actual Proxmox test were performed during isolated testing. Subsequent administrator-reported live result below. No cluster test performed.
+
+## Standalone live validation — 2026-12-21 (PASS)
+
+Administrator-provided terminal output on standalone PVE, script commit [96c7a03](https://github.com/Samuel-Ovadya/shares_manager/commit/96c7a03db34114e17eb48b7f52f3f09eefe2a1f9). Target distro Uvicorn 0.32.0-3 (runtime 0.32.0) and h11 0.14.0-1.1 (runtime 0.14.0; Debian backport fixes CVE-2025-43859). All pinned code/module/unit checksums passed; earlier installed watcher retained.
+
+- Actual systemd API ran under the unprivileged account; socket permissions correct.
+- 35 seconds idle plus health requests resulted in zero API broker activations. Legacy periodic watcher remained running independently.
+- Missing/foreign client certificate, wrong server CA/SAN, and unrelated local UID denied without observation.
+- Mutation, VM probe and unknown routes denied without observation.
+- Real socket-activated membership, base and extended CLI observations passed and matched direct observation evidence.
+- Existing watcher file, mount IDs, guest configs, pmxcfs files, services and direct observations unchanged.
+- Disposable API stopped and removed; existing services untouched.
+
+Evidence retained on the host; not independently inspected. Static systemd verification printed an unrelated pre-existing dnsmasq service configuration warning; the pilot continued successfully. User explicitly prohibits touching dnsmasq; no change, restart or remediation performed or authorized. This is standalone loopback acceptance, not production exposure, certificate lifecycle, real multi-node, backend integration or live fault/concurrency validation. Existing periodic observer remains active; migrate only after explicit design/approval.
