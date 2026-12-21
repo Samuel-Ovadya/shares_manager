@@ -1,6 +1,7 @@
 // Read-only backend transport. No network listener, timers, credentials in results,
 // or endpoint selection from browser input. Native Node.js HTTPS, no dependencies.
 import https from 'node:https';
+import http from 'node:http';
 import {isIP} from 'node:net';
 
 const NODE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -85,15 +86,16 @@ export function validateResponse(data,node,kind,now=Date.now()) {
   return data;
 }
 
-export function requestNode(endpoint, kind, tls, {timeoutMs=85000,maxResponse=MAX_RESPONSE}={}) {
+function transportRequest(endpoint, kind, tls, transport, {timeoutMs=85000,maxResponse=MAX_RESPONSE}={}) {
   requireValue(Object.hasOwn(ROUTES,kind),'invalid-route');
-  requireValue(tls?.ca && tls?.cert && tls?.key,'missing-tls');
+  const secure=transport==='https';
+  if(secure) requireValue(tls?.ca && tls?.cert && tls?.key,'missing-tls');
   return new Promise((resolve,reject)=>{
     let done=false, timer;
     const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolve(value);};
-    const req=https.request({
+    const req=(secure?https:http).request({
       hostname:endpoint.host, port:endpoint.port,path:ROUTES[kind],method:'GET',
-      ca:tls.ca,cert:tls.cert,key:tls.key,rejectUnauthorized:true,minVersion:'TLSv1.2',
+      ...(secure?{ca:tls.ca,cert:tls.cert,key:tls.key,rejectUnauthorized:true,minVersion:'TLSv1.2'}:{}),
       agent:false,headers:{Accept:'application/json',Connection:'close'},maxHeaderSize:8192,
     },res=>{
       if(res.statusCode!==200) {
@@ -119,6 +121,12 @@ export function requestNode(endpoint, kind, tls, {timeoutMs=85000,maxResponse=MA
     req.on('error',()=>finish(bad('transport-rejected')));
     req.end();
   });
+}
+
+export function requestNode(endpoint,kind,tls,options) { return transportRequest(endpoint,kind,tls,'https',options); }
+export function requestNodeHttp(endpoint,kind,options) {
+  requireValue(isIP(endpoint.host)===4,'http-requires-ipv4');
+  return transportRequest(endpoint,kind,null,'http',options);
 }
 
 function sameRoster(a,b) {
