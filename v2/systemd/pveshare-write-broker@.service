@@ -1,0 +1,17 @@
+[Unit]
+Description=PVE Share Manager standalone guarded catalog/queue write broker
+After=pve-cluster.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -E -s -B /opt/pveshare-api/web_write_broker.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+UMask=0077
+RuntimeMaxSec=80
+TimeoutStopSec=5
+KillMode=control-group
