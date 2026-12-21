@@ -1,0 +1,28 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createApp} from './server.mjs';
+import {loadWriter} from './write-client.mjs';
+test('explicit origin gate and configured-node write forwarding',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'pveshare-write-'));let api,app,calls=0;
+  const listen=s=>new Promise((r,j)=>{s.once('error',j);s.listen(0,'127.0.0.1',r);});
+  const stop=s=>s?new Promise(r=>{s.closeAllConnections();s.close(r);}):Promise.resolve();
+  try{
+    api=http.createServer((req,res)=>{calls++;assert.equal(req.url,'/api/v1/write');assert.equal(req.method,'POST');
+      req.resume();req.on('end',()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end('{"ok":true}');});});
+    await listen(api);
+    const origin='https://admin.example.test';
+    writeFileSync(join(dir,'nodes.json'),JSON.stringify({transport:'http',enable_writes:true,write_origin:origin,anchor:'a',nodes:[{node:'a',host:'127.0.0.1',port:api.address().port}]}));
+    app=createApp({writer:loadWriter(dir)});await listen(app);
+    const url='http://127.0.0.1:'+app.address().port+'/api/v1/ops';
+    const send=(message,orig)=>fetch(url,{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json',Origin:orig},body:JSON.stringify(message)});
+    assert.equal((await send({command:'catalog',node:'a'},'https://wrong.test')).status,403);
+    assert.equal((await send({command:'catalog',node:'b'},origin)).status,400);
+    assert.equal((await send({command:'exec',node:'a'},origin)).status,400);
+    assert.equal(calls,0);
+    assert.equal((await send({command:'catalog',node:'a'},origin)).status,200);assert.equal(calls,1);
+  }finally{await stop(app);await stop(api);rmSync(dir,{recursive:true,force:true});}
+});
