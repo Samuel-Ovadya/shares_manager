@@ -297,7 +297,12 @@ function liveSwitch(wrap,caption,observed,enabled,fn){
   return button;
 }
 function small(wrap,message){const p=document.createElement('small');p.textContent=message;wrap.append(p);}
-function statusOkay(rec){if(!rec||rec.state.status!=='succeeded')throw Error('Operation did not succeed; inspect state');return rec;}
+function statusOkay(rec){
+  if(!rec||rec.state.status!=='succeeded')throw Error(
+    (rec?.request?.operation_type??'Operation')+' '+(rec?.state?.status??'not confirmed')+
+    (rec?.state?.result_code?' · '+rec.state.result_code:''));
+  return rec;
+}
 async function executeAction(base,command,action){
   return statusOkay(await approved(base.node,await operation({...base,command,action}),false));
 }
@@ -497,6 +502,22 @@ el('attachment-edit-form').addEventListener('submit',async e=>{e.preventDefault(
   });
   promptAttachmentCredentials(credentials);
 });
+async function ensureAttachmentMount(n,a){
+  // Only invoked by an explicit Attach click, never a polling/repair path.
+  const share=n.shares?.find(s=>s.id===a.share_id);
+  if(!n.current||a.owner_node!==n.node||!share||share.assignment!=='assigned'||
+     share.registration!=='present'||share.identity_matches!==true||
+     !Number.isInteger(share.desired_revision))throw Error('Required share registration is not verified on '+n.node);
+  if(share.mount_state==='matching')return false;
+  if(share.mount_state!=='absent')throw Error('Required share mount state is not verified; refresh and inspect');
+  if(share.mount_policy==='manual')throw Error('Required share uses Manual policy; mount it first in Shares');
+  if(!['on-demand','always'].includes(share.mount_policy))throw Error('Required share mount policy is not verified');
+  set('write-result','Mounting '+(share.name??share.id)+' on '+n.node+' before attachment…');
+  // The share revision binds the existing guarded mount request to its current
+  // policy and assignment. Wait for success before changing attachment intent.
+  await executeAction({node:n.node,share_id:share.id,expected_revision:share.desired_revision},'prepare-action','share-mount');
+  return true;
+}
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
@@ -522,10 +543,17 @@ function attachmentActions(n,a,mode){
     return {...base,expected_revision:r.attachment.revision};
   };
   liveSwitch(wrap,'Attach',verified&&typeof a.configured==='boolean'?a.configured:null,effects&&verified&&(permitted||a.configured===true),async enabled=>{
-    if(!window.confirm((enabled?'Attach':'Detach')+' share for '+a.type+' '+a.vmid+'? Guest must be stopped.'))return;
-    const next=await policy(enabled,enabled&&a.startup_enabled===true);
-    if(!enabled&&a.service_enabled===true)await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
-    await executeAction(next,'prepare-attachment-action',enabled?'attachment-attach':'attachment-detach');
+    if(!window.confirm((enabled?'Attach':'Detach')+' share for '+a.type+' '+a.vmid+'? Guest must be stopped.'+
+       (enabled?' If the required share is unmounted and uses Auto/Always, it will be mounted first.':'')))return;
+    const mountedFirst=enabled?await ensureAttachmentMount(n,a):false;
+    try{
+      const next=await policy(enabled,enabled&&a.startup_enabled===true);
+      if(!enabled&&a.service_enabled===true)await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
+      await executeAction(next,'prepare-attachment-action',enabled?'attachment-attach':'attachment-detach');
+    }catch(e){
+      if(mountedFirst)throw Error('Required share mounted; attachment not confirmed: '+e.message);
+      throw e;
+    }
   });
   liveSwitch(wrap,'Startup',verified&&typeof a.service_enabled==='boolean'?a.service_enabled:null,
     effects&&verified&&(a.service_enabled===true||permitted&&a.configured===true),async enabled=>{
