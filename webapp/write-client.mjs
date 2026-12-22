@@ -7,7 +7,7 @@ import {isIP} from 'node:net';
 import {validateConfig} from './node-client.mjs';
 
 const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
-const COMMANDS=new Set(['catalog','create-share','set-policy','prepare-action','prepare-preview',
+const COMMANDS=new Set(['catalog','attachment-catalog','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
 export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
@@ -20,7 +20,7 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   if(!['http:','https:'].includes(origin.protocol)||origin.origin!==config.write_origin)throw fail('invalid-write-origin');
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
-  return {origin:origin.origin,request(message){
+  return {origin:origin.origin,clusterCatalog:config.enable_cluster_catalog===true,request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
     const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
