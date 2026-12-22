@@ -29,6 +29,7 @@ function attachmentRows(e){
       ownership:str(view?(view.owner_node===e.node?'local':view.owner_node?'remote':'unknown'):a?.ownership,64),
       guest_path:str(def?.guest_path??a?.guest_path), configured:bool(a?.configured),runtime:str(a?.runtime,64),
       service_enabled:bool(a?.service_enabled), desired_revision:num(def?.revision),
+      allowed_nodes:Array.isArray(def?.allowed_nodes)?def.allowed_nodes.filter(n=>str(n,63)!==null):null,
       desired_attached:bool(def?.desired_attached),startup_enabled:bool(def?.startup_enabled),
       registration:str(view?.registration,64),share_assignment:str(view?.share_assignment,64),
       findings:findings([...(r?.findings??[]),...(view?.findings??[])])};

@@ -68,6 +68,7 @@ def inspect_unit(record, row, read=units.read_unit, show=units.show_unit,
 
 
 def dependency(record, share, node, obs, row, cli, inspect_share=units.inspect_unit, *, mode="standalone"):
+    need(am.allowed_on(record,node),"guest-owner-not-allowed")
     need(record["desired_attached"] and record["startup_enabled"]
          and row["configured"], "attachment-startup-not-desired-or-configured")
     host = share_apply.checked_row(share, node, watcher.observe, obs, mode=mode)

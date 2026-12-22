@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
-let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null;
+let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
 function boolean(v,yes,no){return v===true?pill(yes,'good'):v===false?pill(no,'neutral'):pill('Unknown','neutral');}
@@ -65,7 +65,7 @@ function render(data){
   const shares=current.flatMap(n=>(n.shares??[]).filter(s=>s.registration==='present'));
   const attachments=current.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership==='local'));
   if(writeEnabled)renderCreateNodes(data);
-  if(writeEnabled)refreshAttachmentOptions(data);
+  if(writeEnabled){refreshAttachmentOptions(data);if(guestInventory===null&&!guestLoading)loadGuests();}
   set('mode',data.mode?data.mode+' · '+(data.kind==='extended'?'connectivity observation':'base observation'):'Membership unknown');
   set('node-count',known?data.current_node_count+' / '+data.expected_node_count:'—');
   set('node-detail',known?'Verified roster':'Membership unverified');
@@ -80,7 +80,7 @@ function render(data){
   const shareNodes=nodes.filter(n=>!el('share-node-filter').value||n.node===el('share-node-filter').value);
   const attachmentNodes=nodes.filter(n=>!el('attachment-node-filter').value||n.node===el('attachment-node-filter').value);
   rows('share-rows',shareNodes.flatMap(n=>(n.shares??[]).map(s=>[s.name??s.id,n.node,s.mount_point,state(s.mount_state,n.current),n.current?boolean(s.service_enabled,'Enabled','Disabled'):pill('Unverified','warn'),n.current?boolean(s.nas_reachable,'Reachable','Unreachable'):pill('Unverified','warn'),...(writeEnabled?[shareActions(n,s,data.mode)]:[])])),writeEnabled?7:6,'No reported shares; absence is not established for unavailable nodes.');
-  rows('attachment-rows',attachmentNodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[(a.type??'Guest')+' '+label(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?boolean(a.configured,'Yes','No'):pill('Unverified','warn'),state(a.runtime,n.current),n.current?boolean(a.desired_attached,'Attached','Detached'):pill('Unverified','warn'),n.current?label(a.service_enabled===null?'Unknown':a.service_enabled?'Enabled':'Disabled')+' / desired '+label(a.startup_enabled===null?'Unknown':a.startup_enabled?'Enabled':'Disabled'):'Unverified',...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?9:8,'No reported owner-local attachments.');
+  rows('attachment-rows',attachmentNodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[guestLabel(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?boolean(a.configured,'Yes','No'):pill('Unverified','warn'),state(a.runtime,n.current),n.current?boolean(a.desired_attached,'Attached','Detached'):pill('Unverified','warn'),n.current?label(a.service_enabled===null?'Unknown':a.service_enabled?'Enabled':'Disabled')+' / desired '+label(a.startup_enabled===null?'Unknown':a.startup_enabled?'Enabled':'Disabled'):'Unverified',...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?9:8,'No reported owner-local attachments.');
   set('notice',complete?'Current node inventory.': 'Partial or unverified inventory. Missing evidence is not absence.');
   el('notice').className='notice '+(complete?'ok':'warn');
 }
@@ -103,7 +103,7 @@ async function refresh(extended=false){
     el('notice').className='notice warn';
   }finally{pending=false;el('refresh').disabled=false;el('extended').disabled=!configured;if(refreshAgain){refreshAgain=false;refresh(false);}else schedule();}
 }
-el('refresh').addEventListener('click',()=>refresh(false));
+el('refresh').addEventListener('click',()=>{refresh(false);if(writeEnabled)loadGuests();});
 el('extended').addEventListener('click',()=>refresh(true));
 for(const id of ['share-node-filter','attachment-node-filter'])el(id).addEventListener('change',()=>{if(last)render(last);});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);timer=null;}else if(configured)refresh(false);});
@@ -137,7 +137,7 @@ async function writeFlow(fn){
   if(writeBusy)return;writeBusy=true;
   document.querySelectorAll('#create-share button,#create-attachment button,.share-actions button,.share-actions select').forEach(b=>b.disabled=true);
   try{await fn();}catch(e){set('write-result',e.message+' — refresh and inspect before retrying.');}
-  finally{writeBusy=false;if(!document.hidden)refresh(false);}
+  finally{writeBusy=false;if(!document.hidden){refresh(false);if(guestInventory!==null)loadGuests();}}
 }
 function showCredentialDialog(n,s,update=false,nodes=null){
   if(writeBusy||el('credential-dialog').open)return;
@@ -368,14 +368,74 @@ function options(select,items){
   for(const [id,name] of items){const o=document.createElement('option');o.value=id;o.textContent=name;select.append(o);}
   if([...select.options].some(o=>o.value===old))select.value=old;
 }
-function refreshAttachmentOptions(data){
-  const current=(data.nodes??[]).filter(n=>n.current&&(data.mode==='standalone'||(data.mode==='clustered'&&clusterCatalog)));
-  options(el('attach-node'),current.map(n=>[n.node,n.node]));
-  const node=current.find(n=>n.node===el('attach-node').value);
-  options(el('attach-share'),(node?.shares??[]).filter(s=>s.assignment==='assigned'&&Number.isInteger(s.desired_revision)).map(s=>[s.id,s.name??s.id]));
-  el('create-attachment').querySelector('button').disabled=writeBusy||!el('attach-share').options.length;
+function guestLabel(vmid){
+  const g=guestInventory?.find(g=>g.vmid===String(vmid));
+  return g?.name?g.name+' ('+vmid+')':String(vmid??'Unknown');
 }
-el('attach-node').addEventListener('change',()=>{if(last)refreshAttachmentOptions(last);});
+function shareCovers(share,nodes){
+  return !!share&&[...nodes].every(n=>share.distribution==='all-eligible-nodes'||Object.hasOwn(share.nodes??{},n));
+}
+async function loadGuests(){
+  const route=routeNode(last,new Set());
+  if(!route||guestLoading)return;
+  guestLoading=true;el('refresh-guests').disabled=true;
+  try{
+    const [guests,catalog]=await Promise.all([
+      operation({command:'guest-catalog',node:route.node}),
+      operation({command:'catalog',node:route.node})]);
+    const before=guestInventory?.find(g=>g.vmid===el('attach-vmid').value);
+    guestInventory=guests.guests;guestShares=catalog.shares;
+    options(el('attach-vmid'),[['','Select a guest'],...guestInventory.map(g=>[g.vmid,(g.name||'Guest')+' ('+g.vmid+') · '+g.node])]);
+    const after=guestInventory.find(g=>g.vmid===el('attach-vmid').value);
+    if(after?.node!==before?.node)attachSelected=after?new Set([...(attachSelected??[]),after.node]):null;
+    refreshAttachmentOptions(last);
+  }catch(e){guestInventory=[];guestShares=[];refreshAttachmentOptions(last);set('attach-note','Guest inventory unavailable. Refresh guests to retry.');}
+  finally{guestLoading=false;el('refresh-guests').disabled=false;}
+}
+el('refresh-guests').addEventListener('click',()=>loadGuests());
+el('attach-vmid').addEventListener('change',()=>{
+  const guest=guestInventory?.find(g=>g.vmid===el('attach-vmid').value);
+  attachSelected=guest?new Set([guest.node]):null;
+  refreshAttachmentOptions(last);
+});
+function refreshAttachmentOptions(data){
+  const members=memberNodes(data),guest=guestInventory?.find(g=>g.vmid===el('attach-vmid').value);
+  if(guest&&!attachSelected)attachSelected=new Set([guest.node]);
+  const selected=attachSelected??new Set();
+  const sync=()=>{
+    const owner=members.find(n=>n.node===guest?.node&&n.current);
+    const shares=guest?guestShares.filter(s=>shareCovers(s,selected)):[];
+    options(el('attach-share'),shares.map(s=>[s.id,s.name??s.id]));
+    el('create-attachment').querySelector('button').disabled=writeBusy||!owner||!validSelection(data,selected)||!shares.length;
+    set('attach-note',!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Assign a share to every selected node first.':'Share must be provisioned on each allowed node.');
+  };
+  nodeChecklist(el('attach-nodes'),guest?members:[],selected,sync,new Set(guest?[guest.node]:[]));
+  sync();
+}
+async function showAttachmentEdit(n,a){
+  if(writeBusy)return;
+  const target={node:n.node,attachment_id:a.id,expected_revision:a.desired_revision};
+  attachmentEditTarget=null;
+  const result=await operation({command:'catalog',node:n.node});
+  const share=result.shares.find(s=>s.id===a.share_id);
+  const selected=new Set(a.allowed_nodes??[n.node]);selected.add(n.node);
+  const sync=()=>{
+    el('attachment-edit-save').disabled=!validSelection(last,selected)||!shareCovers(share,selected);
+    set('attachment-edit-note',shareCovers(share,selected)?'Current owner is required. Other allowed nodes need local SMB credentials.':'Assign the share to every selected node before saving.');
+  };
+  attachmentEditTarget={target,selected};
+  set('attachment-edit-target',guestLabel(a.vmid)+' · '+n.node);
+  nodeChecklist(el('attachment-edit-nodes'),memberNodes(last),selected,sync,new Set([n.node]));
+  sync();el('attachment-edit-dialog').showModal();
+}
+el('attachment-edit-cancel').addEventListener('click',()=>el('attachment-edit-dialog').close());
+el('attachment-edit-form').addEventListener('submit',e=>{e.preventDefault();const edit=attachmentEditTarget;
+  if(!edit||el('attachment-edit-save').disabled)return;
+  return writeFlow(async()=>{
+    await operation({...edit.target,command:'set-attachment-nodes',nodes:[...edit.selected]});
+    el('attachment-edit-dialog').close();set('write-result','Allowed attachment nodes updated.');
+  });
+});
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
@@ -384,9 +444,14 @@ function attachmentActions(n,a,mode){
   const effects=mode==='standalone'||clusterEffects;
   const base={node:n.node,attachment_id:a.id,expected_revision:a.desired_revision};
   const verified=a.registration==='present';
+  const permitted=a.allowed_nodes===null||a.allowed_nodes===undefined||a.allowed_nodes.includes(n.node);
+  const edit=document.createElement('button');edit.className='secondary';edit.textContent='Edit nodes';edit.disabled=writeBusy;
+  edit.addEventListener('click',()=>showAttachmentEdit(n,a).catch(e=>set('write-result',e.message)));wrap.append(edit);
+  small(wrap,'Allowed: '+(a.allowed_nodes?.join(', ')??'legacy placement'));
+  if(!permitted)small(wrap,'Owner outside allowed nodes');
   if(!verified){
     small(wrap,a.registration==='not-observed'?'Automatic registration pending':'Registration unverified');
-    if(effects&&a.registration==='not-observed'){
+    if(effects&&permitted&&a.registration==='not-observed'){
       const b=document.createElement('button');b.className='secondary';b.textContent='Inspect registration';b.disabled=writeBusy;
       b.addEventListener('click',()=>writeFlow(()=>inspectRegistration(base,'prepare-attachment-action','attachment-register')));wrap.append(b);
     }
@@ -395,14 +460,14 @@ function attachmentActions(n,a,mode){
     const r=await operation({...base,command:'set-attachment-policy',desired_attached,startup_enabled});
     return {...base,expected_revision:r.attachment.revision};
   };
-  liveSwitch(wrap,'Attach',verified&&typeof a.configured==='boolean'?a.configured:null,effects&&verified,async enabled=>{
+  liveSwitch(wrap,'Attach',verified&&typeof a.configured==='boolean'?a.configured:null,effects&&verified&&(permitted||a.configured===true),async enabled=>{
     if(!window.confirm((enabled?'Attach':'Detach')+' share for '+a.type+' '+a.vmid+'? Guest must be stopped.'))return;
     const next=await policy(enabled,enabled&&a.startup_enabled===true);
     if(!enabled&&a.service_enabled===true)await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
     await executeAction(next,'prepare-attachment-action',enabled?'attachment-attach':'attachment-detach');
   });
   liveSwitch(wrap,'Startup',verified&&typeof a.service_enabled==='boolean'?a.service_enabled:null,
-    effects&&verified&&(a.configured===true||a.service_enabled===true),async enabled=>{
+    effects&&verified&&(a.service_enabled===true||permitted&&a.configured===true),async enabled=>{
       if(!window.confirm((enabled?'Enable':'Disable')+' attachment startup?'))return;
       const next=await policy(enabled||a.desired_attached===true,enabled);
       await executeAction(next,'prepare-attachment-action',enabled?'attachment-enable-startup':'attachment-disable-startup');
@@ -418,12 +483,20 @@ function attachmentActions(n,a,mode){
   return wrap;
 }
 el('create-attachment').addEventListener('submit',e=>{e.preventDefault();writeFlow(async()=>{
-  if(!window.confirm('Create attachment definition? Registration is automatic; the guest device is not attached until requested.'))return;
+  const vmid=el('attach-vmid').value,share_id=el('attach-share').value;
+  const selected=new Set(attachSelected??[]),data=last;
+  const route=routeNode(data,selected);
+  if(!route||!selected.size)throw Error('Select a current guest node');
+  const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
+  const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
+  if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
+  if(!shareCovers(guestShares.find(s=>s.id===share_id),selected))throw Error('Share not assigned to every allowed node');
+  if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Registration is automatic; the guest device is not attached until requested.'))return;
   const attachment_id=[...crypto.getRandomValues(new Uint8Array(16))].map(v=>v.toString(16).padStart(2,'0')).join('');
-  const r=await operation({command:'create-attachment',node:el('attach-node').value,share_id:el('attach-share').value,attachment_id,
-    guest_type:el('attach-type').value,vmid:el('attach-vmid').value,subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
-  set('write-result','Attachment definition created: '+r.attachment.id);
-  el('attach-vmid').value='';el('attach-subdir').value='';el('attach-path').value='';
+  const r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
+    vmid,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
+  set('write-result','Attachment definition created: '+r.attachment.id+' · guest '+vmid+' on '+guest.node);
+  el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
 });});
 el('create-share').addEventListener('submit',async e=>{
   e.preventDefault();

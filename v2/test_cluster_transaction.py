@@ -141,6 +141,21 @@ class NativeTransactionTests(unittest.TestCase):
                       expected_revision=2,legacy_fingerprint="0"*64)
         self.assertEqual(am.list_definitions(self.attachment_dir)[0]["revision"],2)
 
+    def test_migration_mount_owner_and_placement_rechecked(self):
+        self.call("publish-share",candidate=self.record,expected_revision=0)
+        item={**self.attachment,"desired_attached":True,"allowed_nodes":sorted(self.scope.members)}
+        self.call("publish-attachment",candidate=item,expected_revision=0,legacy_fingerprint=self.legacy)
+        req=q.prepare_migration_mount([self.record],[item],NODE,item["id"])
+        self.call("queue-enqueue-effect",request=req,approval_digest=q.digest(req))
+        claim=self.call("queue-claim-effect",operation_id=req["operation_id"],revision=1,
+                        worker_id="1"*32,boot_id="2"*32)["operation"]["state"]["claim"]
+        self.assertTrue(self.call("queue-check-effect",operation_id=req["operation_id"],claim=claim,request=req)["approved"])
+        self.owners["112"]=("pve02","lxc")
+        with self.assertRaises(cm.ConfigError):
+            self.call("queue-check-effect",operation_id=req["operation_id"],claim=claim,request=req)
+        self.call("queue-finish-effect",operation_id=req["operation_id"],claim=claim,
+                  status="blocked",code="share-preconditions-failed",result=None)
+
     def test_global_effect_claim_and_explicit_review(self):
         self.call("publish-share",candidate=self.record,expected_revision=0)
         a=q.prepare_action([self.record],NODE,"share-mount",self.record["id"])

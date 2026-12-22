@@ -159,6 +159,7 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
                 current = store.read(oid)
                 q.need(current["request"] == req and current["state"]["status"] == "running"
                        and current["state"]["claim"] == claim, "claim-conflict")
+                q.need(not (req["operation_type"]=="share-mount" and req["scope"]["kind"]=="attachment"),"migration-mount-cluster-only")
                 q.need(req["expected"] == store.expected(req["scope"]),
                        "desired-configuration-changed")
                 if req["operation_type"] == "reconcile-apply":
@@ -275,7 +276,7 @@ def possible_registration(node, records, attachments, history, *, readiness=cred
     if not pending:
         return False
     roster=owners()
-    return any(am.owner(item,roster)==node for item in pending)
+    return any(am.owner(item,roster)==node and am.allowed_on(item,node) for item in pending)
 
 
 def auto_register_standalone(open_store=production_store, observe=watcher.observe):

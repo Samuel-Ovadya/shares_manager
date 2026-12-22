@@ -152,8 +152,12 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
             candidate = am.validate(message["candidate"])
             shares = cm.list_definitions(directory)
             share = next((r for r in shares if r["id"] == candidate["share_id"]), None)
-            cm.require(share is not None and cm.effective_policy(share, expected.node, expected.members) is not None,
-                       "share-not-assigned")
+            previous = next((r for r in am.list_definitions(attachment_directory) if r["id"] == candidate["id"]), None)
+            if previous is None or previous.get("allowed_nodes") != candidate.get("allowed_nodes"):
+                am.check_placement(candidate,share,expected.node,expected.members)
+            else:
+                cm.require(share is not None and cm.effective_policy(share,expected.node,expected.members) is not None,"share-not-assigned")
+                cm.require(am.allowed_on(candidate,expected.node) or not candidate["startup_enabled"],"guest-owner-not-allowed")
             def recheck():
                 guard()
                 cm.require(am.owner(candidate, owners()) == expected.node, "guest-owner-not-local")
@@ -177,6 +181,11 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
         if req["scope"]["kind"] == "attachment":
             item = next((r for r in store.attachments() if r["id"] == req["scope"]["attachment_id"]), None)
             cm.require(item is not None and am.owner(item,owners()) == expected.node,"guest-owner-not-local")
+            cm.require(am.allowed_on(item,expected.node) or req["operation_type"] in am.CLEANUP_ACTIONS,"guest-owner-not-allowed")
+            if req["operation_type"] == "share-mount":
+                cm.require("allowed_nodes" in item and item["desired_attached"]
+                           and cm.effective_policy(share,expected.node,expected.members) in ("always","on-demand"),
+                           "migration-mount-not-allowed")
         cm.require(req["expected"] == store.expected(req["scope"]),"desired-configuration-changed")
         if req["operation_type"]=="reconcile-apply":
             store.verify_preview(req)

@@ -7,7 +7,7 @@ import {isIP} from 'node:net';
 import {validateConfig} from './node-client.mjs';
 
 const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
-const COMMANDS=new Set(['catalog','attachment-catalog','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','set-share-nodes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
+const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','guest-catalog','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','set-share-nodes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
 export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){

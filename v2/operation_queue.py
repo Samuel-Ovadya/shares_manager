@@ -144,9 +144,9 @@ def validate_request(req):
              "invalid-attachment-scope")
     else:
         raise cm.ConfigError("invalid-scope")
-    need((scope["kind"] == "attachment") == (kind in attachment_apply.ACTIONS), "invalid-attachment-action-scope")
+    need((scope["kind"] == "attachment") == (kind in attachment_apply.ACTIONS or (kind == "share-mount" and scope["kind"] == "attachment")), "invalid-attachment-action-scope")
     if kind in share_apply.ACTIONS:
-        need(scope["kind"] == "share", "action-requires-share-scope")
+        need(scope["kind"] == "share" or (kind == "share-mount" and scope["kind"] == "attachment"), "action-requires-share-scope")
     if kind == "reconcile-apply":
         need(scope["kind"] == "share", "apply-requires-share-scope")
         approval = req["approval"]
@@ -339,6 +339,16 @@ def prepare_attachment(records, attachments, node, action, aid, ttl=MAX_TTL, now
     req["operation_type"]=action
     req["scope"]={"kind":"attachment","share_id":item["share_id"],"attachment_id":aid}
     req["expected"]=expectation(records,req["scope"],attachments)
+    return validate_request(req)
+
+
+def prepare_migration_mount(records, attachments, node, aid):
+    item = next((r for r in attachments if r["id"] == aid), None)
+    need(item is not None and item["desired_attached"] and "allowed_nodes" in item
+         and am.allowed_on(item,node),"migration-mount-not-allowed")
+    req = prepare_action(records,node,"share-mount",item["share_id"],ttl=30)
+    req["scope"] = {"kind":"attachment","share_id":item["share_id"],"attachment_id":aid}
+    req["expected"] = expectation(records,req["scope"],attachments)
     return validate_request(req)
 
 

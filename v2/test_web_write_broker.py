@@ -350,6 +350,25 @@ class BrokerTest(unittest.TestCase):
             self.call(message,**{**kwargs,"owners":lambda:{"111":("other","lxc")}})
         self.assertEqual(self.call(message,**kwargs)["operation"]["state"]["status"],"queued")
 
+    def test_detect_guest_id_type_and_owner(self):
+        msg=dict(command="create-attachment",node=NODE,attachment_id="b"*32,share_id=SID,
+                 vmid="111",subdir="",guest_path="/mnt/media")
+        publish=Mock(side_effect=lambda r,rev:r)
+        for typ in ("vm","lxc"):
+            roster=lambda:{ "111":(NODE,typ) }
+            result=self.call(msg,publish_attachment=publish,owners=roster)
+            self.assertEqual(result["attachment"]["type"],typ)
+            self.assertEqual(self.call({"command":"resolve-guest","node":NODE,"vmid":"111"},owners=roster)["guest"],
+                             {"vmid":"111","node":NODE,"type":typ})
+        for roster in ({},{"111":("other","vm")}):
+            with self.assertRaises(cm.ConfigError):
+                self.call(msg,publish_attachment=publish,owners=lambda:roster)
+        self.assertEqual(publish.call_count,2)
+        scope=Mock(mode="clustered",node=NODE,members=frozenset({NODE,"other"}))
+        result=w.cluster_metadata({"command":"resolve-guest","node":NODE,"vmid":"111"},
+             read_scope=lambda:scope,owners=lambda:{"111":("other","vm")})
+        self.assertEqual(result["guest"]["node"],"other")
+
     def test_attachment_creation_rejects_remote_guest_and_invalid_paths(self):
         base=dict(command="create-attachment",node=NODE,attachment_id="b"*32,share_id=SID,
                   guest_type="lxc",vmid="111",subdir="",guest_path="/mnt/media")

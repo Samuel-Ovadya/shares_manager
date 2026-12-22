@@ -11,6 +11,7 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
     emit(name){return this.listeners.get(name)?.({preventDefault(){}});}
     append(...children){this.childNodes.push(...children);}
     replaceChildren(){this.childNodes=[];}
+    get options(){return this.childNodes;}
     setAttribute(k,v){this[k]=v;}
     querySelector(){return this.button??=new Element();}
     showModal(){this.open=true;}
@@ -29,13 +30,16 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
     const m=JSON.parse(opts.body);messages.push(m);
     if(m.command==='create-share')return {ok:true,json:async()=>({ok:true,share:rec})};
     if(m.command==='catalog')return {ok:true,json:async()=>({ok:true,shares:[rec]})};
+    if(m.command==='guest-catalog')return {ok:true,json:async()=>({ok:true,guests:[{vmid:'111',node:'b',type:'vm',name:'test-vm'}]})};
+    if(m.command==='resolve-guest')return {ok:true,json:async()=>({ok:true,guest:{vmid:m.vmid,node:'b',type:'vm'}})};
+    if(m.command==='create-attachment')return {ok:true,json:async()=>({ok:true,attachment:{id:m.attachment_id,type:'vm'}})};
     if(m.command==='provision-credentials')return {ok:true,json:async()=>({ok:true,credential:{readiness:'provisioned'}})};
     if(m.command==='set-share-nodes'){rec={...rec,revision:rec.revision+1,nodes:Object.fromEntries(m.nodes.map(n=>[n,{mount_policy:'always'}]))};return {ok:true,json:async()=>({ok:true,share:rec})};}
     throw Error('unexpected command');
   };
   const data={mode:'clustered',roster_verified:true,nodes:[
-    {node:'a',member_online:true,current:true,complete_for_absence:true,warning_count:0,shares:[{id:sid,registration:'present',credential_readiness:'provisioned'}]},
-    {node:'b',member_online:true,current:true,complete_for_absence:true,warning_count:0,shares:[{id:sid,registration:'absent',credential_readiness:'missing'}]},
+    {node:'a',member_online:true,current:true,complete_for_absence:true,warning_count:0,shares:[{id:sid,name:'work',assignment:'assigned',desired_revision:1,registration:'present',credential_readiness:'provisioned'}]},
+    {node:'b',member_online:true,current:true,complete_for_absence:true,warning_count:0,shares:[{id:sid,name:'work',assignment:'assigned',desired_revision:1,registration:'absent',credential_readiness:'missing'}]},
     {node:'c',member_online:true,current:true,complete_for_absence:true,warning_count:0,shares:[]},
     {node:'offline',member_online:false,current:false,shares:null},
     {node:'not-member',member_online:null,current:false}
@@ -78,4 +82,19 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
   assert.deepEqual(messages.at(-1),{command:'set-share-nodes',node:'a',share_id:sid,expected_revision:1,nodes:['a','b','offline','c']});
   assert.equal(el('credential-dialog').open,true);
   assert.match(el('credential-target').textContent,/· c$/);
+  el('credential-cancel').emit('click');
+  await context.loadGuests();
+  assert.match(el('attach-vmid').options[1].textContent,/test-vm \(111\)/);
+  el('attach-vmid').value='111';el('attach-vmid').emit('change');
+  assert.equal(check('attach-nodes','b').checked,true);
+  assert.equal(check('attach-nodes','b').disabled,true);
+  const attachA=check('attach-nodes','a');attachA.checked=true;attachA.emit('change');
+  el('attach-share').value=sid;
+  el('attach-subdir').value='';el('attach-path').value='/mnt/media';
+  el('create-attachment').emit('submit');
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(messages.at(-2),{command:'resolve-guest',node:'a',vmid:'111'});
+  assert.deepEqual(messages.at(-1),{command:'create-attachment',node:'b',share_id:sid,attachment_id:sid,
+    vmid:'111',nodes:['b','a'],subdir:'',guest_path:'/mnt/media'});
+
 });

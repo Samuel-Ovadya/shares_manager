@@ -33,6 +33,9 @@ QUEUE_TYPES = SHARE_ACTIONS | attachment_apply.ACTIONS | {"reconcile-preview", "
 COMMANDS = {
     "catalog": set(),
     "attachment-catalog": set(),
+    "resolve-guest": {"vmid"},
+    "guest-catalog": set(),
+    "set-attachment-nodes": {"attachment_id", "expected_revision", "nodes"},
     "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
@@ -63,7 +66,8 @@ def validate(message):
          "invalid-command")
     cmd = message["command"]
     need(cmd in COMMANDS and (set(message) == {"command", "node"} | COMMANDS[cmd]
-         or (cmd == "create-share" and set(message) == {"command", "node", "nodes"} | COMMANDS[cmd])),
+         or (cmd == "create-share" and set(message) == {"command", "node", "nodes"} | COMMANDS[cmd])
+         or (cmd == "create-attachment" and set(message)-{"guest_type","nodes"} == {"command", "node"} | (COMMANDS[cmd]-{"guest_type"}))),
          "invalid-command-fields")
     need(cm.matches(cm.NODE, message["node"]), "invalid-node")
     for key in ("share_id", "attachment_id", "operation_id", "preview_id"):
@@ -72,6 +76,8 @@ def validate(message):
     if "expected_revision" in message:
         rev = message["expected_revision"]
         need(type(rev) is int and 1 <= rev < 2**53-1, "invalid-revision")
+    if "vmid" in message:
+        need(cm.matches(am.VMID,message["vmid"]),"invalid-guest-id")
     if "nodes" in message:
         nodes=message["nodes"]
         need(isinstance(nodes,list) and 1<=len(nodes)<=256
@@ -103,7 +109,26 @@ def validate(message):
         need(cm.matches(q.SHA, message["approval_digest"]) and
              message["approval_digest"] == q.digest(req), "explicit-approval-required")
         need(req["target_node"] == message["node"], "wrong-target-node")
+        need(not (req["operation_type"] == "share-mount" and req["scope"]["kind"] == "attachment"),"migration-mount-internal-only")
     return cmd
+
+
+def resolve_guest(message, roster, eligible):
+    item=roster.get(message["vmid"])
+    need(item is not None and item[0] in eligible,"guest-not-found-or-owner-unverified")
+    if "guest_type" in message:
+        need(message["guest_type"]==item[1],"guest-type-mismatch")
+    return {"vmid":message["vmid"],"node":item[0],"type":item[1]}
+
+
+def attachment_record(message, node, roster, eligible):
+    guest=resolve_guest(message,roster,eligible)
+    need(guest["node"]==node,"guest-owner-not-local")
+    placement = {"allowed_nodes":sorted(message["nodes"])} if "nodes" in message else {}
+    return am.validate({**placement,"schema_version":1,"revision":1,"id":message["attachment_id"],
+        "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],
+        "subdir":message["subdir"],"guest_path":message["guest_path"],
+        "desired_attached":False,"startup_enabled":False})
 
 
 def current(records, sid, revision):
@@ -246,25 +271,28 @@ def dispatch(message, *, check_node=cm.check_standalone,
         return edit_decommissioned_share(message,node)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
+    if cmd == "resolve-guest":
+        return {"guest":resolve_guest(message,owners(),{node})}
+    if cmd == "guest-catalog":
+        return {"guests":am.guest_catalog(owners(),{node})}
     if cmd == "attachment-catalog":
         roster = owners()
         return {"attachments": [r for r in attachments() if am.owner(r, roster) == node],
                 "guests": [{"vmid": vmid, "type": kind} for vmid, (owner, kind) in sorted(roster.items())
                            if owner == node]}
     if cmd == "create-attachment":
-        candidate = am.validate({"schema_version": 1, "revision": 1, "id": message["attachment_id"],
-            "share_id": message["share_id"], "type": message["guest_type"], "vmid": message["vmid"],
-            "subdir": message["subdir"], "guest_path": message["guest_path"],
-            "desired_attached": False, "startup_enabled": False})
-        need(am.owner(candidate, owners()) == node, "guest-owner-not-local")
+        candidate = attachment_record(message,node,owners(),{node})
         share = next((r for r in catalog() if r["id"] == candidate["share_id"]), None)
-        need(share is not None and cm.effective_policy(share,node,{node}) is not None, "share-not-assigned")
+        am.check_placement(candidate,share,node,{node})
         return {"attachment": publish_attachment(candidate, 0)}
-    if cmd == "set-attachment-policy":
+    if cmd in ("set-attachment-policy","set-attachment-nodes"):
         record = current(attachments(), message["attachment_id"], message["expected_revision"])
         need(am.owner(record, owners()) == node, "guest-owner-not-local")
-        candidate = am.validate({**record, "revision": record["revision"]+1,
-                       "desired_attached": message["desired_attached"], "startup_enabled":message["startup_enabled"]})
+        fields = ({"allowed_nodes":sorted(message["nodes"])} if cmd == "set-attachment-nodes"
+                  else {"desired_attached":message["desired_attached"],"startup_enabled":message["startup_enabled"]})
+        candidate = am.validate({**record, **fields, "revision":record["revision"]+1})
+        if cmd == "set-attachment-nodes":
+            am.check_placement(candidate,next((s for s in catalog() if s["id"]==candidate["share_id"]),None),node,{node})
         return {"attachment": publish_attachment(candidate, record["revision"])}
     if cmd == "create-share":
         need(message.get("nodes",[node])==[node],"standalone-assignment-must-be-local")
@@ -306,6 +334,7 @@ def dispatch(message, *, check_node=cm.check_standalone,
             items = store.attachments()
             item = current(items, message["attachment_id"], message["expected_revision"])
             need(am.owner(item, owners()) == node, "guest-owner-not-local")
+            need(am.allowed_on(item,node) or message["action"] in am.CLEANUP_ACTIONS,"guest-owner-not-allowed")
             req = q.prepare_attachment(records, items, node, message["action"], item["id"])
             return {"request": req, "approval_digest": q.digest(req)}
         record = current(records, message["share_id"], message["expected_revision"])
@@ -339,26 +368,31 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
+    if cmd == "resolve-guest":
+        return {"guest":resolve_guest(message,owners(),scope.members)}
+    if cmd == "guest-catalog":
+        return {"guests":am.guest_catalog(owners(),scope.members)}
     if cmd == "attachment-catalog":
         roster = owners()
         return {"attachments": [r for r in attachments() if am.owner(r, roster) == scope.node],
                 "guests": [{"vmid": vmid, "type": kind} for vmid, (owner, kind) in sorted(roster.items())
                            if owner == scope.node]}
-    if cmd in ("create-attachment", "set-attachment-policy"):
+    if cmd in ("create-attachment", "set-attachment-policy","set-attachment-nodes"):
         if cmd == "create-attachment":
             revision = 0
-            candidate = am.validate({"schema_version":1,"revision":1,"id":message["attachment_id"],
-                "share_id":message["share_id"],"type":message["guest_type"],"vmid":message["vmid"],
-                "subdir":message["subdir"],"guest_path":message["guest_path"],
-                "desired_attached":False,"startup_enabled":False})
+            candidate = attachment_record(message,scope.node,owners(),scope.members)
         else:
             revision = message["expected_revision"]
             record = current(attachments(), message["attachment_id"], revision)
-            candidate = am.validate({**record,"revision":revision+1,
-                        "desired_attached":message["desired_attached"],"startup_enabled":message["startup_enabled"]})
+            fields = ({"allowed_nodes":sorted(message["nodes"])} if cmd == "set-attachment-nodes"
+                      else {"desired_attached":message["desired_attached"],"startup_enabled":message["startup_enabled"]})
+            candidate = am.validate({**record,**fields,"revision":revision+1})
         need(am.owner(candidate, owners()) == scope.node, "guest-owner-not-local")
         share = next((r for r in catalog() if r["id"] == candidate["share_id"]), None)
-        need(share is not None and cm.effective_policy(share, scope.node, scope.members) is not None, "share-not-assigned")
+        if cmd != "set-attachment-policy":
+            am.check_placement(candidate,share,scope.node,scope.members)
+        elif candidate["desired_attached"] and not am.allowed_on(candidate,scope.node):
+            need(not candidate["startup_enabled"],"guest-owner-not-allowed")
         # Full observation stays outside the bounded native lock. Compare the
         # shared legacy record digest before/after observing and inside publish.
         before = legacy_fingerprint()
@@ -376,6 +410,7 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
             need(am.owner(item,owners())==scope.node and message["action"] in ct.EFFECTS,"guest-owner-not-local-or-action-disabled")
             record=next((r for r in records if r["id"]==item["share_id"]),None)
             need(record is not None and cm.effective_policy(record,scope.node,scope.members) is not None,"share-not-assigned")
+            need(am.allowed_on(item,scope.node) or message["action"] in am.CLEANUP_ACTIONS,"guest-owner-not-allowed")
             req=q.prepare_attachment(records,items,scope.node,message["action"],item["id"])
         else:
             record=current(records,message["share_id"],message["expected_revision"])
