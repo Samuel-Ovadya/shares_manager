@@ -213,7 +213,8 @@ def assigned_record(sid, node):
     return record
 
 
-def perform(sid, mode, data=None, expected=None, *, clustered=False):
+def perform(sid, mode, data=None, expected=None, *, clustered=False,
+            expected_node=None, expected_revision=None):
     import watcher
     need(os.geteuid() == 0, "credential-command-requires-root")
     if clustered:
@@ -228,6 +229,7 @@ def perform(sid, mode, data=None, expected=None, *, clustered=False):
         check_node=cm.check_standalone
         deployment_mode="standalone"
     node = check_node()
+    need(expected_node is None or expected_node == node, "wrong-target-node")
     if mode == "status":
         record = assigned_record(sid, node)
         return {"readiness": readiness(record, node),
@@ -237,6 +239,8 @@ def perform(sid, mode, data=None, expected=None, *, clustered=False):
             stack.enter_context(cm.local_writer_lock(path))
         need(check_node() == node, "deployment-changed")
         record = assigned_record(sid, node)
+        need(expected_revision is None or record["revision"] == expected_revision,
+             "desired-configuration-changed")
         observation = watcher.observe()
         rows = [r for r in observation["shares"] if r["id"] == sid]
         need(observation["node"] == node and observation["mode"] == deployment_mode

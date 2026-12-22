@@ -99,6 +99,7 @@ if [[ $mode == clustered ]]; then
   echo 'Experimental cluster runtime: every participating node must use this release and native queue. No concurrent manual guest/mount/migration changes. Review the documented validation limits first.'
 fi
 echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enrollment/tests; browser ingress restricted to trusted Traefik/admin.'
+echo 'Credential provisioning sends SMB secrets over the private unencrypted HTTP node link. Restrict that network and use HTTPS at Traefik for browser access.'
 read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
 [[ $answer == INSTALL ]] || die 'Cancelled'
 trap 'echo "Install interrupted. Run deploy/cleanup.sh for inventory; no automatic destructive rollback." >&2' ERR

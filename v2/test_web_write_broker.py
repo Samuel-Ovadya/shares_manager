@@ -5,7 +5,7 @@ import socket
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import config_manager as cm
 import operation_queue as q
 import web_write_broker as w
@@ -41,6 +41,107 @@ class BrokerTest(unittest.TestCase):
             with self.assertRaises(cm.ConfigError):
                 self.call({**self.create, **patch})
         self.publish.assert_not_called()
+
+    def credential_message(self):
+        return dict(command="provision-credentials", node=NODE, share_id=SID,
+                    expected_revision=1, username="test-user", password="test-secret=123")
+
+    def test_provision_direct_and_redacted(self):
+        self.open_store = Mock(side_effect=AssertionError("must not open queue"))
+        with patch.object(w.credential_guard, "perform", return_value={
+                "readiness":"provisioned", "changed":True, "private":"test-secret=123"}) as guard:
+            result = self.call(self.credential_message())
+        guard.assert_called_once_with(SID, "provision", b"username=test-user\npassword=test-secret=123\n",
+                                      clustered=False, expected_node=NODE, expected_revision=1)
+        self.assertEqual(result, {"credential":{"readiness":"provisioned",
+                         "authentication_verified":False,"changed":True}})
+        self.open_store.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_provision_rejects_invalid_input_and_wrong_target(self):
+        message = self.credential_message()
+        with patch.object(w.credential_guard, "perform") as guard:
+            for changes in ({"node":"other"}, {"expected_revision":0}, {"username":""},
+                            {"password":"bad\nusername=injected"}, {"password":"bad\x00"},
+                            {"password":"é"*4096}, {"password":False}, {"path":"/etc"}):
+                with self.subTest(changes=list(changes)):
+                    with self.assertRaises(cm.ConfigError):
+                        self.call({**message, **changes})
+            with self.assertRaises(cm.ConfigError):
+                self.call({k:v for k,v in message.items() if k!="password"})
+        guard.assert_not_called()
+
+    def test_provision_cluster_effect_gate(self):
+        scope = Mock(mode="clustered", node=NODE)
+        transaction = Mock()
+        with patch.object(w.credential_guard, "perform", return_value={
+                "readiness":"provisioned","changed":True}) as guard:
+            with self.assertRaises(cm.ConfigError):
+                w.cluster_metadata(self.credential_message(), read_scope=lambda:scope, transaction=transaction)
+            guard.assert_not_called()
+            w.cluster_metadata(self.credential_message(), read_scope=lambda:scope,
+                               transaction=transaction, effects=True)
+            self.assertTrue(guard.call_args.kwargs["clustered"])
+        transaction.assert_not_called()
+
+    def test_guard_checks_revision_and_local_absence_before_provision(self):
+        guard = w.credential_guard
+        data = b"username=test-user\npassword=test-secret=123\n"
+        evidence = {"node":NODE,"mode":"standalone","warning_count":0,
+                    "inventory_complete_for_absence":True,"shares":[
+                    {"id":SID,"assignment":"assigned","registration":"absent",
+                     "findings":["missing-registration"]}]}
+        with patch.object(guard.os,"geteuid",return_value=0), \
+             patch.object(cm,"check_standalone",return_value=NODE), \
+             patch.object(cm,"local_writer_lock",side_effect=lambda _:contextlib.nullcontext()), \
+             patch.object(guard,"assigned_record",return_value=self.record), \
+             patch.object(w.watcher,"observe",return_value=evidence) as observe, \
+             patch.object(guard,"bind",return_value=True) as bind:
+            with self.assertRaises(cm.ConfigError):
+                guard.perform(SID,"provision",data,expected_node="other",expected_revision=1)
+            with self.assertRaises(cm.ConfigError):
+                guard.perform(SID,"provision",data,expected_node=NODE,expected_revision=2)
+            observe.assert_not_called()
+            bind.assert_not_called()
+            evidence["inventory_complete_for_absence"]=False
+            with self.assertRaises(cm.ConfigError):
+                guard.perform(SID,"provision",data,expected_node=NODE,expected_revision=1)
+            bind.assert_not_called()
+            evidence["inventory_complete_for_absence"]=True
+            evidence["shares"][0]["registration"]="present"
+            with self.assertRaises(cm.ConfigError):
+                guard.perform(SID,"provision",data,expected_node=NODE,expected_revision=1)
+            bind.assert_not_called()
+            evidence["shares"][0]["registration"]="absent"
+            self.assertEqual(guard.perform(SID,"provision",data,expected_node=NODE,expected_revision=1)["readiness"],"provisioned")
+            bind.assert_called_once_with(self.record,NODE,"provision",data)
+
+    def test_actual_credential_file_permissions_and_no_overwrite(self):
+        guard = w.credential_guard
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)/"local-credentials"
+            data = b"username=test-user\npassword=test-secret=123\n"
+            self.assertTrue(guard.bind(self.record,NODE,"provision",data,base))
+            cred, manifest = guard.paths(self.record,base)
+            self.assertEqual(cred.read_bytes(),data)
+            self.assertEqual(cred.stat().st_mode & 0o777,0o600)
+            self.assertEqual(manifest.stat().st_mode & 0o777,0o600)
+            self.assertNotIn(b"test-secret",manifest.read_bytes())
+            self.assertEqual(guard.readiness(self.record,NODE,base),"provisioned")
+            with self.assertRaises(cm.ConfigError):
+                guard.bind(self.record,NODE,"provision",b"username=other\npassword=other\n",base)
+            self.assertEqual(cred.read_bytes(),data)
+
+    def test_credential_failure_response_never_echoes_secret(self):
+        left,right=socket.socketpair()
+        with left,right:
+            left.sendall(json.dumps(self.credential_message()).encode())
+            left.shutdown(socket.SHUT_WR)
+            w.handle(right,os.getuid(),Mock(side_effect=cm.ConfigError("test-secret=123")))
+            right.shutdown(socket.SHUT_WR)
+            result=left.recv(4096)
+            self.assertNotIn(b"test-secret",result)
+            self.assertEqual(json.loads(result)["error"],"request-rejected-or-conflict")
 
     def test_policy_cas_and_no_runtime_operation(self):
         cmd=dict(command="set-policy",node=NODE,share_id=SID,expected_revision=1,policy="always")

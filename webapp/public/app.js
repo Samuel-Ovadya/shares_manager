@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
-let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false;
+let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
 function boolean(v,yes,no){return v===true?pill(yes,'good'):v===false?pill(no,'neutral'):pill('Unknown','neutral');}
@@ -93,6 +93,34 @@ async function writeFlow(fn){
   try{await fn();}catch(e){set('write-result',e.message+' — refresh and inspect before retrying.');}
   finally{writeBusy=false;if(!document.hidden)refresh(false);}
 }
+function showCredentialDialog(n,s){
+  if(writeBusy||el('credential-dialog').open)return;
+  credentialTarget={node:n.node,share_id:s.id,expected_revision:s.desired_revision};
+  el('credential-form').reset();
+  set('credential-target',(s.name??s.id)+' · '+n.node);
+  el('credential-dialog').showModal();
+  el('credential-username').focus();
+}
+el('credential-cancel').addEventListener('click',()=>el('credential-dialog').close());
+el('credential-dialog').addEventListener('close',()=>{
+  el('credential-form').reset();
+  credentialTarget=null;
+});
+el('credential-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  if(!credentialTarget||writeBusy)return;
+  const target=credentialTarget;
+  const username=el('credential-username').value,password=el('credential-password').value;
+  // Clear the DOM immediately; the secret is only used for this one request.
+  el('credential-form').reset();
+  el('credential-dialog').close();
+  writeFlow(async()=>{
+    set('write-result','Provisioning credentials on '+target.node+'…');
+    const r=await operation({command:'provision-credentials',...target,username,password});
+    if(r.credential?.readiness!=='provisioned')throw Error('Credential provisioning unverified');
+    set('write-result','Credentials provisioned on '+target.node+' — registration is now available after refresh.');
+  });
+});
 function shareActions(n,s,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!n.current||!Number.isInteger(s.desired_revision)||!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))){wrap.textContent='Unavailable';return wrap;}
@@ -109,7 +137,11 @@ function shareActions(n,s,mode){
   }
   if((mode==='standalone'||clusterEffects)&&s.registration==='absent'){
     if(s.credential_readiness==='provisioned')make('Register',action('share-register'));
-    else{const p=document.createElement('small');p.textContent='Provision SMB credentials locally first';wrap.append(p);}
+    else if(s.credential_readiness==='missing'){
+      const b=document.createElement('button');b.className='secondary';b.textContent='Provision credentials';b.disabled=writeBusy;
+      b.addEventListener('click',()=>showCredentialDialog(n,s));wrap.append(b);
+    }
+    else{const p=document.createElement('small');p.textContent='Credential state requires local review';wrap.append(p);}
   }
   if((mode==='standalone'||clusterEffects)&&s.registration==='present'&&s.identity_matches===true){
     if(s.mount_state==='matching')make('Unmount',action('share-unmount'));
@@ -184,7 +216,7 @@ el('create-share').addEventListener('submit',e=>{e.preventDefault();writeFlow(as
   const bytes=crypto.getRandomValues(new Uint8Array(16));
   const share_id=[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
   const r=await operation({command:'create-share',node:el('create-node').value,share_id,name:el('create-name').value,server:el('create-server').value,policy:el('create-policy').value});
-  set('write-result','Definition created: '+r.share.id+' — provision credentials locally before registration.');
+  set('write-result','Definition created: '+r.share.id+' — select Provision credentials on the share row before registration.');
   el('create-name').value='';el('create-server').value='';
 });});
 async function initialize(){

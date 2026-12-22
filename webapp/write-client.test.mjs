@@ -12,7 +12,16 @@ test('explicit origin gate and configured-node write forwarding',async()=>{
   const stop=s=>s?new Promise(r=>{s.closeAllConnections();s.close(r);}):Promise.resolve();
   try{
     api=http.createServer((req,res)=>{calls++;assert.equal(req.url,'/api/v1/write');assert.equal(req.method,'POST');
-      req.resume();req.on('end',()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end('{"ok":true}');});});
+      const chunks=[];req.on('data',b=>chunks.push(b));req.on('end',()=>{
+        const m=JSON.parse(Buffer.concat(chunks));
+        res.writeHead(200,{'Content-Type':'application/json'});
+        if(m.command==='provision-credentials'){
+          assert.deepEqual(m,{command:'provision-credentials',node:'a',share_id:'a'.repeat(32),
+            expected_revision:1,username:'fake-user',password:'fake-secret'});
+          res.end(JSON.stringify({ok:true,credential:{readiness:'provisioned',changed:true},
+            unexpected:'fake-secret'}));
+        }else res.end('{"ok":true}');
+      });});
     await listen(api);
     const origin='https://admin.example.test', alternate=origin+':444';
     writeFileSync(join(dir,'nodes.json'),JSON.stringify({transport:'http',enable_writes:true,write_origins:[origin,alternate],anchor:'a',nodes:[{node:'a',host:'127.0.0.1',port:api.address().port}]}));
@@ -26,6 +35,16 @@ test('explicit origin gate and configured-node write forwarding',async()=>{
     assert.equal(calls,0);
     assert.equal((await send({command:'catalog',node:'a'},origin)).status,200);assert.equal(calls,1);
     assert.equal((await send({command:'catalog',node:'a'},alternate)).status,200);assert.equal(calls,2);
+    const provision={command:'provision-credentials',node:'a',share_id:'a'.repeat(32),
+      expected_revision:1,username:'fake-user',password:'fake-secret'};
+    assert.equal((await send(provision,'https://wrong.test')).status,403);
+    assert.equal((await send({...provision,node:'b'},origin)).status,400);
+    assert.equal(calls,2);
+    const provisioned=await send(provision,alternate);
+    assert.equal(provisioned.status,200);
+    assert.deepEqual(await provisioned.json(),{ok:true,credential:{readiness:'provisioned',
+      authentication_verified:false,changed:true}});
+    assert.equal(calls,3);
   }finally{await stop(app);await stop(api);rmSync(dir,{recursive:true,force:true});}
 });
 

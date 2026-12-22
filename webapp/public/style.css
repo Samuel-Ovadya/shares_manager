@@ -3,3 +3,13 @@
 [hidden]{display:none!important}#create-share,#create-attachment{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:16px}#create-share label,#create-attachment label{display:grid;gap:6px;color:var(--muted);font-size:12px;flex:1;min-width:130px}#create-share input,#create-share select,#create-attachment input,#create-attachment select{background:#10151d;color:#e3eaf3;border:1px solid var(--border);font:inherit;border-radius:6px;padding:9px}.operation-note{font-size:13px;color:var(--muted);overflow-wrap:anywhere}.share-actions{display:flex;flex-wrap:wrap;gap:5px;min-width:160px}.share-actions button{font-size:11px;padding:5px 8px}.share-actions small{font-size:11px;color:var(--muted)}
 
 #create-attachment{margin-top:12px}
+
+
+#credential-dialog{width:min(440px,calc(100% - 32px));background:var(--panel);color:#e3eaf3;border:1px solid var(--border);border-radius:12px;padding:24px}
+#credential-dialog::backdrop{background:rgba(5,10,17,.76)}
+#credential-form{display:grid;gap:14px}
+#credential-form h2,#credential-form p{margin:0}
+#credential-target{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#credential-form label{display:grid;gap:7px;color:var(--muted);font-size:13px}
+#credential-form input{width:100%;background:#10151d;color:#e3eaf3;border:1px solid var(--border);font:inherit;border-radius:6px;padding:10px}
+#credential-form .actions{justify-content:flex-end}

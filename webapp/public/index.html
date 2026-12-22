@@ -11,4 +11,14 @@
 <p class="operation-note" id="write-result" role="status" aria-live="polite">Registration, mounting and startup are independent operations.</p></section>
 <section id="shares"><div class="section-heading"><h2>Shares</h2><small>Source: actual node observations</small></div><div class="table-wrap"><table><thead><tr><th>Share</th><th>Node</th><th>Mount path</th><th>Mount status</th><th>Startup</th><th>NAS</th><th id="action-heading" hidden>Actions</th></tr></thead><tbody id="share-rows"><tr><td colspan="6" class="empty">No observations yet.</td></tr></tbody></table></div></section>
 <section id="attachments"><div class="section-heading"><h2>Attachments</h2><small>Owner-local evidence</small></div><div class="table-wrap"><table><thead><tr><th>Guest</th><th>Owner / source</th><th>Share ID</th><th>Guest path</th><th>Configured</th><th>Runtime</th><th>Desired</th><th>Startup</th><th id="attachment-action-heading" hidden>Actions</th></tr></thead><tbody id="attachment-rows"><tr><td colspan="8" class="empty">No observations yet.</td></tr></tbody></table></div></section>
+<dialog id="credential-dialog" aria-labelledby="credential-heading">
+<form id="credential-form" method="post" autocomplete="off">
+<h2 id="credential-heading">Provision SMB credentials</h2>
+<p id="credential-target"></p>
+<label>SMB username<input id="credential-username" type="text" autocomplete="off" required maxlength="4096"></label>
+<label>SMB password<input id="credential-password" type="password" autocomplete="new-password" required maxlength="4096"></label>
+<p class="operation-note">Credentials travel over the configured private HTTP node link. They are stored on the selected node only. Provisioning does not register or mount the share.</p>
+<div class="actions"><button id="credential-cancel" type="button" class="secondary">Cancel</button><button type="submit">Provision credentials</button></div>
+</form>
+</dialog>
 <footer id="footer-mode">Live discovery only</footer></main></body></html>

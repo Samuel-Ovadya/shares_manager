@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Narrow standalone web-write adapter. No shell, credentials or guest changes.
+"""Narrow web-write adapter. No shell or direct guest changes.
+Credential provisioning is an immediate node-local guarded command, never queued.
 
 The network-facing HTTP integration must explicitly enable this separate socket.
 All queue effects remain executed by the existing independent worker.
@@ -11,6 +12,7 @@ import socket
 import time
 
 import config_manager as cm
+import credential_guard
 import attachment_manager as am
 import attachment_apply
 import cluster_catalog as cc
@@ -32,6 +34,7 @@ COMMANDS = {
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
+    "provision-credentials": {"share_id", "expected_revision", "username", "password"},
     "set-policy": {"share_id", "expected_revision", "policy"},
     "assign-node": {"share_id", "expected_revision", "policy"},
     "prepare-action": {"share_id", "expected_revision", "action"},
@@ -63,6 +66,11 @@ def validate(message):
     if "policy" in message:
         need(isinstance(message["policy"], str) and message["policy"] in cm.POLICIES,
              "invalid-policy")
+    if cmd == "provision-credentials":
+        for key in ("username", "password"):
+            value = message[key]
+            need(isinstance(value, str) and 0 < len(value) <= credential_guard.MAX_CREDENTIAL
+                 and not any(ord(c) < 32 or ord(c) == 127 for c in value), "invalid-credential-format")
     if cmd == "prepare-action":
         need(isinstance(message["action"], str) and message["action"] in SHARE_ACTIONS,
              "invalid-share-action")
@@ -110,6 +118,19 @@ def policy_record(record, node, policy):
                               "nodes": {**record["nodes"], node: {"mount_policy": policy}}})
 
 
+def provision_credentials(message, node, *, clustered=False):
+    # Exact input validated by dispatch; no queue, subprocess argv or catalog publication.
+    data = credential_guard.validate_secret(
+        ("username=" + message["username"] + "\npassword=" + message["password"] + "\n").encode("utf-8"))
+    result = credential_guard.perform(
+        message["share_id"], "provision", data, clustered=clustered,
+        expected_node=node, expected_revision=message["expected_revision"])
+    need(result["readiness"] == "provisioned" and type(result["changed"]) is bool,
+         "credential-publication-unverified")
+    return {"credential": {"readiness": "provisioned", "authentication_verified": False,
+                           "changed": result["changed"]}}
+
+
 def public_record(record):
     return {k: v for k, v in record.items() if k != "credential_ref"}
 
@@ -123,6 +144,8 @@ def dispatch(message, *, check_node=cm.check_standalone,
     node = check_node()
     need(node == message["node"], "wrong-target-node")
     need(cmd != "assign-node", "cluster-assignment-only")
+    if cmd == "provision-credentials":
+        return provision_credentials(message, node)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
     if cmd == "attachment-catalog":
@@ -200,6 +223,9 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
     cmd=validate(message)
     scope=read_scope()
     need(scope.mode=="clustered" and scope.node==message["node"],"cluster-target-unverified")
+    if cmd=="provision-credentials":
+        need(effects,"cluster-runtime-writes-disabled")
+        return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
     if cmd == "attachment-catalog":

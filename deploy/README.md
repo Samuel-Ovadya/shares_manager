@@ -2,7 +2,7 @@
 
 Run from a complete reviewed repository checkout; do not mix the earlier HTTP pilot bundle with this version.
 
-Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080; the direct WebApp port 8080 must be restricted to the node (enrollment) and trusted Traefik/admin ingress. No app credentials or certificate infrastructure.
+Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080; the direct WebApp port 8080 must be restricted to the node (enrollment) and trusted Traefik/admin ingress. No app login or certificate infrastructure. The optional SMB credential form sends secrets over the private HTTP node link; that link is not encrypted. Use HTTPS through trusted Traefik for browsers and restrict both backend links.
 
 For a genuinely new installation, skip cleanup. Clone the repository, then run `bash deploy/install.sh` as root.
 
@@ -22,7 +22,7 @@ The manifest covers the deployment payload and scripts; obtain the checkout from
 
 ### Cluster installation (experimental, not live-validated)
 
-Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, add its management IP as an exact /32 to the WebApp registration allowlist and restart the WebApp, then run `bash deploy/install.sh --clustered-node` on that host. Enter the existing WebApp CT's direct private IP/URL; do not create another CT. The node-only path preserves the shared catalog. With manual enrollment, add each endpoint to the WebApp configuration instead. All nodes must use the same version. Provision SMB credentials locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered` per assigned node. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
+Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, add its management IP as an exact /32 to the WebApp registration allowlist and restart the WebApp, then run `bash deploy/install.sh --clustered-node` on that host. Enter the existing WebApp CT's direct private IP/URL; do not create another CT. The node-only path preserves the shared catalog. With manual enrollment, add each endpoint to the WebApp configuration instead. All nodes must use the same version. Provision SMB credentials per assigned node using the WebApp credential dialog with cluster effects enabled, or locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered`. Cluster UI provisioning is not live-validated. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
 
 
 ### Recover from DHCP or repository connectivity delay
@@ -47,3 +47,12 @@ bash deploy/update-web-origins.sh CTID https://shares.example.internal https://s
 ```
 
 This restarts the WebApp briefly and preserves its node registration state. The reverse proxy must protect every allowed origin. Keep direct access restricted as before.
+
+
+### Provision credentials in the WebApp
+
+After creating a desired share definition, select **Provision credentials** in the assigned node's share row. Enter the SMB username and password in the dialog and submit. The WebApp forwards a bounded request to that node's private HTTP API and root write broker; the credential guard verifies the current catalog revision and complete local absence before creating protected node-local credentials. The password is not placed in pmxcfs, the operation queue, WebApp persistent configuration, or the response. Existing credentials are never overwritten by this action; CLI adoption/update remains available for local review. Provisioning is not NAS authentication, registration or mounting. Refresh, then select **Register**, then **Mount** separately.
+
+**Transport:** passwords are in plaintext on the private HTTP WebApp-to-node link, as explicitly chosen for this deployment. Use HTTPS via trusted Traefik for browser access. Do not log request bodies at any proxy and restrict direct WebApp and node API access to trusted systems.
+
+For an existing standalone installation from the web-write branch, run `git pull --ff-only && bash deploy/update-credential-ui.sh CTID` from the checkout. The updater preserves installed configuration, queue, registry and credentials; it backs up the changed files, restarts only the WebApp, and relies on socket activation to load updated broker code at the next request. No cluster upgrade is performed by this script.

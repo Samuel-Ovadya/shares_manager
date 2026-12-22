@@ -1,5 +1,5 @@
-// Minimal WebApp with opt-in queued writes. Browser access is controlled by the reverse proxy.
-// No credentials, private node evidence, or dynamic destination from the browser.
+// Minimal WebApp with opt-in writes. Browser access is controlled by the reverse proxy.
+// No persistent SMB secrets, private node evidence, or dynamic destination from the browser.
 import http from 'node:http';
 import {readFileSync} from 'node:fs';
 import {isIP} from 'node:net';
