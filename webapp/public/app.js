@@ -15,7 +15,7 @@ function state(s,current){if(!current)return pill('Unverified','warn');return pi
 function clear(message){
   last=null;if(writeEnabled){el('create-share').querySelector('button').disabled=true;el('create-attachment').querySelector('button').disabled=true;}['node-count','share-count','mount-count','attachment-count'].forEach(x=>set(x,'—'));
   set('node-detail','Membership unverified');set('timestamp','No current observations');set('mode','No verified live inventory');
-  rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?7:6,message);
+  rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
 }
 function render(data){
   last=data;
@@ -34,7 +34,7 @@ function render(data){
   set('timestamp','Snapshot '+time(data.generated_at));
   rows('node-rows',nodes.map(n=>[n.node,boolean(n.member_online,'Online','Offline'),n.current?pill('Current','good'):pill(n.error??'Unverified','warn'),time(n.observed_at),n.warning_count]),5,'No node evidence.');
   rows('share-rows',nodes.flatMap(n=>(n.shares??[]).map(s=>[s.name??s.id,n.node,s.mount_point,state(s.mount_state,n.current),n.current?boolean(s.service_enabled,'Enabled','Disabled'):pill('Unverified','warn'),n.current?boolean(s.nas_reachable,'Reachable','Unreachable'):pill('Unverified','warn'),...(writeEnabled?[shareActions(n,s,data.mode)]:[])])),writeEnabled?7:6,'No reported shares; absence is not established for unavailable nodes.');
-  rows('attachment-rows',nodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[(a.type??'Guest')+' '+label(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?boolean(a.configured,'Yes','No'):pill('Unverified','warn'),state(a.runtime,n.current),...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?7:6,'No reported owner-local attachments.');
+  rows('attachment-rows',nodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[(a.type??'Guest')+' '+label(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?boolean(a.configured,'Yes','No'):pill('Unverified','warn'),state(a.runtime,n.current),n.current?boolean(a.desired_attached,'Attached','Detached'):pill('Unverified','warn'),n.current?label(a.service_enabled===null?'Unknown':a.service_enabled?'Enabled':'Disabled')+' / desired '+label(a.startup_enabled===null?'Unknown':a.startup_enabled?'Enabled':'Disabled'):'Unverified',...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?9:8,'No reported owner-local attachments.');
   set('notice',complete?'Current node inventory.': 'Partial or unverified inventory. Missing evidence is not absence.');
   el('notice').className='notice '+(complete?'ok':'warn');
 }
@@ -81,8 +81,9 @@ async function awaitOperation(node,id){
 async function approved(node,prepared){
   const r=prepared.request;
   const startup=r.approval?.snapshot?.state;
+  const removal=r.operation_type==='share-remove'?'\nRemoves local registration and associated local credentials after dependency checks; keeps the desired catalog definition.':'';
   const detail=startup?'\nStartup: '+startup.current_startup+' → '+startup.desired_startup+'\nMount stays unchanged.':'';
-  if(!window.confirm('Submit '+r.operation_type+' for '+(r.scope.attachment_id??r.scope.share_id)+' on '+node+'?'+detail))return null;
+  if(!window.confirm('Submit '+r.operation_type+' for '+(r.scope.attachment_id??r.scope.share_id)+' on '+node+'?'+detail+removal))return null;
   const {operation:rec}=await operation({command:'enqueue',node,request:r,approval_digest:prepared.approval_digest});
   return awaitOperation(node,rec.request.operation_id);
 }
@@ -112,13 +113,14 @@ function shareActions(n,s,mode){
   }
   if(mode==='standalone'&&s.registration==='present'&&s.identity_matches===true){
     if(s.mount_state==='matching')make('Unmount',action('share-unmount'));
-    if(s.mount_state==='absent')make('Mount',action('share-mount'));
+    if(s.mount_state==='absent'){make('Mount',action('share-mount'));if(s.service_enabled===false)make('Remove registration',action('share-remove'));}
   }
+  if(mode==='clustered')make('Preview reconciliation',async()=>approved(n.node,await operation({...base,command:'prepare-preview'})));
   make(s.mount_policy==='always'?'Set on-demand':'Set always',async()=>{
     const policy=s.mount_policy==='always'?'on-demand':'always';
     if(!window.confirm('Change desired policy to '+policy+'? This does not change the active mount or startup service.'))return;
     await operation({...base,command:'set-policy',policy});
-    set('write-result','Desired policy saved. Use Apply startup after refresh to reconcile the unit.');
+    set('write-result',mode==='standalone'?'Desired policy saved. Use Apply startup after refresh to reconcile the unit.':'Cluster desired policy saved. Runtime application is not enabled.');
   });
   if(mode==='standalone'&&s.registration==='present'&&s.mount_state==='matching'&&s.identity_matches===true)make('Apply startup',async()=>{
     const preview=await approved(n.node,await operation({...base,command:'prepare-preview'}));
