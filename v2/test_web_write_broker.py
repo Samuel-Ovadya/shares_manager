@@ -61,16 +61,18 @@ class BrokerTest(unittest.TestCase):
         with self.assertRaises(cm.ConfigError):
             self.call({**msg,"approval_digest":"0"*64})
 
-    def test_reject_remove_attach_and_stale_revision(self):
-        for action in ("share-remove","attachment-attach","exec"):
+    def test_reject_invalid_actions_and_stale_revision(self):
+        for action in ("attachment-attach","exec"):
             with self.assertRaises(cm.ConfigError):
                 self.call(dict(command="prepare-action",node=NODE,share_id=SID,expected_revision=1,action=action))
         with self.assertRaises(cm.ConfigError):
             self.call(dict(command="prepare-action",node=NODE,share_id=SID,expected_revision=2,action="share-mount"))
+        self.store.enqueue.assert_not_called()
         req=q.prepare_action([self.record],NODE,"share-remove",SID)
         with self.assertRaises(cm.ConfigError):
-            self.call(dict(command="enqueue",node=NODE,request=req,approval_digest=q.digest(req)))
+            self.call(dict(command="enqueue",node=NODE,request=req,approval_digest="0"*64))
         self.store.enqueue.assert_not_called()
+        self.assertEqual(self.call(dict(command="enqueue",node=NODE,request=req,approval_digest=q.digest(req)))["operation"]["state"]["status"],"queued")
 
     def test_prepare_startup_without_apply(self):
         snap={"fake":"test"}
