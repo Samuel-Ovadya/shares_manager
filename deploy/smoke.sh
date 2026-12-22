@@ -9,6 +9,7 @@ if [[ $mode == --write ]]; then
   echo 'Creates one disposable desired share and queues a read-only preview. Retains these records for inspection; does not register or mount a NAS share.'
   read -rp 'Type TEST: ' answer
   [[ $answer == TEST ]] || exit 1
+  /usr/bin/python3 -B /opt/pveshare-api/cluster_transaction.py --check
 fi
 pct exec "$ct" -- node --input-type=module - "$node" "$origin" "$mode" <<'JS'
 import assert from 'node:assert/strict';
