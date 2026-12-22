@@ -97,3 +97,11 @@ After the attachment is saved, the WebApp checks each selected, reachable node's
 ### Explicit Attach and mount dependencies
 
 When the operator switches Attach on, the WebApp checks the share's current owner-local observation. If the share is registered and its mount is absent, Auto or Always allows a guarded share-mount request; the WebApp waits for success before publishing attachment intent and queuing attach. Manual policy requires an explicit mount from the Shares tab. Unknown/conflicting evidence blocks the workflow. If mounting succeeds but a later attachment step fails, the mounted share is retained and the partial result is displayed. The normal stopped-guest and identity checks still apply at execution. Polling never triggers mounts, and no guest start is blocked.
+
+
+### Removing shares and attachments from the dashboard
+
+- **Remove attachment** disables its desired startup policy, removes the managed startup unit, detaches the device if configured, and removes the attachment definition. The guest must be stopped; the system never stops it. Each step must succeed before the next runs. Partial progress is retained for inspection, and known blocked-operation reasons are shown.
+- **Delete share** removes the desired catalog definition, not NAS data. First remove every attachment that references it, switch off the mount and disable startup (Manual or Auto). The action removes verified local registration and credentials if present, then deletes the desired JSON under the catalog/queue locks. Pending/uncertain work and unverified local remnants block deletion. Absent shares with provisioned credentials must finish registration/decommission or undergo local administrator review first. Operation history and the empty mount directory are not deleted.
+- For selected-node cluster shares, decommission and deassign every other node first, then delete from the final assigned node. Deletion of all-eligible-node cluster shares is not enabled. Live multi-node testing remains outstanding.
+- Existing standalone installations can apply this update using `bash deploy/update-attachment-placement.sh CTID`. The updater backs up files and checks queue idleness before restarting services.

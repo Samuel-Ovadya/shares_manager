@@ -41,6 +41,7 @@ COMMANDS = {
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
     "edit-share": {"share_id", "expected_revision", "name", "server"},
+    "delete-share": {"share_id", "expected_revision"},
     "set-share-nodes": {"share_id", "expected_revision", "nodes"},
     "deassign-share-node": {"share_id", "expected_revision"},
     "provision-credentials": {"share_id", "expected_revision", "username", "password"},
@@ -250,6 +251,52 @@ def edit_decommissioned_share(message, node):
                    record["revision"],node,cm.check_standalone,edit_decommissioned=True))}
 
 
+def verify_share_decommission(record,node,observe,mode):
+    observed=observe()
+    row=share_apply.checked_row(record,node,observe,observed,mode=mode)
+    need(row["registration"]=="absent" and row["findings"]==["missing-registration"]
+         and observed["inventory_complete_for_absence"] is True,"share-not-decommissioned")
+    share_teardown.dependencies_clear(record,node,observed)
+    share_teardown.mount_safe(record,False)
+    share_teardown.verify_removed(record)
+
+
+def delete_share_standalone(message,node,open_store):
+    with ExitStack() as stack:
+        for path in credential_guard.LOCKS:
+            stack.enter_context(cm.local_writer_lock(path))
+        def recheck():
+            need(cm.check_standalone()==node,"deployment-changed")
+        recheck()
+        record=current(cm.list_definitions(cm.DEFAULT_DIRECTORY),message["share_id"],message["expected_revision"])
+        verify_share_decommission(record,node,watcher.observe,"standalone")
+        with open_store() as store:
+            listing=store.list()
+            need(store.node==node and not listing["errors"] and not any(
+                (r["request"]["scope"].get("share_id")==record["id"] or r["request"]["scope"].get("kind")=="node") and r["state"]["status"] in ("queued","running","uncertain")
+                for r in listing["operations"]),"share-operations-pending-or-uncertain")
+            need(not any(r["share_id"]==record["id"] for r in store.attachments()),"desired-attachment-reference")
+            deleted=cm.delete_definition_locked(cm.DEFAULT_DIRECTORY,record,recheck)
+        return {"deleted_share_id":deleted}
+
+
+def delete_share_cluster(message,scope,read_scope,catalog,transaction,observe,legacy_fingerprint):
+    # Other selected nodes must first use the existing local deassignment proof.
+    # A multi-node all-eligible share has no such proof path; refuse it.
+    with ExitStack() as stack:
+        for path in credential_guard.LOCKS:
+            stack.enter_context(cm.local_writer_lock(path))
+        need(read_scope()==scope,"cluster-scope-changed")
+        record=current(catalog(),message["share_id"],message["expected_revision"])
+        need(record["distribution"]=="selected-nodes" and set(record["nodes"])=={scope.node},
+             "decommission-other-assigned-nodes-first")
+        before=legacy_fingerprint()
+        verify_share_decommission(record,scope.node,observe,"clustered")
+        need(before==legacy_fingerprint() and read_scope()==scope,"local-decommission-evidence-changed")
+        return {"deleted_share_id":transaction({"command":"delete-last-share","node":scope.node,
+            "share_id":record["id"],"expected_revision":record["revision"],"legacy_fingerprint":before})["deleted_share_id"]}
+
+
 def public_record(record):
     return {k: v for k, v in record.items() if k != "credential_ref"}
 
@@ -269,6 +316,8 @@ def dispatch(message, *, check_node=cm.check_standalone,
         return credential_status(message,node)
     if cmd == "edit-share":
         return edit_decommissioned_share(message,node)
+    if cmd == "delete-share":
+        return delete_share_standalone(message,node,open_store)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
     if cmd == "resolve-guest":
@@ -361,6 +410,9 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return deassign_local(message,scope,read_scope,catalog,transaction,observe,legacy_fingerprint)
     if cmd=="edit-share":
         raise cm.ConfigError("cluster-identity-edit-requires-multi-node-decommission-verification")
+    if cmd=="delete-share":
+        need(effects,"cluster-runtime-writes-disabled")
+        return delete_share_cluster(message,scope,read_scope,catalog,transaction,observe,legacy_fingerprint)
     if cmd in ("provision-credentials","update-credentials","credential-status"):
         need(effects,"cluster-runtime-writes-disabled")
         if cmd=="credential-status":
@@ -493,11 +545,20 @@ def read_message(conn):
 def handle(conn, uid, run=production_dispatch):
     if not authorized(conn, uid):
         return
+    message = None
     try:
-        result = {"ok": True, "schema_version": 1, **run(read_message(conn))}
-    except cm.ConfigError:
-        # Existing validators may include implementation details; never relay them.
-        result = {"ok": False, "schema_version": 1, "error": "request-rejected-or-conflict"}
+        message = read_message(conn)
+        result = {"ok": True, "schema_version": 1, **run(message)}
+    except cm.ConfigError as exc:
+        # Only fixed, non-secret deletion reason codes are exposed.
+        deletion_reasons = {"share-not-decommissioned", "managed-attachment-reference",
+            "desired-attachment-reference", "pve-path-reference", "mount-still-present",
+            "removal-artifacts-remain", "removal-unit-remains", "share-operations-pending-or-uncertain",
+            "decommission-other-assigned-nodes-first", "inventory-not-verified", "share-not-verified"}
+        code = str(exc)
+        result = {"ok": False, "schema_version": 1, "error": code if isinstance(message,dict)
+                  and message.get("command")=="delete-share" and code in deletion_reasons
+                  else "request-rejected-or-conflict"}
     except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         result = {"ok": False, "schema_version": 1, "error": "write-broker-unavailable"}
     try:

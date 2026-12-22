@@ -253,6 +253,38 @@ class BrokerTest(unittest.TestCase):
             self.assertTrue(pub.call_args.kwargs["edit_decommissioned"])
             self.assertGreaterEqual(deps.call_count,2)
 
+    def test_delete_share_requires_verified_decommission_and_no_dependencies(self):
+        message=dict(command="delete-share",node=NODE,share_id=SID,expected_revision=1)
+        self.store.list.return_value={"errors":[],"operations":[]}
+        self.store.attachments.return_value=[]
+        with patch.object(cm,"check_standalone",return_value=NODE), \
+             patch.object(cm,"local_writer_lock",side_effect=lambda _:contextlib.nullcontext()), \
+             patch.object(cm,"list_definitions",return_value=[self.record]), \
+             patch.object(w.watcher,"observe",return_value={"inventory_complete_for_absence":True}), \
+             patch.object(w.share_apply,"checked_row",return_value={"registration":"present"}) as row, \
+             patch.object(w.share_teardown,"dependencies_clear"), \
+             patch.object(w.share_teardown,"mount_safe"), \
+             patch.object(w.share_teardown,"verify_removed") as removed, \
+             patch.object(cm,"delete_definition_locked",return_value=SID) as delete:
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            row.return_value={"registration":"absent","findings":["missing-registration"]}
+            removed.side_effect=cm.ConfigError("credential-remains")
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            removed.side_effect=None
+            self.store.list.return_value["operations"]=[{"request":{"scope":{"share_id":SID}},"state":{"status":"uncertain"}}]
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            self.store.list.return_value["operations"]=[]
+            self.store.attachments.return_value=[{"share_id":SID}]
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            delete.assert_not_called()
+            self.store.attachments.return_value=[]
+            self.assertEqual(self.call(message),{"deleted_share_id":SID})
+            delete.assert_called_once()
+
     def test_credential_failure_response_never_echoes_secret(self):
         left,right=socket.socketpair()
         with left,right:

@@ -62,7 +62,7 @@ ATTACH_CODES = {
     "attachment-disable-startup": {"succeeded": {"attachment-startup-disabled","attachment-startup-already-disabled"}},
 }
 for codes in ATTACH_CODES.values():
-    codes.update(blocked={"attachment-preconditions-failed"},
+    codes.update(blocked={"attachment-preconditions-failed"} | attachment_apply.BLOCK_REASONS,
                  uncertain={"attachment-outcome-uncertain","abandoned-claim"})
 ACTION_CODES = {**SHARE_CODES, **ATTACH_CODES}
 MUTATING_ACTIONS = share_apply.ACTIONS | attachment_apply.ACTIONS

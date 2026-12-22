@@ -16,6 +16,13 @@ import watcher
 
 ACTIONS = {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"} | policy.ACTIONS
 need = cm.require
+BLOCK_REASONS = {"guest-not-stopped", "guest-owner-changed", "guest-owner-not-allowed",
+    "guest-path-still-referenced", "vm-device-still-referenced", "vm-mapping-still-referenced",
+    "attachment-unit-remains", "attachment-unit-active-or-overridden", "attachment-unit-identity-mismatch",
+    "attachment-unit-state-unverified", "attachment-unit-absence-unverified",
+    "attachment-startup-not-inactive", "attachment-still-attached", "attachment-inventory-unverified",
+    "attachment-identity-unverified", "attachment-not-desired", "attachment-detach-not-desired",
+    "share-not-mounted", "share-not-registered"}
 ENV = share_apply.ENV
 LEGACY = cm.PVE_ROOT / "share-manager" / "attachments"
 
@@ -248,7 +255,8 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 return "succeeded",{"attachment-register":"attachment-registered",
                                     "attachment-attach":"attachment-attached",
                                     "attachment-detach":"attachment-detached"}[action],{**result,"changed":True}
-    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
         if attempted:
             return "uncertain","attachment-outcome-uncertain",None
-        return "blocked","attachment-preconditions-failed",None
+        code=str(exc) if isinstance(exc,cm.ConfigError) and str(exc) in BLOCK_REASONS else "attachment-preconditions-failed"
+        return "blocked",code,None

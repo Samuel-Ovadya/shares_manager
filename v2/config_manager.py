@@ -387,6 +387,19 @@ def publish_definition(directory, candidate, expected_revision, node, recheck, *
                 pass
 
 
+def delete_definition_locked(directory, record, recheck):
+    """Delete only the verified desired JSON, under the caller's writer lock."""
+    validate_share(record)
+    require(any(r == record for r in list_definitions(directory)), "Share definition changed")
+    target = directory / (record["id"] + ".json")
+    recheck()
+    require(read_json(target) == record, "Share definition changed")
+    target.unlink()
+    require(not os.path.lexists(target), "Share deletion outcome uncertain")
+    recheck()
+    return record["id"]
+
+
 def apply_standalone(candidate, expected_revision):
     require(os.geteuid() == 0, "Configuration publication requires root")
     node = check_standalone()

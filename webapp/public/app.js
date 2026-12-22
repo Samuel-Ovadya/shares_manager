@@ -366,6 +366,29 @@ function shareActions(n,s,mode){
     });
     if(mount===false&&s.service_enabled===false)make('Remove local registration',async()=>approved(n.node,await operation({...base,command:'prepare-action',action:'share-remove'})));
   }
+  if(effects)make('Delete share',async()=>{
+    if(!window.confirm('Permanently delete the share definition for '+(s.name??s.id)+'? Local registration and credentials will be removed if present. NAS files will not be deleted.'))return;
+    if(mode==='clustered'){
+      const catalog=await operation({node:n.node,command:'catalog'});
+      const record=catalog.shares.find(r=>r.id===s.id);
+      if(!record||record.revision!==s.desired_revision||record.distribution!=='selected-nodes'||Object.keys(record.nodes).length!==1||!Object.hasOwn(record.nodes,n.node))
+        throw Error('Decommission and deassign other assigned nodes first; all-eligible deletion is not supported');
+    }
+    if((last?.nodes??[n]).some(peer=>(peer.attachments??[]).some(a=>a.share_id===s.id)))
+      throw Error('Remove all attachments referencing this share first');
+    if(!verified&&s.registration!=='absent')throw Error('Share registration is unverified');
+    if(verified&&(mount!==false||s.service_enabled!==false))
+      throw Error('Unmount the share and disable startup (Manual or Auto policy) first');
+    if(verified)await executeAction(base,'prepare-action','share-remove');
+    try{
+      const r=await operation({...base,command:'delete-share'});
+      if(r.deleted_share_id!==s.id)throw Error('Deletion not confirmed');
+      set('write-result','Share definition deleted');
+    }catch(e){
+      if(verified)throw Error('Local registration removed; share definition deletion not confirmed: '+e.message);
+      throw e;
+    }
+  });
   return wrap;
 }
 function options(select,items){
@@ -561,12 +584,18 @@ function attachmentActions(n,a,mode){
       const next=await policy(enabled||a.desired_attached===true,enabled);
       await executeAction(next,'prepare-attachment-action',enabled?'attachment-enable-startup':'attachment-disable-startup');
   });
-  if(effects&&a.registration!=='conflict'&&a.configured!==true&&a.service_enabled!==true){
+  if(effects&&(verified||a.registration==='not-observed')){
     const b=document.createElement('button');b.className='secondary';b.textContent='Remove attachment';b.disabled=writeBusy;
     b.addEventListener('click',()=>writeFlow(async()=>{
-      if(!window.confirm('Remove this detached attachment definition?'))return;
+      if(!window.confirm('Remove this attachment? The guest must be stopped. Startup will be disabled and the device detached if configured. No guest or NAS files will be deleted.'))return;
+      if(verified&&typeof a.configured!=='boolean')throw Error('Attachment device state is unverified');
       const next=a.desired_attached||a.startup_enabled?await policy(false,false):base;
+      if(verified){
+        await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
+        if(a.configured===true)await executeAction(next,'prepare-attachment-action','attachment-detach');
+      }
       await executeAction(next,'prepare-attachment-action','attachment-remove');
+      set('write-result','Attachment removed');
     }));wrap.append(b);
   }
   return wrap;

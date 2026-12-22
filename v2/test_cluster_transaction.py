@@ -59,6 +59,28 @@ class NativeTransactionTests(unittest.TestCase):
             with self.assertRaises(cm.ConfigError):
                 self.call("deassign-local-share",share_id=sid,expected_revision=2,legacy_fingerprint=self.legacy)
 
+    def test_native_delete_last_share(self):
+        self.record={**self.record,"distribution":"selected-nodes","nodes":{NODE:{"mount_policy":"manual"}}}
+        self.call("publish-share",candidate=self.record,expected_revision=0)
+        sid=self.record["id"]
+        def delete(rev=1):
+            return self.call("delete-last-share",share_id=sid,expected_revision=rev,legacy_fingerprint=self.legacy)
+        with patch.object(ct.share_teardown,"artifacts",return_value=[Path(self.tmp.name)/"remnant"]), \
+             patch.object(ct.share_teardown,"mount_safe"):
+            remnant=Path(self.tmp.name)/"remnant"
+            remnant.touch()
+            with self.assertRaises(cm.ConfigError):
+                delete()
+            remnant.unlink()
+            with self.assertRaises(cm.ConfigError):
+                delete(2)
+            self.call("publish-attachment",candidate=self.attachment,expected_revision=0,legacy_fingerprint=self.legacy)
+            with self.assertRaises(cm.ConfigError):
+                delete()
+            (self.attachment_dir/(self.attachment["id"]+".json")).unlink()
+            self.assertEqual(delete()["deleted_share_id"],sid)
+            self.assertEqual(cm.list_definitions(self.directory),[])
+
     def test_native_transaction_catalog_and_preview_queue(self):
         self.call("publish-share",candidate=self.record,expected_revision=0)
         request=q.prepare([self.record],NODE,self.record["id"])
