@@ -24,11 +24,11 @@ BLOCKERS = {"identity-conflict", "mount-conflict", "unexpected-local-registratio
             "unmanaged-local-share", "nas-unreachable", "service-failed"}
 
 
-def plan(req, observation):
+def plan(req, observation, *, mode="standalone"):
     """Produce non-executable candidate descriptions, never CLI argv or repairs."""
     q.need(observation.get("ok") is True and observation.get("read_only") is True
            and observation.get("node") == req["target_node"]
-           and observation.get("mode") == "standalone", "invalid-observation")
+           and observation.get("mode") == mode and mode in ("standalone","clustered"), "invalid-observation")
     if req["scope"]["kind"] == "node":
         q.need(observation["catalog_fingerprint"] == req["expected"]["catalog_fingerprint"],
                "desired-configuration-changed")
