@@ -53,6 +53,10 @@ echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enro
 read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
 [[ $answer == INSTALL ]] || die 'Cancelled'
 trap 'echo "Install interrupted. Run deploy/cleanup.sh for inventory; no automatic destructive rollback." >&2' ERR
+# Canonical mount parent is required by the guarded registration preflight.
+# Never chmod or replace an existing directory or mount.
+if [[ ! -e /mnt/nas && ! -L /mnt/nas ]]; then install -d -m 0755 /mnt/nas; fi
+[[ -d /mnt/nas && ! -L /mnt/nas && $(stat -c %u /mnt/nas) == 0 ]] || die 'Unsafe canonical mount parent'
 install -d -m 0755 /opt/pveshare-api
 install -d -m 0700 /etc/share_manager /etc/share_manager/shares /etc/share_manager/credentials /etc/pveshare-api
 mkdir -p /etc/pve/share-manager/{shares,attachments,attachment-definitions,operations}
