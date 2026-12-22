@@ -25,9 +25,16 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
   const sid='a'.repeat(32);
   let rec={id:sid,revision:1,name:'work',server:'nas.invalid',distribution:'selected-nodes',
     nodes:{a:{mount_policy:'always'},b:{mount_policy:'always'},offline:{mount_policy:'always'}}};
+  let active=false,guestFailure=false;
   const fetch=async(path,opts)=>{
     assert.equal(path,'/api/v1/ops');
     const m=JSON.parse(opts.body);messages.push(m);
+    // Match the real WebApp single-flight gate: a concurrent operation fails.
+    if(active)return {ok:false,status:429,json:async()=>({error:'write-busy'})};
+    active=true;
+    await Promise.resolve();
+    active=false;
+    if(guestFailure&&m.command==='guest-catalog')return {ok:false,status:429,json:async()=>({error:'write-busy'})};
     if(m.command==='create-share')return {ok:true,json:async()=>({ok:true,share:rec})};
     if(m.command==='catalog')return {ok:true,json:async()=>({ok:true,shares:[rec]})};
     if(m.command==='guest-catalog')return {ok:true,json:async()=>({ok:true,guests:[{vmid:'111',node:'b',type:'vm',name:'test-vm'}]})};
@@ -83,7 +90,15 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
   assert.equal(el('credential-dialog').open,true);
   assert.match(el('credential-target').textContent,/· c$/);
   el('credential-cancel').emit('click');
+  guestFailure=true;
   await context.loadGuests();
+  assert.match(el('attach-note').textContent,/write-busy/);
+  runInNewContext('refreshAttachmentOptions(data)',context);
+  assert.match(el('attach-note').textContent,/write-busy/);
+  assert.equal(el('create-attachment').querySelector('button').disabled,true);
+  guestFailure=false;
+  await context.loadGuests();
+  assert.deepEqual(messages.slice(-2).map(m=>m.command),['guest-catalog','catalog']);
   assert.match(el('attach-vmid').options[1].textContent,/test-vm \(111\)/);
   el('attach-vmid').value='111';el('attach-vmid').emit('change');
   assert.equal(check('attach-nodes','b').checked,true);

@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
-let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,attachmentEditTarget=null;
+let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
 function boolean(v,yes,no){return v===true?pill(yes,'good'):v===false?pill(no,'neutral'):pill('Unknown','neutral');}
@@ -377,20 +377,28 @@ function shareCovers(share,nodes){
 }
 async function loadGuests(){
   const route=routeNode(last,new Set());
-  if(!route||guestLoading)return;
-  guestLoading=true;el('refresh-guests').disabled=true;
+  if(guestLoading)return;
+  if(!route){guestLoadError='No verified node available. Refresh the dashboard and retry.';refreshAttachmentOptions(last);return;}
+  if(writeBusy){guestLoadError='Another operation is running. Retry after it completes.';refreshAttachmentOptions(last);return;}
+  guestLoading=true;guestLoadError=null;el('refresh-guests').disabled=true;
+  refreshAttachmentOptions(last);
   try{
-    const [guests,catalog]=await Promise.all([
-      operation({command:'guest-catalog',node:route.node}),
-      operation({command:'catalog',node:route.node})]);
+    // Both the WebApp and the private node API deliberately reject overlapping
+    // operation requests. Read the two catalogs sequentially.
+    const guests=await operation({command:'guest-catalog',node:route.node});
+    const catalog=await operation({command:'catalog',node:route.node});
+    if(!Array.isArray(guests.guests)||!Array.isArray(catalog.shares))
+      throw Error('invalid-catalog-response');
     const before=guestInventory?.find(g=>g.vmid===el('attach-vmid').value);
     guestInventory=guests.guests;guestShares=catalog.shares;
     options(el('attach-vmid'),[['','Select a guest'],...guestInventory.map(g=>[g.vmid,(g.name||'Guest')+' ('+g.vmid+') · '+g.node])]);
     const after=guestInventory.find(g=>g.vmid===el('attach-vmid').value);
     if(after?.node!==before?.node)attachSelected=after?new Set([...(attachSelected??[]),after.node]):null;
-    refreshAttachmentOptions(last);
-  }catch(e){guestInventory=[];guestShares=[];refreshAttachmentOptions(last);set('attach-note','Guest inventory unavailable. Refresh guests to retry.');}
-  finally{guestLoading=false;el('refresh-guests').disabled=false;}
+  }catch(e){
+    guestInventory=[];guestShares=[];attachSelected=null;
+    options(el('attach-vmid'),[['','Select a guest']]);
+    guestLoadError='Guest inventory unavailable ('+e.message+'). Refresh guests to retry.';
+  }finally{guestLoading=false;el('refresh-guests').disabled=false;refreshAttachmentOptions(last);}
 }
 el('refresh-guests').addEventListener('click',()=>loadGuests());
 el('attach-vmid').addEventListener('change',()=>{
@@ -406,8 +414,8 @@ function refreshAttachmentOptions(data){
     const owner=members.find(n=>n.node===guest?.node&&n.current);
     const shares=guest?guestShares.filter(s=>shareCovers(s,selected)):[];
     options(el('attach-share'),shares.map(s=>[s.id,s.name??s.id]));
-    el('create-attachment').querySelector('button').disabled=writeBusy||!owner||!validSelection(data,selected)||!shares.length;
-    set('attach-note',!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Assign a share to every selected node first.':'Share must be provisioned on each allowed node.');
+    el('create-attachment').querySelector('button').disabled=writeBusy||guestLoading||!!guestLoadError||!owner||!validSelection(data,selected)||!shares.length;
+    set('attach-note',guestLoading?'Loading guest inventory…':guestLoadError??(guestInventory?.length===0?'No guests found on verified nodes.':!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Assign a share to every selected node first.':'Share must be provisioned on each allowed node.'));
   };
   nodeChecklist(el('attach-nodes'),guest?members:[],selected,sync,new Set(guest?[guest.node]:[]));
   sync();
