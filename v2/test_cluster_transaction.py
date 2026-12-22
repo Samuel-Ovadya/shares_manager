@@ -32,6 +32,33 @@ class NativeTransactionTests(unittest.TestCase):
                   legacy_fingerprint=lambda:self.legacy)}
     def call(self,command,**fields):
         return self.transaction({"command":command,"node":self.scope.node,**fields})
+    def test_native_deassignment_is_local_only_and_guarded(self):
+        self.record={**self.record,"distribution":"selected-nodes",
+                     "nodes":{NODE:{"mount_policy":"always"},"pve02":{"mount_policy":"manual"}}}
+        self.call("publish-share",candidate=self.record,expected_revision=0)
+        sid=self.record["id"]
+        candidate={**self.record,"revision":2,"nodes":{"pve02":{"mount_policy":"manual"}}}
+        with self.assertRaises(cm.ConfigError):
+            self.call("publish-share",candidate=candidate,expected_revision=1)
+        with patch.object(ct.share_teardown,"artifacts",return_value=[Path(self.tmp.name)/"remnant"]), \
+             patch.object(ct.share_teardown,"mount_safe"):
+            remnant=Path(self.tmp.name)/"remnant"
+            remnant.touch()
+            with self.assertRaises(cm.ConfigError):
+                self.call("deassign-local-share",share_id=sid,expected_revision=1,legacy_fingerprint=self.legacy)
+            remnant.unlink()
+            with self.assertRaises(cm.ConfigError):
+                self.call("deassign-local-share",share_id=sid,expected_revision=1,legacy_fingerprint="f"*64)
+            self.call("publish-attachment",candidate=self.attachment,expected_revision=0,legacy_fingerprint=self.legacy)
+            with self.assertRaises(cm.ConfigError):
+                self.call("deassign-local-share",share_id=sid,expected_revision=1,legacy_fingerprint=self.legacy)
+            (self.attachment_dir/(self.attachment["id"]+".json")).unlink()
+            result=self.call("deassign-local-share",share_id=sid,expected_revision=1,legacy_fingerprint=self.legacy)
+            self.assertEqual(result["share"],candidate)
+            self.scope=cc.Scope("pve02","clustered",self.scope.members)
+            with self.assertRaises(cm.ConfigError):
+                self.call("deassign-local-share",share_id=sid,expected_revision=2,legacy_fingerprint=self.legacy)
+
     def test_native_transaction_catalog_and_preview_queue(self):
         self.call("publish-share",candidate=self.record,expected_revision=0)
         request=q.prepare([self.record],NODE,self.record["id"])

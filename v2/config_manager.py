@@ -298,7 +298,7 @@ def local_writer_lock(path):
             os.close(fd)
 
 
-def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None, edit_decommissioned=False):
+def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None, edit_decommissioned=False, deassign_local_node=False):
     """Validate one CAS publication with no runtime side effects."""
     validate_collection(records)
     validate_share(candidate)
@@ -327,15 +327,22 @@ def proposed_catalog(records, candidate, expected_revision, node, *, eligible_no
         require(not edit_decommissioned or eligible_nodes is None, "Identity edit requires standalone verified absence")
         require(all(old[key] == candidate[key] for key in immutable),
                 "Identity, location and credential reference changes require a dedicated workflow")
-        require(not (old["distribution"] == "all-eligible-nodes" and
-                     candidate["distribution"] == "selected-nodes")
-                and (candidate["distribution"] == "all-eligible-nodes"
-                     or set(old["nodes"]) <= set(candidate["nodes"])),
-                "Node assignment removal requires a dedicated workflow")
+        if deassign_local_node:
+            require(eligible_nodes is not None and old["distribution"] == candidate["distribution"] == "selected-nodes"
+                    and node in old["nodes"] and len(old["nodes"])>1
+                    and candidate["nodes"]=={n:p for n,p in old["nodes"].items() if n!=node}
+                    and candidate["default_mount_policy"]==old["default_mount_policy"]
+                    and not edit_decommissioned,"Invalid local deassignment")
+        else:
+            require(not (old["distribution"] == "all-eligible-nodes" and
+                         candidate["distribution"] == "selected-nodes")
+                    and (candidate["distribution"] == "all-eligible-nodes"
+                         or set(old["nodes"]) <= set(candidate["nodes"])),
+                    "Node assignment removal requires a dedicated workflow")
     return validate_collection([item for item in records if item["id"] != candidate["id"]] + [candidate])
 
 
-def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None, edit_decommissioned=False):
+def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None, edit_decommissioned=False, deassign_local_node=False):
     """Publish under the caller's exclusive writer lock; roster is verified externally."""
     temp = None
     try:
@@ -345,7 +352,7 @@ def publish_definition(directory, candidate, expected_revision, node, recheck, *
             require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
         exists = os.path.lexists(directory)
         records = list_definitions(directory) if exists else []
-        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes, edit_decommissioned=edit_decommissioned)
+        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes, edit_decommissioned=edit_decommissioned, deassign_local_node=deassign_local_node)
         require(recheck() == node, "Deployment changed; refusing write")
         if not exists:
             parent.mkdir(exist_ok=True)

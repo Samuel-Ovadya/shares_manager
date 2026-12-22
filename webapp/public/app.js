@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
-let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null;
+let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
 function boolean(v,yes,no){return v===true?pill(yes,'good'):v===false?pill(no,'neutral'):pill('Unknown','neutral');}
@@ -17,13 +17,54 @@ function clear(message){
   set('node-detail','Membership unverified');set('timestamp','No current observations');set('mode','No verified live inventory');
   rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
 }
+function memberNodes(data){
+  if(!data?.roster_verified||!(data.mode==='standalone'||data.mode==='clustered'&&clusterCatalog))return [];
+  return (data.nodes??[]).filter(n=>typeof n.member_online==='boolean');
+}
+function routeNode(data,selected){
+  const members=memberNodes(data).filter(n=>n.current);
+  return members.find(n=>selected.has(n.node))??members[0]??null;
+}
+function nodeChecklist(container,members,selected,onChange,locked=new Set()){
+  container.replaceChildren();
+  const byName=new Map(members.map(n=>[n.node,n]));
+  const names=[...new Set([...byName.keys(),...selected])].sort();
+  for(const name of names){
+    const n=byName.get(name),label=document.createElement('label'),input=document.createElement('input');
+    input.type='checkbox';input.checked=selected.has(name);input.disabled=locked.has(name);
+    input.setAttribute('aria-label',name);
+    input.addEventListener('change',()=>{
+      if(input.checked)selected.add(name);else selected.delete(name);
+      onChange();
+    });
+    label.append(input,document.createTextNode(name+(n?.current?'':n?' (unavailable)':' (not in verified roster)')));
+    container.append(label);
+  }
+}
+function validSelection(data,selected){
+  const known=new Set(memberNodes(data).map(n=>n.node));
+  return selected.size>0&&[...selected].every(n=>known.has(n))&&!!routeNode(data,selected);
+}
+function renderCreateNodes(data){
+  const members=memberNodes(data);
+  if(createSelected===null&&members.some(n=>n.current))createSelected=new Set([members.find(n=>n.current).node]);
+  const selected=createSelected??new Set();
+  const sync=()=>{el('create-share').querySelector('button').disabled=writeBusy||!validSelection(data,selected);};
+  nodeChecklist(el('create-nodes'),members,selected,sync);
+  sync();
+}
+function provisionableNodes(data,names){
+  if(!(data?.mode==='standalone'||clusterEffects))return [];
+  const wanted=new Set(names);
+  return memberNodes(data).filter(n=>n.current&&wanted.has(n.node)).map(n=>n.node);
+}
 function render(data){
   last=data;
   const nodes=data.nodes??[],current=nodes.filter(n=>n.current),known=data.roster_verified;
   const complete=known&&data.current_node_count===data.expected_node_count&&current.every(n=>n.complete_for_absence===true);
   const shares=current.flatMap(n=>(n.shares??[]).filter(s=>s.registration==='present'));
   const attachments=current.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership==='local'));
-  if(writeEnabled){const sel=el('create-node'),old=sel.value;sel.replaceChildren();for(const n of current.filter(n=>data.mode==='standalone'||(data.mode==='clustered'&&clusterCatalog))){const o=document.createElement('option');o.value=n.node;o.textContent=n.node;sel.append(o);}if([...sel.options].some(o=>o.value===old))sel.value=old;el('create-share').querySelector('button').disabled=!sel.options.length||writeBusy;}
+  if(writeEnabled)renderCreateNodes(data);
   if(writeEnabled)refreshAttachmentOptions(data);
   set('mode',data.mode?data.mode+' · '+(data.kind==='extended'?'connectivity observation':'base observation'):'Membership unknown');
   set('node-count',known?data.current_node_count+' / '+data.expected_node_count:'—');
@@ -98,11 +139,12 @@ async function writeFlow(fn){
   try{await fn();}catch(e){set('write-result',e.message+' — refresh and inspect before retrying.');}
   finally{writeBusy=false;if(!document.hidden)refresh(false);}
 }
-function showCredentialDialog(n,s,update=false){
+function showCredentialDialog(n,s,update=false,nodes=null){
   if(writeBusy||el('credential-dialog').open)return;
   credentialTarget={node:n.node,share_id:s.id,expected_revision:s.desired_revision};
+  credentialNodes=update?[n.node]:(nodes??[n.node]);
   el('credential-form').reset();
-  set('credential-target',(s.name??s.id)+' · '+n.node);
+  set('credential-target',(s.name??s.id)+' · '+credentialNodes.join(', '));
   set('credential-heading',update?'Change SMB credentials':'Provision SMB credentials');
   set('credential-submit',update?'Save credentials':'Provision credentials');
   el('credential-submit').disabled=update;
@@ -121,21 +163,31 @@ function showCredentialDialog(n,s,update=false){
 el('credential-cancel').addEventListener('click',()=>el('credential-dialog').close());
 el('credential-dialog').addEventListener('close',()=>{
   el('credential-form').reset();
-  credentialTarget=null;
+  credentialTarget=null;credentialNodes=null;
 });
 el('credential-form').addEventListener('submit',e=>{
   e.preventDefault();
   if(!credentialTarget||writeBusy)return;
-  const target=credentialTarget;
+  const target=credentialTarget,targets=[...(credentialNodes??[target.node])];
   const username=el('credential-username').value,password=el('credential-password').value;
   // Clear the DOM immediately; the secret is only used for this one request.
   el('credential-form').reset();
   el('credential-dialog').close();
   writeFlow(async()=>{
-    set('write-result','Provisioning credentials on '+target.node+'…');
-    const r=await operation({command:target.update_token?'update-credentials':'provision-credentials',...target,username,password});
-    if(r.credential?.readiness!=='provisioned')throw Error('Credential provisioning unverified');
-    set('write-result','Credentials '+(target.update_token?'updated':'provisioned')+' on '+target.node+(target.update_token?' — takes effect on the next mount.':' — automatic registration pending.'));
+    const succeeded=[],failed=[];
+    for(const node of targets){
+      set('write-result','Submitting credentials on '+node+'…');
+      try{
+        const r=await operation({command:target.update_token?'update-credentials':'provision-credentials',...target,node,username,password});
+        if(r.credential?.readiness!=='provisioned')throw Error('Credential provisioning unverified');
+        succeeded.push(node);
+      }catch{failed.push(node);}
+    }
+    set('write-result','Credentials '+(target.update_token?'updated':'provisioned')+
+      (succeeded.length?' on '+succeeded.join(', '):' on no nodes')+
+      (target.update_token?' — takes effect on the next mount.':' — automatic registration pending on successful nodes.')+
+      (failed.length?' Failed or uncertain: '+failed.join(', ')+'. Inspect each node before retrying.':''));
+
   });
 });
 function showShareEdit(n,s,mode){
@@ -151,7 +203,39 @@ function showShareEdit(n,s,mode){
   set('share-edit-note',canEdit?'Endpoint edits require no local credentials, mounts or attachments.':
     mode==='clustered'?'Endpoint editing requires verified decommission on every assigned node; not enabled on clusters yet.':
     'Detach/remove attachments, unmount, disable startup and remove local registration before editing the endpoint.');
+  el('share-edit-nodes').replaceChildren();
+  set('share-edit-node-note','Loading current assignments…');
+  el('share-edit-nodes-save').disabled=true;
+  const target=shareEditTarget;
   el('share-edit-dialog').showModal();
+  operation({command:'catalog',node:n.node}).then(r=>{
+    if(shareEditTarget!==target)return;
+    const record=r.shares.find(x=>x.id===s.id);
+    if(!record||record.revision!==s.desired_revision)throw Error('Share changed; refresh and reopen Edit');
+    const members=memberNodes(last);
+    const selected=new Set(record.distribution==='selected-nodes'?Object.keys(record.nodes):members.map(x=>x.node));
+    target.record=record;target.selection=selected;target.original=new Set(selected);
+    const locked=new Set();
+    if(record.distribution!=='selected-nodes'||mode==='standalone'||!clusterEffects){
+      for(const name of selected)locked.add(name);
+    }else{
+      for(const name of selected){
+        const member=members.find(x=>x.node===name);
+        const row=member?.shares?.find(x=>x.id===s.id);
+        if(!member?.current||member.complete_for_absence!==true||member.warning_count!==0||
+           row?.registration!=='absent'||row.credential_readiness!=='missing')locked.add(name);
+      }
+    }
+    const sync=()=>{
+      const changed=selected.size!==target.original.size||[...selected].some(x=>!target.original.has(x));
+      el('share-edit-nodes-save').disabled=record.distribution!=='selected-nodes'||!changed||!validSelection(last,selected);
+    };
+    nodeChecklist(el('share-edit-nodes'),members,selected,sync,locked);
+    set('share-edit-node-note',record.distribution==='all-eligible-nodes'?'Global distribution is not editable with this checklist.':
+      mode==='standalone'?'Standalone: the local node is required.':
+      'New assignments inherit the default policy. To deselect a node, first detach/remove its attachments, unmount, disable startup and remove local registration. Unavailable and registered nodes are locked.');
+    sync();
+  }).catch(e=>{if(shareEditTarget===target)set('share-edit-node-note',e.message);});
 }
 el('share-edit-cancel').addEventListener('click',()=>el('share-edit-dialog').close());
 el('share-edit-dialog').addEventListener('close',()=>{shareEditTarget=null;});
@@ -160,6 +244,33 @@ el('share-edit-credentials').addEventListener('click',()=>{
   const {n,s}=shareEditTarget;
   el('share-edit-dialog').close();
   showCredentialDialog(n,s,s.registration==='present');
+});
+el('share-edit-nodes-save').addEventListener('click',async()=>{
+  if(!shareEditTarget?.record||el('share-edit-nodes-save').disabled||writeBusy)return;
+  const {n,s,record,selection,original}=shareEditTarget;
+  const desired=new Set(selection),added=[...desired].filter(x=>!original.has(x)),removed=[...original].filter(x=>!desired.has(x));
+  const route=routeNode(last,desired);
+  if(!validSelection(last,desired)||!route)return;
+  if(!window.confirm('Update assigned nodes? Add: '+(added.join(', ')||'none')+'; remove: '+(removed.join(', ')||'none')+'. No automatic unmount or detach.'))return;
+  const available=provisionableNodes(last,added);
+  el('share-edit-dialog').close();
+  let provision=null;
+  await writeFlow(async()=>{
+    let revision=record.revision,done=[];
+    try{
+      if(added.length){
+        const r=await operation({command:'set-share-nodes',node:route.node,share_id:s.id,expected_revision:revision,nodes:[...new Set([...original,...added])]});
+        revision=r.share.revision;done.push('added '+added.join(', '));
+      }
+      for(const node of removed){
+        const r=await operation({command:'deassign-share-node',node,share_id:s.id,expected_revision:revision});
+        revision=r.share.revision;done.push('removed '+node);
+      }
+      set('write-result','Assignments saved. New nodes register after credential provisioning.');
+      if(available.length)provision={...s,desired_revision:revision};
+    }catch(e){throw Error('Assignment update '+(done.length?'partially saved ('+done.join('; ')+')':'not confirmed')+': '+e.message);}
+  });
+  if(provision)showCredentialDialog({node:available[0]},provision,false,available);
 });
 el('share-edit-form').addEventListener('submit',e=>{
   e.preventDefault();
@@ -211,10 +322,7 @@ function shareActions(n,s,mode){
   const base={node:n.node,share_id:s.id,expected_revision:s.desired_revision};
   const effects=mode==='standalone'||clusterEffects;
   if(s.assignment!=='assigned'){
-    if(mode==='clustered'&&s.assignment==='unassigned')make('Assign to node',async()=>{
-      if(!window.confirm('Assign desired share to '+n.node+'? Registration follows after credentials are provisioned.'))return;
-      await operation({...base,command:'assign-node',policy:'on-demand'});
-    });
+    if(mode==='clustered'&&s.assignment==='unassigned')make('Edit nodes',()=>showShareEdit(n,s,mode),true);
     if(!wrap.childNodes.length)wrap.textContent='Unavailable';
     return wrap;
   }
@@ -317,14 +425,23 @@ el('create-attachment').addEventListener('submit',e=>{e.preventDefault();writeFl
   set('write-result','Attachment definition created: '+r.attachment.id);
   el('attach-vmid').value='';el('attach-subdir').value='';el('attach-path').value='';
 });});
-el('create-share').addEventListener('submit',e=>{e.preventDefault();writeFlow(async()=>{
-  if(!window.confirm('Create share definition? Registration follows after credentials are provisioned. No mount will occur.'))return;
-  const bytes=crypto.getRandomValues(new Uint8Array(16));
-  const share_id=[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
-  const r=await operation({command:'create-share',node:el('create-node').value,share_id,name:el('create-name').value,server:el('create-server').value,policy:el('create-policy').value});
-  set('write-result','Definition created: '+r.share.id+' — select Provision credentials on the share row before registration.');
-  el('create-name').value='';el('create-server').value='';
-});});
+el('create-share').addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(writeBusy||!createSelected||!validSelection(last,createSelected))return;
+  const selected=[...createSelected],route=routeNode(last,createSelected),available=provisionableNodes(last,selected);
+  const name=el('create-name').value,server=el('create-server').value,policy=el('create-policy').value;
+  if(!window.confirm('Create share on '+selected.join(', ')+'? Registration follows after credentials are provisioned. No mount will occur.'))return;
+  let created=null;
+  await writeFlow(async()=>{
+    const bytes=crypto.getRandomValues(new Uint8Array(16));
+    const share_id=[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
+    const r=await operation({command:'create-share',node:route.node,nodes:selected,share_id,name,server,policy});
+    created={id:r.share.id,name:r.share.name,desired_revision:r.share.revision};
+    set('write-result','Definition created on '+selected.join(', ')+'. Offline nodes will need credentials when reachable.');
+    el('create-name').value='';el('create-server').value='';
+  });
+  if(created&&available.length)showCredentialDialog({node:available[0]},created,false,available);
+});
 async function initialize(){
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
     writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;

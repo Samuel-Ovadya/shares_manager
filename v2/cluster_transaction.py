@@ -18,6 +18,7 @@ import cluster_catalog as cc
 import config_manager as cm
 import operation_queue as q
 import watcher
+import share_teardown
 
 EFFECTS = q.MUTATING_ACTIONS | {"reconcile-apply"}
 MAX = 65536
@@ -87,6 +88,7 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
     fields = {
         "check": set(),
         "publish-share": {"candidate", "expected_revision"},
+        "deassign-local-share": {"share_id", "expected_revision", "legacy_fingerprint"},
         "publish-attachment": {"candidate", "expected_revision", "legacy_fingerprint"},
         "queue-list": set(),
         "queue-get": {"operation_id"},
@@ -116,12 +118,36 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
         cm.require(expected.mode == "clustered", "cluster-only-effect-command")
     if cmd == "check":
         return {"node":expected.node,"mode":expected.mode}
-    if cmd in ("publish-share", "publish-attachment"):
+    if cmd in ("publish-share", "publish-attachment", "deassign-local-share"):
         # Prevent metadata changes during any active cluster operation. Queue
         # directories are shared; malformed evidence is a blocking condition.
         records=cluster_queue_records(queue_root,directory,guard)
         effect_reservation_clear(records)
         cm.require(not any(r["state"]["status"]=="running" for r in records),"active-or-unverified-operation")
+        if cmd == "deassign-local-share":
+            # Root-only native transaction, invoked by the node-local broker
+            # while it holds all infrastructure locks around verified absence.
+            cm.require(expected.mode=="clustered" and cm.matches(cm.ID,message["share_id"])
+                       and type(message["expected_revision"]) is int, "deassignment-scope-unverified")
+            record=next((r for r in cm.list_definitions(directory) if r["id"]==message["share_id"]),None)
+            cm.require(record is not None and record["revision"]==message["expected_revision"]
+                       and record["distribution"]=="selected-nodes" and expected.node in record["nodes"]
+                       and len(record["nodes"])>1,"deassignment-revision-or-scope-changed")
+            candidate=cm.validate_share({**record,"revision":record["revision"]+1,
+                       "nodes":{n:p for n,p in record["nodes"].items() if n!=expected.node}})
+            def recheck():
+                guard()
+                cm.require(cm.matches(q.SHA,message["legacy_fingerprint"]) and
+                           legacy_fingerprint()==message["legacy_fingerprint"],"legacy-attachment-changed")
+                roster=owners()
+                cm.require(not any(r["share_id"]==record["id"] and am.owner(r,roster) in (None,expected.node)
+                                   for r in am.list_definitions(attachment_directory)),"local-or-unknown-attachment-reference")
+                cm.require(not any(os.path.lexists(p) for p in share_teardown.artifacts(record)),
+                           "local-registration-or-credential-remains")
+                share_teardown.mount_safe(record,False)
+                return guard()
+            return {"share":cm.publish_definition(directory,candidate,record["revision"],expected.node,recheck,
+                          eligible_nodes=expected.members,deassign_local_node=True)}
         if cmd == "publish-attachment":
             candidate = am.validate(message["candidate"])
             shares = cm.list_definitions(directory)

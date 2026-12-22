@@ -20,7 +20,7 @@ done
 python3 -B -c 'import sys; sys.path.insert(0,"/opt/pveshare-api"); import config_manager as cm; print("Standalone node:",cm.check_standalone())'
 host=/opt/pveshare-api
 dashboard=/opt/pveshare-web/dashboard
-host_files=(config_manager.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py)
+host_files=(config_manager.py cluster_transaction.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py)
 ct_files=(server.mjs write-client.mjs public/index.html public/app.js public/style.css)
 [[ -d "$host" && ! -L "$host" && $(stat -c %u "$host") == 0 ]]
 for f in "${host_files[@]}"; do

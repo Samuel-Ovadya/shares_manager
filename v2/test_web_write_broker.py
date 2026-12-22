@@ -36,6 +36,61 @@ class BrokerTest(unittest.TestCase):
         self.publish.assert_called_once_with(self.record, 0)
         self.store.enqueue.assert_not_called()
 
+    def test_standalone_checklist_local_only(self):
+        msg={**self.create,"nodes":[NODE],"policy":"always"}
+        result=self.call(msg)
+        self.assertEqual(result["share"]["nodes"],{NODE:{"mount_policy":"always"}})
+        self.assertEqual(result["share"]["default_mount_policy"],"always")
+        for nodes in ([],[NODE,NODE],[NODE,"other"],["other"],"testnode",[{}]):
+            with self.assertRaises(cm.ConfigError):
+                self.call({**msg,"nodes":nodes})
+        self.assertEqual(self.publish.call_count,1)
+        self.store.enqueue.assert_not_called()
+
+    def test_cluster_create_checklist_and_additions_preserve_existing_policy(self):
+        scope=Mock(mode="clustered",node=NODE,members=frozenset({NODE,"pve2","pve3"}))
+        txn=Mock(side_effect=lambda m:{"share":m["candidate"]})
+        msg={**self.create,"nodes":[NODE,"pve2"],"policy":"always"}
+        out=w.cluster_metadata(msg,read_scope=lambda:scope,transaction=txn)
+        self.assertEqual(out["share"]["nodes"],{NODE:{"mount_policy":"always"},"pve2":{"mount_policy":"always"}})
+        record=txn.call_args.args[0]["candidate"]
+        record["nodes"]["pve2"]["mount_policy"]="manual"
+        edit=dict(command="set-share-nodes",node=NODE,share_id=SID,expected_revision=1,nodes=[NODE,"pve2","pve3"])
+        out=w.cluster_metadata(edit,read_scope=lambda:scope,catalog=lambda:[record],transaction=txn)
+        self.assertEqual(out["share"]["nodes"],{NODE:{"mount_policy":"always"},"pve2":{"mount_policy":"manual"},"pve3":{"mount_policy":"always"}})
+        for nodes in ([NODE], [NODE,"pve2","unknown"]):
+            with self.assertRaises(cm.ConfigError):
+                w.cluster_metadata({**edit,"nodes":nodes},read_scope=lambda:scope,catalog=lambda:[record],transaction=txn)
+        with self.assertRaises(cm.ConfigError):
+            w.cluster_metadata({**msg,"nodes":["unknown"]},read_scope=lambda:scope,transaction=txn)
+        self.assertEqual(txn.call_count,2)
+
+    def test_deassign_local_requires_absence_and_credential_cleanup(self):
+        scope=Mock(mode="clustered",node=NODE,members=frozenset({NODE,"pve2"}))
+        record={**self.record,"nodes":{NODE:{"mount_policy":"on-demand"},"pve2":{"mount_policy":"always"}}}
+        obs={"inventory_complete_for_absence":True,"attachments":[],"attachment_catalog":{"definitions":[]}}
+        txn=Mock(return_value={"share":{**record,"revision":2,"nodes":{"pve2":{"mount_policy":"always"}}}})
+        msg=dict(command="deassign-share-node",node=NODE,share_id=SID,expected_revision=1)
+        kwargs=dict(read_scope=lambda:scope,catalog=lambda:[record],transaction=txn,observe=lambda:obs,
+                    legacy_fingerprint=lambda:"a"*64,effects=True)
+        with patch.object(cm,"local_writer_lock",side_effect=lambda _:contextlib.nullcontext()), \
+             patch.object(w.share_apply,"checked_row",return_value={"registration":"present"}) as row, \
+             patch.object(w.share_teardown,"dependencies_clear"),patch.object(w.share_teardown,"mount_safe"), \
+             patch.object(w.share_teardown,"verify_removed") as removed:
+            with self.assertRaises(cm.ConfigError):
+                w.cluster_metadata(msg,**kwargs)
+            txn.assert_not_called()
+            row.return_value={"registration":"absent","findings":["missing-registration"]}
+            removed.side_effect=cm.ConfigError("credentials-remain")
+            with self.assertRaises(cm.ConfigError):
+                w.cluster_metadata(msg,**kwargs)
+            txn.assert_not_called()
+            removed.side_effect=None
+            out=w.cluster_metadata(msg,**kwargs)
+            self.assertEqual(set(out["share"]["nodes"]),{"pve2"})
+            txn.assert_called_once_with({"command":"deassign-local-share","node":NODE,"share_id":SID,
+                "expected_revision":1,"legacy_fingerprint":"a"*64})
+
     def test_reject_creds_paths_and_other_node(self):
         for patch in ({"password":"not-allowed"}, {"mount_point":"/etc"}, {"node":"other"}, {"server":"http://x"}):
             with self.assertRaises(cm.ConfigError):
