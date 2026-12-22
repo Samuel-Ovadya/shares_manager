@@ -19,6 +19,21 @@ const assets=new Map([
   ['/app.js',['app.js','text/javascript; charset=utf-8']],
   ['/style.css',['style.css','text/css; charset=utf-8']]
 ]);
+function attachmentRows(e){
+  const actual=new Map((e.attachments??[]).map(r=>[r.id,r]));
+  const desired=new Map((e.attachment_catalog?.definitions??[]).map(r=>[r.id,r]));
+  return [...new Set([...actual.keys(),...desired.keys()])].map(id=>{
+    const r=actual.get(id), a=r?.observed, view=desired.get(id), def=view?.desired;
+    return {id:str(id,128),share_id:str(def?.share_id??a?.share_id,128),type:str(def?.type??a?.type,8),
+      vmid:str(def?.vmid??a?.vmid,16)??num(a?.vmid),owner_node:str(view?view.owner_node:a?.owner_node,63),
+      ownership:str(view?(view.owner_node===e.node?'local':view.owner_node?'remote':'unknown'):a?.ownership,64),
+      guest_path:str(def?.guest_path??a?.guest_path), configured:bool(a?.configured),runtime:str(a?.runtime,64),
+      service_enabled:bool(a?.service_enabled), desired_revision:num(def?.revision),
+      desired_attached:bool(def?.desired_attached),startup_enabled:bool(def?.startup_enabled),
+      registration:str(view?.registration,64),share_assignment:str(view?.share_assignment,64),
+      findings:findings([...(r?.findings??[]),...(view?.findings??[])])};
+  });
+}
 function projection(d) {
   return {kind:d.kind,generated_at:str(d.generated_at),mode:str(d.mode),roster_verified:bool(d.roster_verified),
     expected_node_count:num(d.expected_node_count),current_node_count:num(d.current_node_count),
@@ -33,13 +48,7 @@ function projection(d) {
           mount_state:str(r.observed?.mount_state,64),service_enabled:bool(r.observed?.service_enabled),
           nas_reachable:bool(r.observed?.nas_reachable),assignment:str(r.assignment,64),mount_policy:str(r.mount_policy,64),
           registration:str(r.registration,64),desired_revision:num(r.desired_revision),credential_readiness:str(r.credential_readiness,64),identity_matches:bool(r.identity_matches),findings:findings(r.findings)
-        })):null,attachments:e?e.attachments.map(r=>({
-          id:str(r.id,128),share_id:str(r.observed?.share_id,128),type:str(r.observed?.type,8),
-          vmid:str(r.observed?.vmid,16)??num(r.observed?.vmid),owner_node:str(r.observed?.owner_node,63),
-          ownership:str(r.observed?.ownership,64),guest_path:str(r.observed?.guest_path),
-          configured:bool(r.observed?.configured),runtime:str(r.observed?.runtime,64),
-          service_enabled:bool(r.observed?.service_enabled),findings:findings(r.findings)
-        })):null};
+        })):null,attachments:e?attachmentRows(e):null};
     })};
 }
 export function loadCollector(configDir='/etc/pveshare-web') {
@@ -119,7 +128,7 @@ export function createApp({collector=null,writer=null,registry=null,publicDir=fi
     }
     const url=req.url;
     if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
-    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true}:{})});return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{})}:{})});return;}
     if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
       send(404,{error:'not-found'});return;
     }
