@@ -22,7 +22,7 @@ from queue_worker import production_store
 import startup_guard
 
 MAX_REQUEST = 32768
-SHARE_ACTIONS = frozenset(("share-register", "share-mount", "share-unmount"))
+SHARE_ACTIONS = frozenset(("share-register", "share-mount", "share-unmount", "share-remove"))
 QUEUE_TYPES = SHARE_ACTIONS | attachment_apply.ACTIONS | {"reconcile-preview", "reconcile-apply"}
 COMMANDS = {
     "catalog": set(),
@@ -199,6 +199,26 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
     need(scope.mode=="clustered" and scope.node==message["node"],"cluster-target-unverified")
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
+    if cmd=="prepare-preview":
+        records=catalog()
+        record=current(records,message["share_id"],message["expected_revision"])
+        need(cm.effective_policy(record,scope.node,scope.members) is not None,"share-not-assigned")
+        req=q.prepare(records,scope.node,record["id"])
+        return {"request":req,"approval_digest":q.digest(req)}
+    if cmd=="enqueue":
+        req=message["request"]
+        need(req["operation_type"]=="reconcile-preview","cluster-runtime-writes-disabled")
+        result=transaction({"command":"queue-enqueue-preview","node":scope.node,
+                            "request":req,"approval_digest":message["approval_digest"]})
+        return {"operation":result["operation"]}
+    if cmd=="get-operation":
+        result=transaction({"command":"queue-get","node":scope.node,"operation_id":message["operation_id"]})
+        return {"operation":result["operation"]}
+    if cmd=="list-operations":
+        result=transaction({"command":"queue-list","node":scope.node})
+        return {"operations":[{"request":{k:r[k] for k in ("operation_id","operation_type","scope")},
+                               "state":{k:r["state"][k] for k in ("status","revision","result_code","updated_at")}} for r in result["operations"][:50]],
+                "error_count":len(result["errors"])}
     if cmd=="create-share":
         candidate=create_record(message,scope.node)
         revision=0
