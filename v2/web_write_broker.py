@@ -11,6 +11,10 @@ import socket
 import time
 
 import config_manager as cm
+import attachment_manager as am
+import attachment_apply
+import cluster_catalog as cc
+import cluster_transaction as ct
 import operation_queue as q
 import node_api_protocol as protocol
 from node_api_broker import authorized
@@ -19,11 +23,16 @@ import startup_guard
 
 MAX_REQUEST = 32768
 SHARE_ACTIONS = frozenset(("share-register", "share-mount", "share-unmount"))
-QUEUE_TYPES = SHARE_ACTIONS | {"reconcile-preview", "reconcile-apply"}
+QUEUE_TYPES = SHARE_ACTIONS | attachment_apply.ACTIONS | {"reconcile-preview", "reconcile-apply"}
 COMMANDS = {
     "catalog": set(),
+    "attachment-catalog": set(),
+    "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
+    "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
+    "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
     "set-policy": {"share_id", "expected_revision", "policy"},
+    "assign-node": {"share_id", "expected_revision", "policy"},
     "prepare-action": {"share_id", "expected_revision", "action"},
     "prepare-preview": {"share_id", "expected_revision"},
     "prepare-startup-apply": {"share_id", "expected_revision", "preview_id"},
@@ -44,7 +53,7 @@ def validate(message):
     need(cmd in COMMANDS and set(message) == {"command", "node"} | COMMANDS[cmd],
          "invalid-command-fields")
     need(cm.matches(cm.NODE, message["node"]), "invalid-node")
-    for key in ("share_id", "operation_id", "preview_id"):
+    for key in ("share_id", "attachment_id", "operation_id", "preview_id"):
         if key in message:
             need(cm.matches(cm.ID, message[key]), "invalid-id")
     if "expected_revision" in message:
@@ -56,9 +65,15 @@ def validate(message):
     if cmd == "prepare-action":
         need(isinstance(message["action"], str) and message["action"] in SHARE_ACTIONS,
              "invalid-share-action")
+    if cmd == "prepare-attachment-action":
+        need(isinstance(message["action"], str) and message["action"] in attachment_apply.ACTIONS,
+             "invalid-attachment-action")
+    if cmd == "set-attachment-policy":
+        need(type(message["desired_attached"]) is bool and type(message["startup_enabled"]) is bool
+             and (not message["startup_enabled"] or message["desired_attached"]), "invalid-attachment-policy")
     if cmd == "enqueue":
         req = q.validate_request(message["request"])
-        need(req["operation_type"] in QUEUE_TYPES and req["scope"]["kind"] == "share",
+        need(req["operation_type"] in QUEUE_TYPES and req["scope"]["kind"] in ("share", "attachment"),
              "operation-not-allowed")
         need(cm.matches(q.SHA, message["approval_digest"]) and
              message["approval_digest"] == q.digest(req), "explicit-approval-required")
@@ -101,12 +116,34 @@ def public_record(record):
 def dispatch(message, *, check_node=cm.check_standalone,
              catalog=lambda: cm.list_definitions(cm.DEFAULT_DIRECTORY),
              publish=cm.apply_standalone, open_store=production_store,
-             inspect_startup=startup_guard.inspect):
+             inspect_startup=startup_guard.inspect, attachments=am.list_definitions,
+             publish_attachment=am.apply, owners=am.guest_owners):
     cmd = validate(message)
     node = check_node()
     need(node == message["node"], "wrong-target-node")
+    need(cmd != "assign-node", "cluster-assignment-only")
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
+    if cmd == "attachment-catalog":
+        roster = owners()
+        return {"attachments": [r for r in attachments() if am.owner(r, roster) == node],
+                "guests": [{"vmid": vmid, "type": kind} for vmid, (owner, kind) in sorted(roster.items())
+                           if owner == node]}
+    if cmd == "create-attachment":
+        candidate = am.validate({"schema_version": 1, "revision": 1, "id": message["attachment_id"],
+            "share_id": message["share_id"], "type": message["guest_type"], "vmid": message["vmid"],
+            "subdir": message["subdir"], "guest_path": message["guest_path"],
+            "desired_attached": False, "startup_enabled": False})
+        need(am.owner(candidate, owners()) == node, "guest-owner-not-local")
+        share = next((r for r in catalog() if r["id"] == candidate["share_id"]), None)
+        need(share is not None and cm.effective_policy(share,node,{node}) is not None, "share-not-assigned")
+        return {"attachment": publish_attachment(candidate, 0)}
+    if cmd == "set-attachment-policy":
+        record = current(attachments(), message["attachment_id"], message["expected_revision"])
+        need(am.owner(record, owners()) == node, "guest-owner-not-local")
+        candidate = am.validate({**record, "revision": record["revision"]+1,
+                       "desired_attached": message["desired_attached"], "startup_enabled":message["startup_enabled"]})
+        return {"attachment": publish_attachment(candidate, record["revision"])}
     if cmd == "create-share":
         record = create_record(message, node)
         # Creation changes desired metadata only. No provision/register/mount.
@@ -131,8 +168,18 @@ def dispatch(message, *, check_node=cm.check_standalone,
                         ("status", "revision", "result_code", "updated_at")}}
                         for r in records[:50]], "error_count": len(listing["errors"])}
         if cmd == "enqueue":
+            req = message["request"]
+            if req["scope"]["kind"] == "attachment":
+                item = next((r for r in store.attachments() if r["id"] == req["scope"]["attachment_id"]), None)
+                need(item is not None and am.owner(item, owners()) == node, "guest-owner-not-local")
             return {"operation": store.enqueue(message["request"], message["approval_digest"])}
         records = store.catalog()
+        if cmd == "prepare-attachment-action":
+            items = store.attachments()
+            item = current(items, message["attachment_id"], message["expected_revision"])
+            need(am.owner(item, owners()) == node, "guest-owner-not-local")
+            req = q.prepare_attachment(records, items, node, message["action"], item["id"])
+            return {"request": req, "approval_digest": q.digest(req)}
         record = current(records, message["share_id"], message["expected_revision"])
         need(cm.effective_policy(record, node, {node}) is not None, "share-not-assigned")
         if cmd == "prepare-action":
@@ -142,6 +189,40 @@ def dispatch(message, *, check_node=cm.check_standalone,
         else:
             req = store.prepare_apply(message["preview_id"], snapshot)
         return {"request": req, "approval_digest": q.digest(req)}
+
+
+def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_definitions(cm.DEFAULT_DIRECTORY),
+                     transaction=ct.transact):
+    """Explicit cluster metadata only. Runtime and attachments remain gated."""
+    cmd=validate(message)
+    scope=read_scope()
+    need(scope.mode=="clustered" and scope.node==message["node"],"cluster-target-unverified")
+    if cmd=="catalog":
+        return {"shares":[public_record(r) for r in catalog()]}
+    if cmd=="create-share":
+        candidate=create_record(message,scope.node)
+        revision=0
+    elif cmd in ("set-policy","assign-node"):
+        record=current(catalog(),message["share_id"],message["expected_revision"])
+        if cmd=="assign-node":
+            need(record["distribution"]=="selected-nodes" and scope.node not in record["nodes"],
+                 "already-assigned-or-global")
+            candidate=cm.validate_share({**record,"revision":record["revision"]+1,
+                         "nodes":{**record["nodes"],scope.node:{"mount_policy":message["policy"]}}})
+        else:
+            candidate=policy_record(record,scope.node,message["policy"])
+        revision=record["revision"]
+    else:
+        raise cm.ConfigError("cluster-runtime-writes-disabled")
+    result=transaction({"command":"publish-share","node":scope.node,"candidate":candidate,"expected_revision":revision})
+    return {"share":public_record(result["share"])}
+
+
+def production_dispatch(message):
+    # This gate must be deliberately enabled on a reviewed cluster installation.
+    if os.environ.get("PVESHARE_CLUSTER_CATALOG")=="1" and cc.scope().mode=="clustered":
+        return cluster_metadata(message)
+    return dispatch(message)
 
 
 def read_message(conn):
@@ -158,7 +239,7 @@ def read_message(conn):
         need(len(raw) <= MAX_REQUEST, "request-too-large")
 
 
-def handle(conn, uid, run=dispatch):
+def handle(conn, uid, run=production_dispatch):
     if not authorized(conn, uid):
         return
     try:
