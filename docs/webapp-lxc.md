@@ -1,5 +1,7 @@
 # WebApp LXC bootstrap — 2026-12-21
 
+> Historical bootstrap design; the current full private HTTP installation is documented in [deploy/README.md](../deploy/README.md). TLS/mTLS below describes the earlier pilot, not the current installer.
+
 ## Scope and design
 
 The next integration boundary is a native unprivileged Alpine LXC on an administrator-selected Proxmox node. The WebApp backend will run as a dedicated ordinary user and contact each node's read-only HTTPS/mTLS API; the browser will talk to the backend, not directly to nodes. No SSH, host Node.js, Docker, extra database or host filesystem passthrough. The independent queue worker and existing watcher remain untouched. No guest startup or migration gate is introduced.
@@ -10,7 +12,7 @@ This slice creates only the runtime foundation, not the application, certificate
 |---|---|
 | Hostname | pveshare-web |
 | Container | Alpine, unprivileged, no nested-container features |
-| CPU/RAM/swap/disk | 1 core / 512 MiB / 0 / 4 GiB |
+| CPU/RAM/swap/disk | 1 core / 64 MiB / 0 / 2 GiB by default; 256 MiB temporary bootstrap RAM |
 | Network | Existing Linux management bridge, explicitly chosen IPv4 DHCP or static CIDR and gateway |
 | Runtime | Stable Alpine signed distribution Node.js package (minimum 22) and CA certificates; upgrade fresh CT packages |
 | Identity | pveshare-web, non-root, nologin |
@@ -44,7 +46,7 @@ The repeat check does not start a stopped container, install packages or snapsho
 
 - Code: [webapp/install-webapp-lxc.sh](../webapp/install-webapp-lxc.sh).
 - Local validation: Bash syntax, both embedded POSIX shell syntax checks, help path, non-root refusal. No real PVE/Alpine runtime available in the development workspace.
-- Live standalone acceptance: passed. Permanent WebApp deployment and HA remain outside this test.
-- Next: the dependency-light backend mTLS client and demand-triggered aggregation are implemented; see [client pilot](../webapp/README-client-pilot.md). Permanent node API installation and certificate provisioning remain pending. No SSH or observer migration until separately validated.
+- Live standalone validation: administrator-reported PASS on 2026-12-21. Alpine 3.24.4, Node.js 24.24.0, dedicated non-root UID, signed packages, no SSH and existing guest configuration hashes unchanged. CT remains running; no application deployed. Thin-pool capacity warning remains an administrative storage issue. No multi-node or HA guarantee.
+- Next: implement the dependency-light backend mTLS client and demand-triggered bounded aggregation with real cross-CT live validation. The deployed production node API still needs deliberate management-network binding and certificate provisioning; no SSH and no observer migration until validated.
 
 References: [Proxmox pct](https://pve.proxmox.com/pve-docs/pct.1.html), [Proxmox pveam](https://pve.proxmox.com/pve-docs/pveam.1.html), [Alpine packages](https://pkgs.alpinelinux.org/packages?name=nodejs), [Alpine release support](https://alpinelinux.org/releases/).

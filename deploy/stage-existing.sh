@@ -8,6 +8,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 ct=$1
 die(){ echo "$*" >&2; exit 1; }
 sha256sum -c deploy/SHA256SUMS
+source deploy/unit-preflight.sh
 node=$(cd v2; python3 -B -c 'import config_manager as c; print(c.check_standalone())')
 bash webapp/install-webapp-lxc.sh --verify "$ct"
 # Scope this development upgrade to the known prior layout. Never change
@@ -20,7 +21,7 @@ for unit in pveshare-api.service pveshare-api-broker.socket pveshare-queue-worke
   systemctl is-active --quiet "$unit" || die "Expected active prior service: $unit"
 done
 for unit in pveshare-write-broker.socket pveshare-write-broker@.service; do
-  [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || die "Unexpected existing write unit: $unit"
+  absent_unit "$unit" || die "Unexpected existing or uninspectable write unit: $unit"
 done
 [[ ! -e /run/pveshare-api/write.sock && ! -L /run/pveshare-api/write.sock ]] || die 'Existing write socket'
 for unit in pveshare-api.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-queue-worker.service pveshare-write-broker.socket pveshare-write-broker@.service; do

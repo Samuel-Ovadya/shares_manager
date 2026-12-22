@@ -10,7 +10,8 @@ usage() {
 Usage (as root on the chosen Proxmox node):
   bash install-webapp-lxc.sh           # interactive new CT creation + live checks
   bash install-webapp-lxc.sh --verify CTID  # read-only checks, running managed CT
-Creates an unprivileged Alpine CT: 1 core, 512 MiB RAM, 4 GiB disk.
+Creates an unprivileged Alpine CT: 1 core, 64 MiB RAM and 2 GiB disk by default.
+Optional RAM: 128/256/512 MiB; disk: 4 GiB. Package bootstrap uses at least 256 MiB.
 Select storage, template and network explicitly; no app listener or HA yet.
 HELP
 }
@@ -28,9 +29,9 @@ verify() {
     grep -qx "tags: $tag" <<<"$conf" || die "CT is not an installer-tagged container."
     grep -qx 'unprivileged: 1' <<<"$conf" || die "CT must be unprivileged."
     grep -qx 'ostype: alpine' <<<"$conf" || die "CT must be Alpine."
-    grep -qx 'cores: 1' <<<"$conf" && grep -qx 'memory: 512' <<<"$conf" &&
+    grep -qx 'cores: 1' <<<"$conf" && grep -Eq '^memory: (64|128|256|512)$' <<<"$conf" &&
         grep -qx 'swap: 0' <<<"$conf" || die "Unexpected resource configuration."
-    grep -Eq '^rootfs: .*,size=4G(,|$)' <<<"$conf" || die "Unexpected rootfs size."
+    grep -Eq '^rootfs: .*,size=(2|4)G(,|$)' <<<"$conf" || die "Unexpected rootfs size."
     if grep -Eq '^(mp[0-9]+|dev[0-9]+|lxc\..*|features|hookscript):' <<<"$conf"; then
         die "Unexpected passthrough, custom LXC configuration or features."
     fi
@@ -108,8 +109,16 @@ assert g in a.network and g != a.ip, 'Gateway must be on-link and distinct'
 PY
     net="$net,gw=$gateway"
 fi
-printf '\nCreate CT %s (pveshare-web), %s, rootfs %s:4, %s\n' "$id" "$template" "$root_storage" "$net"
-printf '1 core, 512 MiB, 0 swap; no HA/onboot, SSH, mounts or guest startup hooks.\n'
+read -rp "Runtime RAM in MiB (64/128/256/512) [64]: " ram
+ram=${ram:-64}
+[[ $ram =~ ^(64|128|256|512)$ ]] || die "Unsupported RAM selection"
+read -rp "Root filesystem GiB (2/4) [2]: " disk
+disk=${disk:-2}
+[[ $disk =~ ^(2|4)$ ]] || die "Unsupported disk selection"
+bootstrap_ram=$ram
+(( ram >= 256 )) || bootstrap_ram=256
+printf '\nCreate CT %s (pveshare-web), %s, rootfs %s:%s, %s\n' "$id" "$template" "$root_storage" "$disk" "$net"
+printf '1 core, %s MiB runtime RAM (%s MiB during bootstrap), 0 swap; no HA/onboot, SSH, mounts or guest startup hooks.\n' "$ram" "$bootstrap_ram"
 printf 'Requires container Internet/DNS access for Alpine packages. No host DNS or DNSMasq changes.\n'
 printf 'Choose an unused static address or existing DHCP, trusted template/storage, no parallel admin changes.\n'
 read -rp "Type CREATE to create and start ONLY the new CT: " confirm
@@ -129,7 +138,7 @@ if (( download )); then pveam download "$tmpl_storage" "$template"; fi
 # No reuse, clone, host network adjustment, or automatic deletion on failure.
 trap 'printf "Bootstrap interrupted/failed. Inspect new CTID %s; nothing will be destroyed automatically.\n" "$id" >&2' ERR
 pct create "$id" "$volume" --hostname pveshare-web --ostype alpine \
-    --unprivileged 1 --cores 1 --memory 512 --swap 0 --rootfs "$root_storage:4" \
+    --unprivileged 1 --cores 1 --memory "$bootstrap_ram" --swap 0 --rootfs "$root_storage:$disk" \
     --net0 "$net" --onboot 0 --tags "$tag"
 pct start "$id"
 pct exec "$id" -- /bin/sh -ec '
@@ -149,6 +158,12 @@ pct exec "$id" -- /bin/sh -ec '
     touch /opt/pveshare-web/.bootstrap-v1
     chmod 644 /opt/pveshare-web/.bootstrap-v1
 '
+if (( bootstrap_ram != ram )); then
+    pct shutdown "$id" --timeout 60
+    [[ $(pct status "$id") == 'status: stopped' ]] || die "New CT did not stop cleanly"
+    pct set "$id" --memory "$ram"
+    pct start "$id"
+fi
 verify "$id"
 [[ $(snapshot) == "$before" ]] || die "Other guest configuration changed during bootstrap; investigate (no automatic repair)."
 pass "Existing guest configuration hashes unchanged"

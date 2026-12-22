@@ -2,9 +2,27 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, read-only watcher, standalone guarded queue operations local/trusted status aggregation and authenticated read-only node micro API (standalone loopback live validated). Prior standalone live tests passed for the indicated features; actual multi-node writes and migration remain unvalidated.
+**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with explicit write actions. Prior standalone live tests passed for individual components; fresh full-system and multi-node validation remain outstanding.
 
-**Approved direction:** one HA unprivileged web LXC, demand-driven authenticated node micro API, independent durable operation worker, shared pmxcfs intent and bounded results. No SSH, continuous status monitoring in the target, database, automatic repair or guest-start veto. The current periodic local observer remains until a tested migration.
+**Architecture:** one unprivileged WebApp LXC, demand-driven private HTTP node API, durable queue, shared pmxcfs intent and bounded results. Network access is restricted by the operator and the reverse proxy handles authentication. No SSH, continuous observation, database, automatic repair or guest-start veto. HA and actual multi-node effects are not live-validated.
+
+## Fresh installation — WebApp and node services
+
+Run on a clean Proxmox node as root. Install Git from the distro repositories if missing.
+Review the [deployment guide](deploy/README.md), then:
+
+```bash
+git clone https://github.com/Samuel-Ovadya/shares_manager.git
+cd shares_manager
+bash deploy/install.sh
+```
+
+During development testing, clone with `--branch feature/webapp-writes` until that branch is merged.
+Accept the WebApp defaults of **64 MiB RAM / 2 GiB disk / 1 core** or select more RAM if needed.
+The installer bootstraps an unprivileged Alpine CT, installs host services, optionally enrolls the node,
+and runs an HTTP smoke test. For write and real SMB/guest lifecycle tests, follow the deployment guide.
+The node API and WebApp use private HTTP with no built-in authentication; restrict direct network access
+and protect browser ingress with your reverse proxy. Cluster mode is experimental.
 
 ## Start developing here
 
@@ -33,7 +51,7 @@ Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share di
 | [Operations](docs/operations.md) | Recovery and troubleshooting |
 | [Validation](v2/CLI-validation.md) | Historical automated and live CLI tests |
 
-## Start here
+## CLI-only installation (advanced)
 
 Run on the intended Proxmox node as root. Review the script before installation. Use a stable executable path: generated systemd units store its absolute path.
 
@@ -59,3 +77,4 @@ For existing installations, update the same executable referenced by existing se
 - Earlier root-level shell scripts are retained for reference; do not mix their configuration assumptions or treat PVEUI_share_manager.sh as the new web application.
 
 See the [feature tracker](docs/development-status.md) for exact status and outstanding tests.
+

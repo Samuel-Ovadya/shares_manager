@@ -15,10 +15,10 @@ read -rp 'Type LIFECYCLE to authorize the complete test: ' answer
 sid=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
 echo "Disposable desired share ID: $sid"
 trap 'echo "Test interrupted, inspect the operation states and share ID $sid before retrying. No automatic destructive rollback." >&2' ERR
-pct exec "$ct" -- node --input-type=module - create "$node" "$origin" "$sid" "$name" "$server" "$typ" "$guest" "$path" < deploy/lifecycle-client.mjs
+/usr/bin/python3 -E -s -B deploy/http-smoke-client.py "$ct" "$node" "$origin" create "$sid" "$name" "$server" "$typ" "$guest" "$path"
 # Prompt on the Proxmox host, never over HTTP.
 python3 -B /opt/pveshare-api/credential_guard.py provision "$sid"
 [[ $("$cmd" status "$guest") == 'status: stopped' && $("$cmd" config "$guest") == "$cfg" ]] || { echo 'Guest changed; refusing.'; exit 1; }
-pct exec "$ct" -- node --input-type=module - cycle "$node" "$origin" "$sid" "$name" "$server" "$typ" "$guest" "$path" < deploy/lifecycle-client.mjs
+/usr/bin/python3 -E -s -B deploy/http-smoke-client.py "$ct" "$node" "$origin" cycle "$sid" "$name" "$server" "$typ" "$guest" "$path"
 [[ $("$cmd" status "$guest") == 'status: stopped' ]]
 echo "Inspect retained desired share $sid and queue evidence before eventual cleanup."

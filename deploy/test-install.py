@@ -1,0 +1,79 @@
+"""Local regression checks; does not touch systemd, Proxmox or a NAS."""
+import importlib.util
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch, Mock
+import json
+
+ROOT = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("http_smoke", ROOT / "http-smoke-client.py")
+client = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(client)
+
+
+class PreflightTests(unittest.TestCase):
+    def test_absent_and_present_units(self):
+        script = r'''
+set -eu
+source "$1"
+scenario=$2
+unit=$3
+systemctl() {
+    case "$1" in
+        list-unit-files)
+            [[ $scenario != error ]] || return 1
+            if [[ $scenario == installed ]]; then echo "$2 enabled"; fi ;;
+        list-units)
+            [[ $scenario != loaderror ]] || return 1
+            if [[ $unit == *@.service ]]; then
+                [[ ${@: -1} == 'pveshare-api-broker@*.service' ]] || return 99
+            fi
+            if [[ $scenario == loaded ]]; then echo 'loaded'; fi ;;
+        *) return 99 ;;
+    esac
+}
+absent_unit "$unit"
+'''
+        for unit in ("pveshare-api-broker@.service", "pveshare-api.service"):
+            for scenario in ("absent", "installed", "loaded", "error", "loaderror"):
+                result = subprocess.run(["bash", "-c", script, "_", str(ROOT/"unit-preflight.sh"), scenario, unit])
+                self.assertEqual(result.returncode == 0, scenario == "absent")
+
+
+class ClientTests(unittest.TestCase):
+    def test_validated_address_and_bound_http(self):
+        cfg = "PVESHARE_API_CLIENT=10.0.0.3\nPVESHARE_API_BIND=10.0.0.2\n"
+        with patch.object(client.Path, "read_text", return_value=cfg), patch.object(
+            client.subprocess, "check_output", return_value="  inet 10.0.0.3/24\n"
+        ):
+            c = client.Client("112", "myEnv", "https://shares.example")
+        response = Mock(status=200)
+        response.read.return_value = b'{"ok":true,"shares":[]}'
+        with patch.object(client.http.client, "HTTPConnection") as make:
+            make.return_value.getresponse.return_value = response
+            self.assertEqual(c.op("catalog")["shares"], [])
+            make.assert_called_once_with("10.0.0.3", 8080, timeout=90, source_address=("10.0.0.2", 0))
+            args, kwargs = make.return_value.request.call_args
+            self.assertEqual(args, ("POST", "/api/v1/ops"))
+            self.assertEqual(json.loads(kwargs["body"]), {"node":"myEnv", "command":"catalog"})
+            self.assertEqual(kwargs["headers"]["Origin"], "https://shares.example")
+            make.return_value.close.assert_called_once()
+        with patch.object(client.Path, "read_text", return_value=cfg), patch.object(
+            client.subprocess, "check_output", return_value="inet 10.0.0.4/24\n"
+        ):
+            with self.assertRaises(AssertionError):
+                client.Client("112", "myEnv", "https://shares.example")
+
+    def test_smoke_read_and_origin_rejection(self):
+        c = Mock(node="myEnv", headers={"Origin":"https://shares.example"})
+        c.call.side_effect = [{"configured":True,"write_enabled":True}, {"nodes":[{"node":"myEnv","current":True}]}]
+        c.request.side_effect = [(200,b"Share inventory"),(403,b"")]
+        c.op.return_value = {"shares":[]}
+        client.smoke(c, "read")
+        c.op.assert_called_once_with("catalog")
+        self.assertEqual(c.request.call_args.args[2]["Origin"], "http://wrong.invalid")
+
+
+if __name__ == "__main__":
+    unittest.main()

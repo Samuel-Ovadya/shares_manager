@@ -5,9 +5,8 @@ umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 [[ $EUID == 0 && -t 0 ]] || { echo 'Run interactively as root on Proxmox.'; exit 1; }
 sha256sum -c deploy/SHA256SUMS
+source deploy/unit-preflight.sh
 command -v pct
-command -v mount.cifs
-/usr/bin/python3 -E -s -c 'import uvicorn,h11'
 mode=standalone
 node_only=0
 case "${1:-}" in
@@ -37,14 +36,23 @@ else
   done
 fi
 for unit in "${units[@]}" pveshare-watcher.service; do
-  [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || die "Existing unit: $unit"
+  absent_unit "$unit" || die "Existing or uninspectable unit: $unit"
+  [[ ! -e /etc/systemd/system/$unit.d && ! -L /etc/systemd/system/$unit.d ]] || die "Existing unit override: $unit"
 done
-[[ ! -e /etc/systemd/system/pveshare-write-broker@.service.d && ! -L /etc/systemd/system/pveshare-write-broker@.service.d ]] || die 'Existing write broker override'
 ! getent passwd pveshare-api >/dev/null || die 'Existing API account'
 ! getent group pveshare-api >/dev/null || die 'Existing API group'
+if ! command -v mount.cifs >/dev/null || ! /usr/bin/python3 -E -s -c 'import uvicorn,h11'; then
+  echo 'Missing host dependencies. Install signed Debian/Proxmox packages (no unrelated upgrade).'
+  read -rp 'Type PACKAGES to install cifs-utils, python3-uvicorn, python3-h11: ' packages
+  [[ $packages == PACKAGES ]] || die 'Missing dependencies; cancelled.'
+  apt-get update
+  apt-get install --no-install-recommends cifs-utils python3-uvicorn python3-h11
+fi
+command -v mount.cifs >/dev/null
+/usr/bin/python3 -E -s -c 'import uvicorn,h11'
 if [[ $node_only == 0 ]]; then
-read -rp 'Create a new WebApp CT now? [y/N]: ' create
-if [[ $create == y ]]; then bash webapp/install-webapp-lxc.sh; fi
+read -rp 'Create a new WebApp CT now? [Y/n]: ' create
+case "$create" in ''|y|Y) bash webapp/install-webapp-lxc.sh;; n|N) ;; *) die 'Invalid selection';; esac
 read -rp 'Bootstrapped WebApp CTID: ' ct
 bash webapp/install-webapp-lxc.sh --verify "$ct"
 fi
@@ -84,7 +92,7 @@ fi
 if [[ $mode == clustered ]]; then
   echo 'Experimental cluster runtime: every participating node must use this release and native queue. No concurrent manual guest/mount/migration changes. Review the documented validation limits first.'
 fi
-echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enrollment; browser ingress restricted to trusted Traefik/admin.'
+echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enrollment/tests; browser ingress restricted to trusted Traefik/admin.'
 read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
 [[ $answer == INSTALL ]] || die 'Cancelled'
 trap 'echo "Install interrupted. Run deploy/cleanup.sh for inventory; no automatic destructive rollback." >&2' ERR
