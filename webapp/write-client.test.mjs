@@ -14,15 +14,32 @@ test('explicit origin gate and configured-node write forwarding',async()=>{
     api=http.createServer((req,res)=>{calls++;assert.equal(req.url,'/api/v1/write');assert.equal(req.method,'POST');
       req.resume();req.on('end',()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end('{"ok":true}');});});
     await listen(api);
-    const origin='https://admin.example.test';
-    writeFileSync(join(dir,'nodes.json'),JSON.stringify({transport:'http',enable_writes:true,write_origin:origin,anchor:'a',nodes:[{node:'a',host:'127.0.0.1',port:api.address().port}]}));
+    const origin='https://admin.example.test', alternate=origin+':444';
+    writeFileSync(join(dir,'nodes.json'),JSON.stringify({transport:'http',enable_writes:true,write_origins:[origin,alternate],anchor:'a',nodes:[{node:'a',host:'127.0.0.1',port:api.address().port}]}));
     app=createApp({writer:loadWriter(dir)});await listen(app);
     const url='http://127.0.0.1:'+app.address().port+'/api/v1/ops';
     const send=(message,orig)=>fetch(url,{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json',Origin:orig},body:JSON.stringify(message)});
     assert.equal((await send({command:'catalog',node:'a'},'https://wrong.test')).status,403);
     assert.equal((await send({command:'catalog',node:'b'},origin)).status,400);
     assert.equal((await send({command:'exec',node:'a'},origin)).status,400);
+    assert.equal((await send({command:'catalog',node:'a'},origin+':445')).status,403);
     assert.equal(calls,0);
     assert.equal((await send({command:'catalog',node:'a'},origin)).status,200);assert.equal(calls,1);
+    assert.equal((await send({command:'catalog',node:'a'},alternate)).status,200);assert.equal(calls,2);
   }finally{await stop(app);await stop(api);rmSync(dir,{recursive:true,force:true});}
+});
+
+test('legacy origin accepted; malformed or ambiguous allowlist rejected',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'pveshare-origin-'));
+  const base={transport:'http',enable_writes:true,anchor:'a',nodes:[{node:'a',host:'127.0.0.1',port:9080}]};
+  const origin='https://admin.example.test';
+  try{
+    const load=extra=>{writeFileSync(join(dir,'nodes.json'),JSON.stringify({...base,...extra}));return loadWriter(dir);};
+    const legacy=load({write_origin:origin});
+    assert.equal(legacy.allowsOrigin(origin),true);
+    assert.equal(legacy.allowsOrigin(origin+':444'),false);
+    for(const extra of [{write_origins:[]},{write_origins:[origin,origin]},{write_origins:[origin+'/']},
+      {write_origins:['*']},{write_origins:[origin+':443']},{write_origins:['null']},
+      {write_origin:origin,write_origins:[origin]}])assert.throws(()=>load(extra));
+  }finally{rmSync(dir,{recursive:true,force:true});}
 });

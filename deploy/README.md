@@ -7,7 +7,7 @@ Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided P
 For a genuinely new installation, skip cleanup. Clone the repository, then run `bash deploy/install.sh` as root.
 
 1. Only if replacing an old installation: run `bash deploy/cleanup.sh` for inventory on the old node; review the output. Decommission real registered shares and guest attachments through the CLI first if you intend to remove them. The cleanup refuses active mounts, registered shares, attachment records, pending or uncertain queue records, and cluster mode. `bash deploy/cleanup.sh --apply` requests confirmation and saves a root-only tar backup before removing the listed project paths. It leaves guest deletion, older pilot evidence and unknown paths to explicit administrator review.
-2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 64 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB temporarily for package installation; the selected RAM is restored before the service is deployed. Select 128/256 MiB if the node inventory or concurrent requests outgrow 64 MiB. The 64 MiB target requires live validation. Enter management IPs, the browser origin used by Traefik, and either the direct CT URL for watcher enrollment or manual enrollment. The first automatically registered node becomes the anchor. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
+2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 64 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB temporarily for package installation; the selected RAM is restored before the service is deployed. Select 128/256 MiB if the node inventory or concurrent requests outgrow 64 MiB. The 64 MiB target requires live validation. Enter management IPs, the exact browser origins used by Traefik (comma-separated; include non-default public ports), and either the direct CT URL for watcher enrollment or manual enrollment. The first automatically registered node becomes the anchor. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
 3. Installer runs a read-only HTTP smoke test from the Proxmox host against the WebApp CT, including the root catalog broker. Host access to TCP 8080 is required; no second Node process is started in the CT. Run `bash deploy/smoke.sh CTID NODE ORIGIN --write` for the explicit metadata write + queue test. This creates two uniquely named disposable catalog records (no NAS credentials, registration or mount) and checks revision update, explicit preview enqueue and terminal worker result. The records remain for later inspection/cleanup.
 
 For the real lifecycle smoke, use an empty disposable NAS share and a stopped, dedicated guest with the exact Proxmox tag `pveshare-e2e`. Run:
@@ -36,3 +36,14 @@ bash deploy/install.sh
 ```
 
 Choose **n** when asked to create a new CT, then enter the resumed CTID. If runtime bootstrap already completed, use the existing-CT path directly.
+
+
+### Browser access using more than one reverse-proxy port
+
+Specify each exact origin, such as `https://shares.example.internal,https://shares.example.internal:444`, during installation. Browser requests remain origin-checked; the WebApp does not trust forwarded host headers or wildcard origins. For an existing WebApp, update only the WebApp files and configuration with:
+
+```bash
+bash deploy/update-web-origins.sh CTID https://shares.example.internal https://shares.example.internal:444
+```
+
+This restarts the WebApp briefly and preserves its node registration state. The reverse proxy must protect every allowed origin. Keep direct access restricted as before.

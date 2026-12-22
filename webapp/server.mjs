@@ -101,7 +101,7 @@ export function createApp({collector=null,writer=null,registry=null,publicDir=fi
     if(req.url==='/api/v1/ops'){
       if(!writer){send(404,{error:'write-disabled'});return;}
       if(req.method!=='POST'){res.setHeader('Allow','POST');send(405,{error:'method-not-allowed'});return;}
-      if(req.headers.origin!==writer.origin||req.headers['x-pveshare-ui']!=='1'||
+      if(!writer.allowsOrigin(req.headers.origin)||req.headers['x-pveshare-ui']!=='1'||
          (req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')){
         send(403,{error:'request-not-allowed'});return;
       }

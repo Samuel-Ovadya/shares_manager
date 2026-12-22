@@ -16,11 +16,20 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   catch(e){if(e.code==='ENOENT')return null;throw e;}
   if(config.enable_writes!==true)return null;
   if(config.transport!=='http')throw fail('explicit-http-write-config-required');
-  const origin=new URL(config.write_origin);
-  if(!['http:','https:'].includes(origin.protocol)||origin.origin!==config.write_origin)throw fail('invalid-write-origin');
+  // A browser origin includes its scheme, host and non-default port.
+  // Preserve the original single-origin configuration for existing deployments.
+  if(Object.hasOwn(config,'write_origins')&&Object.hasOwn(config,'write_origin'))throw fail('ambiguous-write-origins');
+  const origins=Object.hasOwn(config,'write_origins')?config.write_origins:[config.write_origin];
+  if(!Array.isArray(origins)||origins.length<1||origins.length>8||new Set(origins).size!==origins.length)throw fail('invalid-write-origin');
+  for(const value of origins){
+    if(typeof value!=='string')throw fail('invalid-write-origin');
+    const origin=new URL(value);
+    if(!['http:','https:'].includes(origin.protocol)||origin.origin!==value)throw fail('invalid-write-origin');
+  }
+  const allowedOrigins=new Set(origins);
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
-  return {origin:origin.origin,clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,request(message){
+  return {allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
     const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);

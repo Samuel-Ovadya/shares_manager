@@ -59,24 +59,30 @@ fi
 read -rp 'Proxmox management IPv4: ' host
 read -rp 'WebApp CT IPv4: ' client
 if [[ $node_only == 0 ]]; then
-read -rp 'Browser origin (e.g. https://shares.example.internal, no trailing slash): ' origin
+read -rp 'Browser origins (comma-separated exact URLs, e.g. https://shares.example.internal,https://shares.example.internal:444): ' origins
 else
-origin="http://$client:8080"
+origins="http://$client:8080"
 fi
 read -rp "Automatic enrollment URL [http://$client:8080, or manual]: " url
 url=${url:-http://$client:8080}
 [[ $url == manual || $url == "http://$client:8080" ]] || die 'Use the direct private CT origin or manual.'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-/usr/bin/python3 - "$host" "$client" "$node" "$origin" "$url" "$tmp/nodes.json" "$mode" <<'PY'
+/usr/bin/python3 - "$host" "$client" "$node" "$origins" "$url" "$tmp/nodes.json" "$mode" <<'PY'
 import ipaddress,json,sys,urllib.parse
-host,client,node,origin,url,out,mode=sys.argv[1:]
+host,client,node,origins,url,out,mode=sys.argv[1:]
 a,b=map(ipaddress.IPv4Address,(host,client))
 assert a!=b
 assert all(any(x in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')) for x in (a,b))
-o=urllib.parse.urlsplit(origin)
-assert o.scheme in ('http','https') and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
-cfg={'transport':'http','nodes':[] if url!='manual' else [{'node':node,'host':host,'port':9080}], 'enable_writes':True,'write_origin':origin}
+origins=[x.strip() for x in origins.split(',')]
+assert 1<=len(origins)<=8 and len(set(origins))==len(origins)
+for origin in origins:
+    o=urllib.parse.urlsplit(origin)
+    assert o.scheme in ('http','https') and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
+    assert o.port is None or (1<=o.port<=65535 and o.port!=(443 if o.scheme=='https' else 80))
+    assert origin==o.scheme+'://'+o.netloc and o.netloc==o.netloc.lower() and not any(c.isspace() for c in origin) and '*' not in origin
+
+cfg={'transport':'http','nodes':[] if url!='manual' else [{'node':node,'host':host,'port':9080}], 'enable_writes':True,'write_origins':origins}
 if mode=='clustered':
     cfg.update(enable_cluster_catalog=True, enable_cluster_effects=True)
 if url!='manual':
@@ -167,7 +173,9 @@ if [[ $url != manual ]]; then
   done
 fi
 if [[ $node_only == 0 ]]; then
-  bash deploy/smoke.sh "$ct" "$node" "$origin"
+  while IFS= read -r origin; do
+    bash deploy/smoke.sh "$ct" "$node" "$origin"
+  done < <(/usr/bin/python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["write_origins"]))' "$tmp/nodes.json")
   echo "PASS: $mode install and HTTP smoke tests. CT=$ct"
 else
   echo "Installed clustered node $node. Validate its live status in the existing WebApp."
