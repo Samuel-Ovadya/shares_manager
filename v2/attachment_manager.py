@@ -8,6 +8,7 @@ from pathlib import Path
 import posixpath
 import re
 import sys
+import stat
 import tempfile
 import unicodedata
 
@@ -19,6 +20,7 @@ FIELDS = {"schema_version", "revision", "id", "share_id", "type", "vmid",
           "subdir", "guest_path", "desired_attached", "startup_enabled"}
 IDENTITY = ("id", "share_id", "type", "vmid", "subdir", "guest_path")
 need = cm.require
+CLEANUP_ACTIONS = {"attachment-detach", "attachment-disable-startup", "attachment-remove"}
 
 
 def valid_subdir(value):
@@ -29,7 +31,7 @@ def valid_subdir(value):
 
 
 def validate(record):
-    need(isinstance(record, dict) and set(record) == FIELDS, "invalid-attachment-fields")
+    need(isinstance(record, dict) and set(record) in (FIELDS, FIELDS | {"allowed_nodes"}), "invalid-attachment-fields")
     need(type(record["schema_version"]) is int and record["schema_version"] == 1
          and type(record["revision"]) is int and 1 <= record["revision"] <= 2**53 - 1,
          "invalid-attachment-revision")
@@ -41,7 +43,53 @@ def validate(record):
          (record["type"] == "vm" and record["guest_path"] == ""), "invalid-guest-path")
     need(type(record["desired_attached"]) is bool and type(record["startup_enabled"]) is bool
          and (not record["startup_enabled"] or record["desired_attached"]), "invalid-attachment-policy")
+    if "allowed_nodes" in record:
+        nodes = record["allowed_nodes"]
+        need(isinstance(nodes, list) and 1 <= len(nodes) <= 256
+             and all(cm.matches(cm.NODE, n) for n in nodes)
+             and nodes == sorted(set(nodes)), "invalid-attachment-nodes")
     return record
+
+
+def allowed_on(record, node):
+    return "allowed_nodes" not in record or node in record["allowed_nodes"]
+
+
+def check_placement(record, share, node, eligible):
+    need(share is not None and cm.effective_policy(share, node, eligible) is not None,
+         "share-not-assigned")
+    if "allowed_nodes" in record:
+        need(node in record["allowed_nodes"] and all(
+            cm.effective_policy(share, n, eligible) is not None
+            for n in record["allowed_nodes"]), "attachment-nodes-not-assigned")
+
+
+def guest_catalog(roster, eligible, root=cm.PVE_ROOT):
+    """Expose only guest IDs, names, owners and types, never raw config."""
+    result = []
+    for vmid, (node, kind) in sorted(roster.items(), key=lambda item: int(item[0])):
+        if node not in eligible:
+            continue
+        path = root / "nodes" / node / ("lxc" if kind == "lxc" else "qemu-server") / (vmid + ".conf")
+        name = ""
+        prefix = "hostname:" if kind == "lxc" else "name:"
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raw = stream.read(cm.MAX_DOCUMENT + 1)
+                    if len(raw) <= cm.MAX_DOCUMENT:
+                        for line in raw.decode("utf-8", errors="replace").splitlines():
+                            if line.startswith("["):
+                                break
+                            if line.startswith(prefix):
+                                candidate = line[len(prefix):].strip()
+                                if len(candidate) <= 128 and not any(unicodedata.category(c).startswith("C") for c in candidate):
+                                    name = candidate
+                                break
+        except OSError:
+            pass
+        result.append({"vmid":vmid, "node":node, "type":kind, "name":name})
+    return result
 
 
 def same_identity(a, b):
@@ -94,6 +142,40 @@ def fingerprint(records):
                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def legacy_fingerprint(directory=cm.PVE_ROOT / "share-manager" / "attachments"):
+    """Hash shared legacy attachment records, without executing shell syntax."""
+    if not os.path.lexists(directory):
+        return fingerprint([])
+    need(directory.is_dir() and not directory.is_symlink(), "unsafe-legacy-attachment-directory")
+    records = []
+    for path in sorted(directory.iterdir()):
+        if path.name.startswith(".") or path.suffix != ".conf":
+            continue
+        need(cm.matches(cm.ID, path.stem) and len(records) < cm.MAX_DEFINITIONS,
+             "invalid-legacy-attachment-filename")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                 and not st.st_mode & 0o022, "unsafe-legacy-attachment-record")
+            raw = stream.read(cm.MAX_DOCUMENT + 1)
+            need(len(raw) <= cm.MAX_DOCUMENT, "legacy-attachment-too-large")
+            records.append({"id": path.stem, "digest": hashlib.sha256(raw).hexdigest()})
+    return fingerprint(records)
+
+
+def validate_legacy_identity(candidate, observation, node, mode):
+    need(observation["ok"] is True and observation["read_only"] is True
+         and observation["mode"] == mode and observation["node"] == node
+         and observation["warning_count"] == 0, "attachment-observation-unverified")
+    for view in observation["attachments"]:
+        legacy = view["observed"]
+        if legacy["id"] == candidate["id"]:
+            need(same_identity(candidate, legacy), "attachment-identity-conflict")
+        else:
+            need(not conflicts(candidate, legacy), "legacy-attachment-conflict")
+
+
 def guest_owners(path=None):
     value = cm.read_json(cm.PVE_ROOT / ".vmlist" if path is None else path, cm.MAX_INVENTORY)
     need(isinstance(value, dict) and isinstance(value.get("ids"), dict)
@@ -140,6 +222,9 @@ def compare(records, shares, observation, owners, eligible):
                     findings.append("required-share-not-assigned")
             else:
                 assignment = "eligibility-unknown"
+        if current is not None and not allowed_on(record, current):
+            assignment = "not-allowed"
+            findings.append("guest-owner-not-allowed")
         if current is None:
             findings.append("guest-owner-unknown")
         if legacy is None:
@@ -251,14 +336,11 @@ def apply(candidate, expected):
                  "guest-owner-not-local")
         recheck()
         shares = cm.list_definitions(cm.DEFAULT_DIRECTORY)
+        previous = next((r for r in list_definitions() if r["id"] == candidate["id"]), None)
+        if previous is None or previous.get("allowed_nodes") != candidate.get("allowed_nodes"):
+            check_placement(candidate, next((s for s in shares if s["id"] == candidate["share_id"]), None), node, {node})
         observation = watcher.observe()
-        need(observation["warning_count"] == 0, "attachment-observation-unverified")
-        for view in observation["attachments"]:
-            legacy = view["observed"]
-            if legacy["id"] == candidate["id"]:
-                need(same_identity(candidate, legacy), "attachment-identity-conflict")
-            else:
-                need(not conflicts(candidate, legacy), "legacy-attachment-conflict")
+        validate_legacy_identity(candidate, observation, node, "standalone")
         return publish(DIRECTORY, candidate, expected, shares, recheck)
 
 

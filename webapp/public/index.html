@@ -1,10 +1,40 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PVE Share Manager</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><aside class="sidebar"><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot">Read-only dashboard</div></aside>
+<body><aside class="sidebar"><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot" id="sidebar-mode">Read-only dashboard</div></aside>
 <main id="overview"><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
 <div id="notice" class="notice" role="status" aria-live="polite">Loading configuration…</div>
 <section class="metrics"><article><span>Current nodes</span><strong id="node-count">—</strong><small id="node-detail">Membership unverified</small></article><article><span>Observed shares</span><strong id="share-count">—</strong><small>Per-node registrations</small></article><article><span>Matching mounts</span><strong id="mount-count">—</strong><small>Current evidence only</small></article><article><span>Local attachments</span><strong id="attachment-count">—</strong><small>Current owner-local records</small></article></section>
 <section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
-<section id="shares"><div class="section-heading"><h2>Shares</h2><small>Source: actual node observations</small></div><div class="table-wrap"><table><thead><tr><th>Share</th><th>Node</th><th>Mount path</th><th>Mount status</th><th>Startup</th><th>NAS</th></tr></thead><tbody id="share-rows"><tr><td colspan="6" class="empty">No observations yet.</td></tr></tbody></table></div></section>
-<section id="attachments"><div class="section-heading"><h2>Attachments</h2><small>Owner-local evidence</small></div><div class="table-wrap"><table><thead><tr><th>Guest</th><th>Owner / source</th><th>Share ID</th><th>Guest path</th><th>Configured</th><th>Runtime</th></tr></thead><tbody id="attachment-rows"><tr><td colspan="6" class="empty">No observations yet.</td></tr></tbody></table></div></section>
-<footer>Live discovery only · No operation controls</footer></main></body></html>
+<section id="write-panel" hidden><div class="section-heading"><h2>Manage shares</h2><small>Standalone node operations</small></div>
+<form id="create-share"><fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="create-nodes"></div></fieldset><label>SMB share name<input id="create-name" required maxlength="128" placeholder="media"></label><label>NAS server<input id="create-server" required maxlength="253" placeholder="nas.example.internal"></label><label>Mount policy<select id="create-policy"><option value="on-demand">Auto</option><option value="manual">Manual</option><option value="always">Always</option></select></label><button type="submit" disabled>Add share definition</button></form>
+<form id="create-attachment"><div class="guest-picker"><label>Guest<select id="attach-vmid" required><option value="">Select a guest</option></select></label><button type="button" class="secondary" id="refresh-guests">Refresh guests</button></div><fieldset class="node-checklist"><legend>Allowed nodes (current owner required)</legend><div id="attach-nodes"></div></fieldset><label>Share<select id="attach-share" required></select></label><p id="attach-note" class="operation-note"></p><label>Share subdirectory<input id="attach-subdir" placeholder="Optional"></label><label>Guest path<input id="attach-path" placeholder="/mnt/media"></label><button type="submit" id="attach-submit" disabled>Add attachment definition</button></form>
+<p class="operation-note" id="write-result" role="status" aria-live="polite">Switches display verified node state. Updates may take a few seconds.</p></section>
+<section id="shares"><div class="section-heading"><h2>Shares</h2><label>Node <select id="share-node-filter"><option value="">All nodes</option></select></label></div><div class="table-wrap"><table><thead><tr><th>Share</th><th>Node</th><th>Mount path</th><th>Mount status</th><th>Startup</th><th>NAS</th><th id="action-heading" hidden>Actions</th></tr></thead><tbody id="share-rows"><tr><td colspan="6" class="empty">No observations yet.</td></tr></tbody></table></div></section>
+<section id="attachments"><div class="section-heading"><h2>Attachments</h2><label>Node <select id="attachment-node-filter"><option value="">All nodes</option></select></label></div><div class="table-wrap"><table><thead><tr><th>Guest</th><th>Owner / source</th><th>Share ID</th><th>Guest path</th><th>Configured</th><th>Runtime</th><th>Desired</th><th>Startup</th><th id="attachment-action-heading" hidden>Actions</th></tr></thead><tbody id="attachment-rows"><tr><td colspan="8" class="empty">No observations yet.</td></tr></tbody></table></div></section>
+<dialog id="share-edit-dialog" aria-labelledby="share-edit-heading">
+<form id="share-edit-form" method="post" autocomplete="off">
+<h2 id="share-edit-heading">Edit share</h2>
+<p id="share-edit-target"></p>
+<label>SMB share name<input id="share-edit-name" required maxlength="128"></label>
+<label>NAS server<input id="share-edit-server" required maxlength="253"></label>
+<p id="share-edit-note" class="operation-note"></p>
+<fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="share-edit-nodes"></div></fieldset>
+<p id="share-edit-node-note" class="operation-note"></p>
+<div class="actions"><button id="share-edit-cancel" type="button" class="secondary">Close</button><button id="share-edit-credentials" type="button" class="secondary">Change credentials</button><button id="share-edit-nodes-save" type="button">Save nodes</button><button id="share-edit-save" type="submit">Save endpoint</button></div>
+</form>
+</dialog>
+<dialog id="attachment-edit-dialog" aria-labelledby="attachment-edit-heading">
+<form id="attachment-edit-form" method="post"><h2 id="attachment-edit-heading">Edit allowed nodes</h2><p id="attachment-edit-target"></p>
+<fieldset class="node-checklist"><legend>Allowed migration destinations</legend><div id="attachment-edit-nodes"></div></fieldset>
+<p id="attachment-edit-note" class="operation-note"></p><div class="actions"><button type="button" class="secondary" id="attachment-edit-cancel">Close</button><button type="submit" id="attachment-edit-save" disabled>Save nodes</button></div></form></dialog>
+<dialog id="credential-dialog" aria-labelledby="credential-heading">
+<form id="credential-form" method="post" autocomplete="off">
+<h2 id="credential-heading">Provision SMB credentials</h2>
+<p id="credential-target"></p>
+<label>SMB username<input id="credential-username" type="text" autocomplete="off" required maxlength="4096"></label>
+<label>SMB password<input id="credential-password" type="password" autocomplete="new-password" required maxlength="4096"></label>
+<p class="operation-note">Credentials travel over the configured private HTTP node link. They are stored locally on the selected nodes only. Registration is automatic after new credentials are provisioned. Password changes take effect on the next mount.</p>
+<div class="actions"><button id="credential-cancel" type="button" class="secondary">Cancel</button><button id="credential-submit" type="submit">Provision credentials</button></div>
+</form>
+</dialog>
+<footer id="footer-mode">Live discovery only</footer></main></body></html>

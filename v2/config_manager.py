@@ -298,7 +298,7 @@ def local_writer_lock(path):
             os.close(fd)
 
 
-def proposed_catalog(records, candidate, expected_revision, node):
+def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None, edit_decommissioned=False, deassign_local_node=False):
     """Validate one CAS publication with no runtime side effects."""
     validate_collection(records)
     validate_share(candidate)
@@ -308,26 +308,42 @@ def proposed_catalog(records, candidate, expected_revision, node):
             "Candidate revision must increment expected revision by one")
     require(candidate["mount_point"].startswith(ALLOWED_MOUNT_ROOT + "/"),
             "Mount path outside initial authorized root /mnt/nas")
-    require(matches(NODE, node) and set(candidate["nodes"]) <= {node},
-            "Standalone assignments must refer to the local node")
+    # Only callers holding the relevant writer lock may supply a verified roster.
+    if eligible_nodes is None:
+        require(matches(NODE, node) and set(candidate["nodes"]) <= {node},
+                "Standalone assignments must refer to the local node")
+    else:
+        require(isinstance(eligible_nodes, (set, frozenset)) and
+                1 <= len(eligible_nodes) <= 256 and
+                all(matches(NODE, n) for n in eligible_nodes) and
+                node in eligible_nodes and set(candidate["nodes"]) <= eligible_nodes,
+                "Assignments must refer to verified cluster members")
     old = next((item for item in records if item["id"] == candidate["id"]), None)
     require((old is None and expected_revision == 0) or
             (old is not None and old["revision"] == expected_revision),
             "Revision conflict; reload configuration")
     if old is not None:
-        immutable = ("id", "protocol", "server", "name", "mount_point", "credential_ref")
+        immutable = ("id", "protocol", "credential_ref") if edit_decommissioned else ("id", "protocol", "server", "name", "mount_point", "credential_ref")
+        require(not edit_decommissioned or eligible_nodes is None, "Identity edit requires standalone verified absence")
         require(all(old[key] == candidate[key] for key in immutable),
                 "Identity, location and credential reference changes require a dedicated workflow")
-        require(not (old["distribution"] == "all-eligible-nodes" and
-                     candidate["distribution"] == "selected-nodes")
-                and (candidate["distribution"] == "all-eligible-nodes"
-                     or set(old["nodes"]) <= set(candidate["nodes"])),
-                "Node assignment removal requires a dedicated workflow")
+        if deassign_local_node:
+            require(eligible_nodes is not None and old["distribution"] == candidate["distribution"] == "selected-nodes"
+                    and node in old["nodes"] and len(old["nodes"])>1
+                    and candidate["nodes"]=={n:p for n,p in old["nodes"].items() if n!=node}
+                    and candidate["default_mount_policy"]==old["default_mount_policy"]
+                    and not edit_decommissioned,"Invalid local deassignment")
+        else:
+            require(not (old["distribution"] == "all-eligible-nodes" and
+                         candidate["distribution"] == "selected-nodes")
+                    and (candidate["distribution"] == "all-eligible-nodes"
+                         or set(old["nodes"]) <= set(candidate["nodes"])),
+                    "Node assignment removal requires a dedicated workflow")
     return validate_collection([item for item in records if item["id"] != candidate["id"]] + [candidate])
 
 
-def publish_definition(directory, candidate, expected_revision, node, recheck):
-    """Publish under the caller's exclusive standalone writer lock."""
+def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None, edit_decommissioned=False, deassign_local_node=False):
+    """Publish under the caller's exclusive writer lock; roster is verified externally."""
     temp = None
     try:
         # Never follow a symlink for the application configuration directories.
@@ -336,7 +352,7 @@ def publish_definition(directory, candidate, expected_revision, node, recheck):
             require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
         exists = os.path.lexists(directory)
         records = list_definitions(directory) if exists else []
-        proposed_catalog(records, candidate, expected_revision, node)
+        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes, edit_decommissioned=edit_decommissioned, deassign_local_node=deassign_local_node)
         require(recheck() == node, "Deployment changed; refusing write")
         if not exists:
             parent.mkdir(exist_ok=True)
@@ -369,6 +385,19 @@ def publish_definition(directory, candidate, expected_revision, node, recheck):
                 temp.unlink()
             except OSError:
                 pass
+
+
+def delete_definition_locked(directory, record, recheck):
+    """Delete only the verified desired JSON, under the caller's writer lock."""
+    validate_share(record)
+    require(any(r == record for r in list_definitions(directory)), "Share definition changed")
+    target = directory / (record["id"] + ".json")
+    recheck()
+    require(read_json(target) == record, "Share definition changed")
+    target.unlink()
+    require(not os.path.lexists(target), "Share deletion outcome uncertain")
+    recheck()
+    return record["id"]
 
 
 def apply_standalone(candidate, expected_revision):

@@ -16,6 +16,13 @@ import watcher
 
 ACTIONS = {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"} | policy.ACTIONS
 need = cm.require
+BLOCK_REASONS = {"guest-not-stopped", "guest-owner-changed", "guest-owner-not-allowed",
+    "guest-path-still-referenced", "vm-device-still-referenced", "vm-mapping-still-referenced",
+    "attachment-unit-remains", "attachment-unit-active-or-overridden", "attachment-unit-identity-mismatch",
+    "attachment-unit-state-unverified", "attachment-unit-absence-unverified",
+    "attachment-startup-not-inactive", "attachment-still-attached", "attachment-runtime-still-present", "attachment-inventory-unverified",
+    "attachment-identity-unverified", "attachment-not-desired", "attachment-detach-not-desired",
+    "share-not-mounted", "share-not-registered"}
 ENV = share_apply.ENV
 LEGACY = cm.PVE_ROOT / "share-manager" / "attachments"
 
@@ -56,8 +63,8 @@ def no_unit(record):
          and props["UnitFileState"] in ("", "not-found"), "attachment-unit-remains")
 
 
-def legacy_row(record, node, obs):
-    need(obs["ok"] is True and obs["read_only"] is True and obs["mode"] == "standalone"
+def legacy_row(record, node, obs, *, mode="standalone"):
+    need(obs["ok"] is True and obs["read_only"] is True and obs["mode"] == mode
          and obs["node"] == node and obs["warning_count"] == 0
          and obs["inventory_complete_for_absence"] is True, "attachment-inventory-unverified")
     rows = [a["observed"] for a in obs["attachments"]]
@@ -103,17 +110,19 @@ def invoke(cli, action, record):
         p.wait()
 
 
-def erase(record, row):
+def erase(record, row, *, recheck=lambda:None, legacy_directory=LEGACY, desired_directory=am.DIRECTORY):
     # No legacy remove command: it can stop services and detach implicitly.
     # This is only metadata deletion, under all three infrastructure locks.
-    old=LEGACY/(record["id"]+".conf")
-    desired=am.DIRECTORY/(record["id"]+".json")
+    old=legacy_directory/(record["id"]+".conf")
+    desired=desired_directory/(record["id"]+".json")
     need(cm.read_json(desired)==record,"attachment-definition-changed")
     if row is not None:
         share_teardown.read_config(old)
+        recheck()
         old.unlink()
     else:
         need(not os.path.lexists(old),"attachment-record-unverified")
+    recheck()
     desired.unlink()
 
 
@@ -122,10 +131,12 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
             definitions=am.list_definitions,shares=None,owners=am.guest_owners,
             check_stopped=stopped,check_no_device=no_device,check_no_unit=no_unit,
             call=invoke,delete=erase,inspect_policy=policy.inspect_unit,
-            change_policy=policy.change,check_dependency=policy.dependency):
+            change_policy=policy.change,check_dependency=policy.dependency, *, mode="standalone", check_node=None):
     attempted=False
+    check_node = cm.check_standalone if check_node is None else check_node
     try:
-        need(action in ACTIONS and os.geteuid()==0 and cm.check_standalone()==node,"invalid-action")
+        need(action in ACTIONS and os.geteuid()==0 and check_node()==node
+             and (mode=="standalone" or action!="attachment-remove" or delete is not erase),"invalid-action")
         with ExitStack() as outer:
             outer.enter_context(lock(cm.LOCK_FILE))
             # Registration CLI acquires registration itself. Attach/detach only
@@ -137,11 +148,12 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
             record=next((r for r in definitions() if r["id"]==aid),None)
             need(record is not None,"attachment-not-defined")
             am.validate(record)
+            need(am.allowed_on(record,node) or action in am.CLEANUP_ACTIONS,"guest-owner-not-allowed")
             records=cm.list_definitions(cm.DEFAULT_DIRECTORY) if shares is None else shares()
             share=next((r for r in records if r["id"]==record["share_id"]),None)
             need(share is not None,"share-not-defined")
             def check_owner():
-                need(cm.check_standalone()==node and am.owner(record,owners())==node,"guest-owner-changed")
+                need(check_node()==node and am.owner(record,owners())==node,"guest-owner-changed")
             check_owner()
             result={"attachment_id":aid,"changed":False}
             with ExitStack() as inner:
@@ -149,7 +161,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                     inner.enter_context(lock(startup_apply.LOCKS[1]))
                 inner.enter_context(lock(startup_apply.LOCKS[2]))
                 obs=observe()
-                row=legacy_row(record,node,obs)
+                row=legacy_row(record,node,obs,mode=mode)
                 check_request()
                 if action in policy.ACTIONS:
                     enable=action=="attachment-enable-startup"
@@ -168,7 +180,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                     change_policy(record,current,enable)
                     check_owner()
                     post=observe()
-                    after=legacy_row(record,node,post)
+                    after=legacy_row(record,node,post,mode=mode)
                     need(after is not None and
                          {k:v for k,v in row.items() if k not in ("service_enabled","unit_file_state","service_active")}
                          == {k:v for k,v in after.items() if k not in ("service_enabled","unit_file_state","service_active")},
@@ -179,7 +191,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                     return "succeeded",("attachment-startup-enabled" if enable else
                                         "attachment-startup-disabled"),{**result,"changed":True}
                 if action in ("attachment-register","attachment-attach"):
-                    host=share_apply.checked_row(share,node,observe,obs)
+                    host=share_apply.checked_row(share,node,observe,obs,mode=mode)
                     need(host["registration"]=="present","share-not-registered")
                 if action=="attachment-register":
                     if row is not None:
@@ -199,14 +211,19 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                          "attachment-detach-not-desired")
                     if row is not None:
                         inactive(row)
-                    check_stopped(record)
                     if action=="attachment-detach":
+                        check_stopped(record)
                         need(row is not None,"attachment-not-registered")
                         if not row["configured"]:
                             check_no_device(record,share,node)
                             return "succeeded","attachment-already-detached",result
                     else:
+                        # Metadata-only removal never modifies a guest. Do not
+                        # require a shutdown when the configuration, mapping and
+                        # startup unit are already absent. Known live runtime
+                        # evidence still prevents removal.
                         need(row is None or not row["configured"],"attachment-still-attached")
+                        need(row is None or row["runtime"] in ("absent","unknown"),"attachment-runtime-still-present")
                         check_no_device(record,share,node)
                         check_no_unit(record)
                         check_owner()
@@ -214,7 +231,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                         attempted=True
                         delete(record,row)
                         need(not any(r["id"]==aid for r in definitions()),"attachment-definition-remains")
-                        need(legacy_row(record,node,observe()) is None,"attachment-registration-remains")
+                        need(legacy_row(record,node,observe(),mode=mode) is None,"attachment-registration-remains")
                         check_no_device(record,share,node)
                         check_no_unit(record)
                         return "succeeded","attachment-removed",{**result,"changed":True}
@@ -229,9 +246,9 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 post.enter_context(lock(startup_apply.LOCKS[2]))
                 check_owner()
                 post_observation=observe()
-                after=legacy_row(record,node,post_observation)
+                after=legacy_row(record,node,post_observation,mode=mode)
                 if action in ("attachment-register","attachment-attach"):
-                    host=share_apply.checked_row(share,node,observe,post_observation)
+                    host=share_apply.checked_row(share,node,observe,post_observation,mode=mode)
                     need(host["registration"]=="present" and (action!="attachment-attach"
                          or host["observed"]["mount_state"]=="matching"),"share-postcondition")
                 need(after is not None and after["configured"]==(action=="attachment-attach"),
@@ -243,7 +260,8 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 return "succeeded",{"attachment-register":"attachment-registered",
                                     "attachment-attach":"attachment-attached",
                                     "attachment-detach":"attachment-detached"}[action],{**result,"changed":True}
-    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
         if attempted:
             return "uncertain","attachment-outcome-uncertain",None
-        return "blocked","attachment-preconditions-failed",None
+        code=str(exc) if isinstance(exc,cm.ConfigError) and str(exc) in BLOCK_REASONS else "attachment-preconditions-failed"
+        return "blocked",code,None

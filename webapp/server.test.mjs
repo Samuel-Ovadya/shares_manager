@@ -45,3 +45,16 @@ test('collector failure has bounded typed error',async()=>{
     const r=await fetch(url+'/api/v1/dashboard',{headers});assert.equal(r.status,503);assert.deepEqual(await r.json(),{error:'observation-unavailable'});
   });
 });
+test('desired unregistered attachments remain visible with policy separate from runtime',async()=>{
+  const id='b'.repeat(32);
+  const collector={async collect(){return {kind:'base',mode:'standalone',generated_at:new Date().toISOString(),nodes:[
+    {node:'a',current:true,evidence:{node:'a',shares:[],attachments:[],attachment_catalog:{definitions:[
+      {id,owner_node:'a',registration:'not-observed',share_assignment:'assigned',findings:[],desired:{id,revision:1,share_id:'a'.repeat(32),type:'lxc',vmid:'111',guest_path:'/mnt/media',desired_attached:false,startup_enabled:false}}
+    ]}}}]};}};
+  await withServer(collector,async url=>{
+    const r=await fetch(url+'/api/v1/dashboard',{headers});assert.equal(r.status,200);
+    const a=(await r.json()).nodes[0].attachments[0];
+    assert.equal(a.id,id);assert.equal(a.desired_revision,1);assert.equal(a.ownership,'local');
+    assert.equal(a.configured,null);assert.equal(a.runtime,null);assert.equal(a.desired_attached,false);
+  });
+});

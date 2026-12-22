@@ -76,9 +76,9 @@ def show_unit(unit):
     return props
 
 
-def share_state(observation, sid, node):
+def share_state(observation, sid, node, *, mode="standalone"):
     need(observation.get("ok") is True and observation.get("read_only") is True
-         and observation.get("node") == node and observation.get("mode") == "standalone",
+         and observation.get("node") == node and observation.get("mode") == mode,
          "invalid-observation")
     need(observation["warning_count"] == 0, "inventory-warnings")
     rows = [s for s in observation["shares"] if s["id"] == sid]
@@ -86,9 +86,11 @@ def share_state(observation, sid, node):
     row = rows[0]
     need(row["assignment"] == "assigned" and row["registration"] == "present"
          and row["identity_matches"] is True, "share-not-verified")
-    need(set(row["findings"]) <= {"startup-policy-drift"}, "other-share-findings")
+    need(set(row["findings"]) <= {"startup-policy-drift","mount-drift"}, "other-share-findings")
     actual = row["observed"]
-    need(actual["mount_state"] == "matching" and actual["mounted"] is True,
+    need((actual["mount_state"] == "matching" and actual["mounted"] is True)
+         or (actual["mount_state"] == "absent" and actual["mounted"] is False
+             and actual["service_active"] == "inactive"),
          "mount-not-verified")
     need(row["mount_policy"] in cm.POLICIES and
          type(actual["service_enabled"]) is bool, "unknown-startup-policy")
@@ -125,15 +127,17 @@ def inspect_unit(state, cli, read=read_unit, show=show_unit):
             "active_state": props["ActiveState"], "sub_state": props["SubState"]}
 
 
-def inspect(sid):
+def inspect(sid, *, mode="standalone", check_node=None, observe=None):
     need(os.geteuid() == 0, "preflight-requires-root")
     unit_name(sid)
-    node = cm.check_standalone()
+    check_node = cm.check_standalone if check_node is None else check_node
+    node = check_node()
     cli = watcher.trusted_cli()
-    first = share_state(watcher.observe(), sid, node)
+    observe = watcher.observe if observe is None else observe
+    first = share_state(observe(), sid, node, mode=mode)
     unit = inspect_unit(first, cli)
-    second = share_state(watcher.observe(), sid, node)
-    need(first == second and cm.check_standalone() == node
+    second = share_state(observe(), sid, node, mode=mode)
+    need(first == second and check_node() == node
          and watcher.trusted_cli() == cli and inspect_unit(second, cli) == unit,
          "preconditions-changed-during-inspection")
     return {"ok": True, "schema_version": 1, "read_only": True,

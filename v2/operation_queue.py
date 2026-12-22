@@ -62,7 +62,7 @@ ATTACH_CODES = {
     "attachment-disable-startup": {"succeeded": {"attachment-startup-disabled","attachment-startup-already-disabled"}},
 }
 for codes in ATTACH_CODES.values():
-    codes.update(blocked={"attachment-preconditions-failed"},
+    codes.update(blocked={"attachment-preconditions-failed"} | attachment_apply.BLOCK_REASONS,
                  uncertain={"attachment-outcome-uncertain","abandoned-claim"})
 ACTION_CODES = {**SHARE_CODES, **ATTACH_CODES}
 MUTATING_ACTIONS = share_apply.ACTIONS | attachment_apply.ACTIONS
@@ -144,9 +144,9 @@ def validate_request(req):
              "invalid-attachment-scope")
     else:
         raise cm.ConfigError("invalid-scope")
-    need((scope["kind"] == "attachment") == (kind in attachment_apply.ACTIONS), "invalid-attachment-action-scope")
+    need((scope["kind"] == "attachment") == (kind in attachment_apply.ACTIONS or (kind == "share-mount" and scope["kind"] == "attachment")), "invalid-attachment-action-scope")
     if kind in share_apply.ACTIONS:
-        need(scope["kind"] == "share", "action-requires-share-scope")
+        need(scope["kind"] == "share" or (kind == "share-mount" and scope["kind"] == "attachment"), "action-requires-share-scope")
     if kind == "reconcile-apply":
         need(scope["kind"] == "share", "apply-requires-share-scope")
         approval = req["approval"]
@@ -214,6 +214,14 @@ def validate_state(state, req):
     updated = timestamp(state["updated_at"])
     need(updated >= timestamp(req["requested_at"]), "invalid-state-timestamp")
     status = state["status"]
+    if status == "reviewed":
+        # Explicit operator release of an uncertain effect reservation. Keep
+        # original claim and outcome code; do not represent review as success.
+        need(set(state) == WORKER_FIELDS and type(state["revision"]) is int and state["revision"] == 4
+             and req["operation_type"] in MUTATING_ACTIONS | {"reconcile-apply"},
+             "invalid-reviewed-effect")
+        validate_state({**state, "status":"uncertain", "revision":3}, req)
+        return state
     need(type(state["revision"]) is int and isinstance(status, str), "invalid-state")
     if set(state) == STATE_FIELDS:
         if status == "queued":
@@ -331,6 +339,16 @@ def prepare_attachment(records, attachments, node, action, aid, ttl=MAX_TTL, now
     req["operation_type"]=action
     req["scope"]={"kind":"attachment","share_id":item["share_id"],"attachment_id":aid}
     req["expected"]=expectation(records,req["scope"],attachments)
+    return validate_request(req)
+
+
+def prepare_migration_mount(records, attachments, node, aid):
+    item = next((r for r in attachments if r["id"] == aid), None)
+    need(item is not None and item["desired_attached"] and "allowed_nodes" in item
+         and am.allowed_on(item,node),"migration-mount-not-allowed")
+    req = prepare_action(records,node,"share-mount",item["share_id"],ttl=30)
+    req["scope"] = {"kind":"attachment","share_id":item["share_id"],"attachment_id":aid}
+    req["expected"] = expectation(records,req["scope"],attachments)
     return validate_request(req)
 
 
@@ -575,6 +593,19 @@ class Store:
                                 "updated_at": iso(now), "claim": {"worker_id": worker_id,
                                 "boot_id": boot_id, "claimed_at": iso(now)}, "result": None}, req)
         self.publish(self.path(oid, "state"), state, prior, before=lambda: check_time(req, self.clock()))
+        return self.read(oid)
+
+    def review_effect(self, oid, revision):
+        self.guard()
+        rec = self.read(oid)
+        req, prior = rec["request"], rec["state"]
+        need(prior["status"] == "uncertain" and prior["revision"] == revision
+             and req["operation_type"] in MUTATING_ACTIONS | {"reconcile-apply"},
+             "not-an-uncertain-effect")
+        now = self.clock()
+        need(now >= timestamp(prior["updated_at"]), "clock-uncertain")
+        state = validate_state({**prior, "status":"reviewed", "revision":4, "updated_at":iso(now)}, req)
+        self.publish(self.path(oid, "state"), state, prior)
         return self.read(oid)
 
     def finish(self, oid, claim, status, code, result=None, before=None):

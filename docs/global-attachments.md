@@ -1,5 +1,7 @@
 # Global desired attachments — first slice
 
+> **Release status (2026-12-22):** This document describes an earlier design or implementation slice. For the current private HTTP architecture, automatic registration, standalone WebApp writes, deletion and experimental cluster boundaries, see [architecture](architecture.md) and the [deployment guide](../deploy/README.md). Historical TLS and standalone-only restrictions below are not the current WebApp deployment contract.
+
 The existing pmxcfs `/etc/pve/share-manager/attachments/<id>.conf` records
 remain the CLI's execution records: they contain identity plus mutable
 slot, mapping and attachment bookkeeping. Do not rewrite or migrate them

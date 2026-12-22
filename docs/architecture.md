@@ -1,5 +1,38 @@
 # Architecture
 
+## Current implemented architecture — 2026-12-22
+
+The standalone WebApp release realizes the control-plane design. The earlier CLI diagram and approved target below remain historical context. The active deployment deliberately uses **private HTTP**, not the earlier read-only mTLS pilot. The operator protects browser access through an authenticated HTTPS reverse proxy, restricts direct CT/host access, and configures exact browser origins. Both internal HTTP links are unencrypted; SMB credential provisioning transmits secrets over the private WebApp-to-node link. No built-in login, CA, SSH, external database or periodic infrastructure polling is required.
+
+```mermaid
+flowchart TD
+    Admin[Administrator browser] --> Proxy[Operator reverse proxy]
+    Proxy --> Web[Unprivileged Alpine CT: Node.js WebApp]
+    Web -->|Private HTTP 9080| API[Unprivileged per-node Python API]
+    API -->|Unix socket| Read[Observer broker]
+    API -->|Unix socket| Write[Restricted root write broker]
+    Read --> CLI[Live CLI evidence]
+    Write --> FS[pmxcfs desired catalogs and queue]
+    Write --> Cred[Node-local credential guard]
+    FS --> Worker[Independent guarded queue worker]
+    Worker --> CLI
+    CLI --> PVE[Native guest configs and systemd]
+    CLI --> NAS[Host CIFS mounts and NAS]
+```
+
+- **WebApp:** serves the dashboard and aggregates the verified enrolled-node roster. Browser refresh reads live CLI evidence; unavailable evidence stays unknown. Writes publish definitions or enqueue guarded target-node operations via the broker. The WebApp serves HTTP on 8080 and never mounts NAS shares.
+- **Watcher and worker:** observer is read-only and demand-driven. The worker independently discovers eligible registrations using idle metadata checks; published definitions plus provisioned credentials allow guarded registration. Failed/uncertain actions are not automatically retried. Ordinary polling never auto-mounts or repairs devices. Explicit Attach may first queue a mount for Auto/Always; Manual requires operator mount.
+- **State:** desired share and attachment JSON plus durable operation history are on pmxcfs; local share execution records, systemd units and credentials remain node-local. The legacy attachment execution records are separate from desired metadata. Credentials are not replicated through the catalog or queue.
+- **Policies and deletion:** per-node Always/Manual/Auto mount policies, explicit guest attachment/startup controls and revision-checked edit/removal. A configured device attach/detach requires a stopped guest; already-detached metadata can be deleted on a running guest after safety checks. Share deletion requires decommission and no dependencies; NAS data is never deleted. No guest-start or migration veto.
+- **Cluster path (experimental):** native pmxcfs domain transaction serializes cooperating catalog/queue writers; each node executes its own approved effects. The allowed-node attachment list and owner change can trigger a scoped destination mount, but no automatic detach/reattach, source teardown, guaranteed pre-migration mount, or HA guarantee. Live multi-node validation is outstanding.
+
+See the [deployment guide](../deploy/README.md) for install, smoke tests and day-to-day operation; [cluster write architecture](cluster-write-progress.md) for experimental coordination; and [development status](development-status.md) for exact standalone evidence and limitations.
+
+
+## Historical architecture and target (2026-12-20)
+
+The following retains the original design and component descriptions. Where future-tense implementation or TLS choices differ, the current release section above takes precedence.
+
 ## 1. Objective
 
 Provide a datacenter-level manager for SMB shares on a Synology DSM NAS reachable from Proxmox nodes (for example over Tailscale). Administrators should be able to register shares, mount/unmount them, enable/disable startup, register attachments to LXC and VM guests, and inspect actual state rather than relying on the last requested operation.

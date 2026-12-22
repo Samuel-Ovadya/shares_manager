@@ -213,22 +213,39 @@ def assigned_record(sid, node):
     return record
 
 
-def perform(sid, mode, data=None, expected=None):
+def perform(sid, mode, data=None, expected=None, *, clustered=False,
+            expected_node=None, expected_revision=None):
     import watcher
     need(os.geteuid() == 0, "credential-command-requires-root")
-    node = cm.check_standalone()
+    if clustered:
+        import cluster_catalog as cc
+        scope=cc.scope()
+        need(scope.mode=="clustered","cluster-only")
+        def check_node():
+            need(cc.scope()==scope,"deployment-changed")
+            return scope.node
+        deployment_mode="clustered"
+    else:
+        check_node=cm.check_standalone
+        deployment_mode="standalone"
+    node = check_node()
+    need(expected_node is None or expected_node == node, "wrong-target-node")
     if mode == "status":
         record = assigned_record(sid, node)
+        need(expected_revision is None or record["revision"] == expected_revision,
+             "desired-configuration-changed")
         return {"readiness": readiness(record, node),
                 "update_token": update_token(record, node), "authentication_verified": False}
     with ExitStack() as stack:
         for path in LOCKS:
             stack.enter_context(cm.local_writer_lock(path))
-        need(cm.check_standalone() == node, "deployment-changed")
+        need(check_node() == node, "deployment-changed")
         record = assigned_record(sid, node)
+        need(expected_revision is None or record["revision"] == expected_revision,
+             "desired-configuration-changed")
         observation = watcher.observe()
         rows = [r for r in observation["shares"] if r["id"] == sid]
-        need(observation["node"] == node and observation["mode"] == "standalone"
+        need(observation["node"] == node and observation["mode"] == deployment_mode
              and observation["warning_count"] == 0 and len(rows) == 1
              and rows[0]["assignment"] == "assigned", "share-observation-unverified")
         row = rows[0]
@@ -238,7 +255,7 @@ def perform(sid, mode, data=None, expected=None):
         else:
             need(row["registration"] == "absent" and observation["inventory_complete_for_absence"]
                  and row["findings"] == ["missing-registration"], "local-absence-not-verified")
-        need(cm.check_standalone() == node and assigned_record(sid, node) == record,
+        need(check_node() == node and assigned_record(sid, node) == record,
              "desired-configuration-changed")
         changed = (update(record, node, data, expected) if mode == "update"
                    else bind(record, node, mode, data))
@@ -260,11 +277,18 @@ def main():
     parser.add_argument("share_id")
     parser.add_argument("--stdin", action="store_true", help="Read bounded credential record from a private input stream")
     parser.add_argument("--expected-token", help="Non-secret update token from status")
+    parser.add_argument("--clustered", action="store_true", help="Explicitly provision node-local credentials in a quorate cluster")
     args = parser.parse_args()
     try:
         need(os.geteuid() == 0, "credential-command-requires-root")
         need(cm.matches(cm.ID, args.share_id), "invalid-share-id")
-        assigned_record(args.share_id, cm.check_standalone())
+        if args.clustered:
+            import cluster_catalog as cc
+            scope=cc.scope()
+            need(scope.mode=="clustered","cluster-only")
+            assigned_record(args.share_id,scope.node)
+        else:
+            assigned_record(args.share_id, cm.check_standalone())
         need(not args.stdin or args.command in ("provision", "update"), "invalid-input-mode")
         need((args.expected_token is not None) == (args.command == "update"), "update-token-required")
         if args.command == "update":
@@ -274,7 +298,7 @@ def main():
         if args.command in ("provision", "update"):
             data = (validate_secret(sys.stdin.buffer.read(MAX_CREDENTIAL + 1))
                     if args.stdin else prompt_secret())
-        result = perform(args.share_id, args.command, data, args.expected_token)
+        result = perform(args.share_id, args.command, data, args.expected_token, clustered=args.clustered)
         print(json.dumps({"ok": True, "schema_version": 1, "share_id": args.share_id, **result}))
         return 0
     except (cm.ConfigError, OSError, ValueError, EOFError, getpass.GetPassWarning, KeyboardInterrupt):

@@ -333,6 +333,33 @@ def dependency_readiness(records, observation, eligible):
     return {"schema_version": 1, "read_only": True, "nodes": rows}
 
 
+def registration_candidates(observation, node, mode):
+    """Registration-only desired-state discovery; never mount or change a guest."""
+    if (observation.get("ok") is not True or observation.get("read_only") is not True
+            or observation.get("node") != node or observation.get("mode") != mode
+            or observation.get("warning_count") != 0
+            or observation.get("inventory_complete_for_absence") is not True):
+        return []
+    rows = observation["shares"]
+    candidates = []
+    for row in rows:
+        if (row["assignment"] == "assigned" and row["registration"] == "absent"
+                and row["findings"] == ["missing-registration"]
+                and row["credential_readiness"] == "provisioned"):
+            candidates.append(("share-register", row["id"], row["desired_revision"]))
+    registered = {r["id"] for r in rows if r["assignment"] == "assigned"
+                  and r["registration"] == "present" and r["identity_matches"] is True
+                  and not any(f in ("identity-conflict", "mount-conflict") for f in r["findings"])}
+    for row in observation.get("attachment_catalog", {}).get("definitions", []):
+        item = row["desired"]
+        if (row["owner_node"] == node and row["share_assignment"] == "assigned"
+                and row["registration"] == "not-observed"
+                and row["findings"] == ["attachment-registration-not-observed"]
+                and item["share_id"] in registered):
+            candidates.append(("attachment-register", item["id"], item["revision"]))
+    return candidates
+
+
 def cluster_members(members):
     """Normalize membership evidence, not remote host readiness or write permission."""
     need(isinstance(members, dict) and cm.matches(cm.NODE, members.get("nodename")),
@@ -453,14 +480,14 @@ def run_inventory(executable, connectivity=False, vm_probe=False, timeout=TIMEOU
         process.wait()
 
 
-def observe(connectivity=False, vm_probe=False):
+def observe(connectivity=False, vm_probe=False, *, inventory_timeout=TIMEOUT):
     need(os.geteuid() == 0, "observer-requires-root")
     node, mode, eligible, membership = deployment()
     first = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     desired_attachments = attachment_manager.list_definitions()
     owners = attachment_manager.guest_owners() if desired_attachments else {}
     before = registration_manifest()
-    raw = run_inventory(trusted_cli(), connectivity, vm_probe)
+    raw = run_inventory(trusted_cli(), connectivity, vm_probe, timeout=inventory_timeout)
     after = registration_manifest()
     second = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     need(fingerprint(first) == fingerprint(second), "catalog-changed-during-poll")
