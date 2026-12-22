@@ -2,9 +2,9 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with live observed-state controls, guarded automatic registration and explicit mount/attachment actions. Prior standalone live tests passed for individual components; fresh full-system and multi-node validation remain outstanding.
+**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with live observed-state controls, guarded automatic registration and explicit mount/attachment actions. Standalone installation, metadata/queue smoke, disposable LXC and VM lifecycle tests, and WebApp attachment/share deletion have been validated by the operator. A clean install at the final revision and real multi-node validation remain outstanding.
 
-**Architecture:** one unprivileged WebApp LXC, demand-driven private HTTP node API, durable queue, shared pmxcfs intent and bounded results. Network access is restricted by the operator and the reverse proxy handles authentication. No SSH, continuous observation, database, automatic repair or guest-start veto. HA and actual multi-node effects are not live-validated.
+**Architecture:** one unprivileged WebApp LXC, demand-driven private HTTP node API, durable queue, shared pmxcfs intent and bounded results. Network access is restricted by the operator and the reverse proxy handles authentication. No SSH, continuous NAS/VM probing, database, automatic mount/device repair or guest-start veto. HA and actual multi-node effects are not live-validated.
 
 ## Fresh installation — WebApp and node services
 
@@ -17,18 +17,25 @@ cd shares_manager
 bash deploy/install.sh
 ```
 
-During development testing, clone with `--branch feature/webapp-writes` until that branch is merged.
 Accept the WebApp defaults of **64 MiB RAM / 2 GiB disk / 1 core** or select more RAM if needed.
 The installer bootstraps an unprivileged Alpine CT, installs host services, optionally enrolls the node,
 and runs an HTTP smoke test. For write and real SMB/guest lifecycle tests, follow the deployment guide.
 The node API and WebApp use private HTTP with no built-in authentication; restrict direct network access
 and protect browser ingress with your reverse proxy. Cluster mode is experimental.
 
+## Using the WebApp
+
+- Create a share definition, assign nodes and provision SMB credentials. The worker registers eligible shares automatically.
+- Mount/unmount from live status; choose Always, Manual or Auto per assigned node. Select a guest by name/ID, choose allowed nodes and create an attachment; missing share assignments and credentials are handled by the setup flow.
+- Attach/detach and toggle startup separately. Auto/Always can mount the dependency before explicit attach; Manual requires a separate mount. Actual device changes require the guest to be stopped.
+- Remove an attachment, including any startup unit and device configuration; an already-detached definition can be removed without shutting down the guest. Delete a share after removing attachments, unmounting and disabling startup. No NAS files are deleted.
+- Existing standalone deployments from the WebApp development branch can use `bash deploy/update-attachment-placement.sh CTID` after updating their checkout. Do not clean or reinstall a working deployment just to change branches.
+
 ## Start developing here
 
 - [Architecture](docs/architecture.md) — canonical design and component boundaries.
-- [Node API design](docs/node-api-design.md) — on-demand status and security.
-- [Node API runtime and live validation](docs/node-api-runtime.md) — validated standalone API and deployment limits.
+- [Deployment and operations](deploy/README.md) — active private HTTP WebApp and node API.
+- [Node API runtime and live validation](docs/node-api-runtime.md) — historical read-only TLS pilot.
 - [Development status / handoff](docs/development-status.md) — implemented features, validation, branch inventory, milestones, next tasks.
 - [Commit history index](docs/commit-history.md) — historical commits and purposes.
 
@@ -76,5 +83,5 @@ For existing installations, update the same executable referenced by existing se
 - v2/systemd/, v2/test_*.py, v2/live-*.sh — units, isolated and administrator-reviewed live test scripts.
 - Earlier root-level shell scripts are retained for reference; do not mix their configuration assumptions or treat PVEUI_share_manager.sh as the new web application.
 
-See the [feature tracker](docs/development-status.md) for exact status and outstanding tests.
+See the [feature tracker and live validation record](docs/development-status.md) for exact status and outstanding tests.
 

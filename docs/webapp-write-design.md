@@ -1,5 +1,7 @@
 # WebApp writes — standalone first slice
 
+> **Release status (2026-12-22):** This document describes an earlier design or implementation slice. For the current private HTTP architecture, automatic registration, standalone WebApp writes, deletion and experimental cluster boundaries, see [architecture](architecture.md) and the [deployment guide](../deploy/README.md). Historical TLS and standalone-only restrictions below are not the current WebApp deployment contract.
+
 The read-only WebApp is separate from mutations. Browser access is controlled by the administrator's Traefik ingress; no in-app accounts, sessions or PKI. The approved private HTTP read path remains unchanged. A future explicitly enabled write path uses the same configured node/peer and a separate root socket broker; a source-IP check is not cryptographic authentication. Before enabling writes, restrict the WebApp ingress and node link to the administrator and trusted backend, enforce same-origin browser requests and explicit confirmation, and fail closed outside standalone mode. Initial design excluded SMB credentials on the HTTP link; the later explicitly approved provisioning extension below supersedes that restriction. Nodes are configured through the trusted backend allowlist, not arbitrary URLs from a browser.
 
 ## First implementation

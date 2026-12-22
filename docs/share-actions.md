@@ -1,5 +1,7 @@
 # Explicit node-local share actions
 
+> **Release status (2026-12-22):** This document describes an earlier design or implementation slice. For the current private HTTP architecture, automatic registration, standalone WebApp writes, deletion and experimental cluster boundaries, see [architecture](architecture.md) and the [deployment guide](../deploy/README.md). Historical TLS and standalone-only restrictions below are not the current WebApp deployment contract.
+
 The standalone worker accepts two new operations, share-register and
 share-mount. They are individual commands, not automatic reconciliation
 actions. Each targets a single assigned global share ID on the local node.

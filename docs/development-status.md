@@ -1,4 +1,41 @@
-# Development status and handoff — 2026-12-20
+# Development status and handoff
+
+## Current release — 2026-12-22
+
+**Scope:** standalone WebApp + node services, as exercised on a real single-node Proxmox installation. The release includes the experimental clustered path but is not a validated multi-node deployment. This record supersedes the earlier milestone tables and planned-work notes below; they are retained as history.
+
+| Feature | Evidence / status |
+|---|---|
+| Alpine LXC bootstrap and private HTTP enrollment | Live standalone installation completed after installer fixes and recovery. 64 MiB / 2 GiB CT used; not a sizing benchmark or proof of uninterrupted clean install at final revision. |
+| WebApp observed inventory, exact browser origins, writes and node enrollment | Live standalone; direct HTTP and reverse-proxy origin checks exercised. No built-in login or PKI. |
+| Desired catalog publication and queue/worker | Live standalone smoke passed, including native pmxcfs publication/read-back, revisioned definition and preview. |
+| Real SMB/guest lifecycle | Administrator-reported passing LXC and VM disposable lifecycle smoke: register, mount, startup policy, attachment register/attach/startup/detach/remove, unmount and local registration removal. Guest start and VM in-guest mounts were not exercised by those smoke scripts. |
+| WebApp credential prompt, live controls, guest selection and automatic registrations | Implemented and exercised in the standalone WebApp; credential replacement and cross-node replication are not independently certified. |
+| Attachment removal and share deletion | Administrator confirmed both workflows worked after fixes [7c8dbfc](https://github.com/Samuel-Ovadya/shares_manager/commit/7c8dbfc) and [8126466](https://github.com/Samuel-Ovadya/shares_manager/commit/8126466); detached metadata removal does not stop the guest. Runtime unknown remains distinct from configured state. |
+| Native cluster catalog/queue writes, node checklist, owner-change mount requests | Implemented behind explicit experimental cluster install/effect gates. Mocked membership/owner/quorum tests pass; real multi-node replication, migration, HA and failover remain untested. |
+
+### Final local regression checks
+
+At the tested code revision [8126466](https://github.com/Samuel-Ovadya/shares_manager/commit/8126466):
+
+- `python3 -m unittest discover -s v2 -p 'test_*.py'` — 267 passed.
+- `node --test webapp/*.test.mjs` — 21 passed.
+- `python3 deploy/test-install.py` — 7 passed.
+- Bash/JavaScript syntax checks and all 53 deployment manifest entries passed in the local release source workspace.
+
+These checks do not replace real Proxmox effects. The live reports above are operator evidence from the standalone development host, not a reproduced final clean-install run or cluster certification.
+
+### Next work
+
+- Use the [deployment guide](../deploy/README.md) for new installs and for explicit test commands. Existing validated installations should retain their catalog, queue, credentials and CT; no cleanup or reinstall is required to switch the checkout to main.
+- Repeat the live smoke on a genuinely clean standalone host at the final release revision when available; inspect reboot/startup behavior separately.
+- Validate quorum, native lock contention and replication, node enrollment/provisioning, guest ownership transitions, migration and HA on a disposable multi-node cluster before relying on those features. No guest-start or migration veto is authorized.
+- Continue development from main via feature branches; record new evidence separately from this historical validation.
+
+
+## Historical milestone baseline — 2026-12-20 to 2026-12-21
+
+The following tables and resume checklist describe the earlier baseline only, not outstanding work for the current standalone release.
 
 **Branch update (2026-12-21):** feature/status-transport contains read-only node API code commit [3548a3a3](https://github.com/Samuel-Ovadya/shares_manager/commit/3548a3a316cb99de44ebdb4469c8c345865e1969), standalone live pilot passed and merged by PR #10 (df94b3ae). Runnable [live-node-api.sh](../v2/live-node-api.sh) is delivered with this slice; first live run stopped at the earlier installed watcher checksum. Revised isolated pilot passed all checks on 2026-12-21, preserving installed manager; see [runtime notes](node-api-runtime.md). The following main milestone baseline remains historical.
 

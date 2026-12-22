@@ -1,5 +1,7 @@
 # Node micro API — approved pull-based architecture
 
+> **Release status (2026-12-22):** This document describes an earlier design or implementation slice. For the current private HTTP architecture, automatic registration, standalone WebApp writes, deletion and experimental cluster boundaries, see [architecture](architecture.md) and the [deployment guide](../deploy/README.md). Historical TLS and standalone-only restrictions below are not the current WebApp deployment contract.
+
 Status: design approved 2026-12-20; first read-only API implemented on feature/status-transport 2026-12-21, standalone loopback live validation passed 2026-12-21; merged by PR #10; production deployment pending. See [runtime and test notes](node-api-runtime.md). Main includes the validated API milestone after PR #10. Baseline: main at 1c2065678334e358f62b1e66be9104dd4e0be3ea (PR #9). This supersedes the previous suggestion of periodic polling as the target and any SSH transport proposal.
 
 ## Transport decision — private HTTP mode

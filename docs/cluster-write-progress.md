@@ -26,3 +26,8 @@ Cluster mode is not yet live validated. Validate native locking, replication, qu
 
 
 Selected-node creation and additions support a single revision-checked list; removal needs node-local decommission and an explicit native-lock transaction targeting the removed node. Shared attachment ownership and local registration/credential/mount absence are checked before publishing. A multi-removal UI edit applies removals one at a time and reports partial completion. No cluster-wide credential store or automatic teardown is introduced.
+
+
+## Standalone release status — 2026-12-22
+
+The standalone smoke and both disposable LXC/VM lifecycle runs passed on the operator's host, as did WebApp attachment and share deletion. See [development status](development-status.md). These results do not validate multi-node cluster operations. Selected-node deletion is supported only after decommissioning/deassigning all but the final assigned node, then verifying local decommission and no dependencies before native-lock deletion. All-eligible cluster share deletion is not enabled.
