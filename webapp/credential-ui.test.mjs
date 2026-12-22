@@ -8,10 +8,13 @@ import {runInNewContext} from 'node:vm';
 test('credential action opens, cancels, clears fields and sends exactly one node-targeted request',async()=>{
   const nodes=new Map(),messages=[];
   class Element{
-    constructor(){this.listeners=new Map();this.childNodes=[];this.value='';this.textContent='';this.open=false;}
+    constructor(){this.listeners=new Map();this.childNodes=[];this.value='';this.textContent='';this.open=false;this.attributes={};}
     addEventListener(name,fn){this.listeners.set(name,fn);}
     emit(name){return this.listeners.get(name)?.({preventDefault(){}});}
     append(child){this.childNodes.push(child);}
+    replaceChildren(){this.childNodes=[];}
+    get options(){return this.childNodes;}
+    setAttribute(k,v){this.attributes[k]=v;}
     focus(){}
     showModal(){this.open=true;}
     close(){this.open=false;this.emit('close');}
@@ -56,7 +59,24 @@ test('credential action opens, cancels, clears fields and sends exactly one node
   assert.equal(el('credential-password').value,'');
   assert.match(el('write-result').textContent,/Credentials provisioned/);
   s.credential_readiness='provisioned';
-  assert.ok(make().childNodes.some(x=>x.textContent==='Register'));
+  assert.ok(make().childNodes.some(x=>x.textContent.startsWith('Automatic registration pending')));
+  assert.ok(!make().childNodes.some(x=>x.textContent==='Register'));
+  s.registration='present';s.identity_matches=true;s.mount_state='matching';
+  const mountControl=()=>make().childNodes.find(x=>x.attributes['aria-label']?.startsWith('Mount'));
+  assert.equal(mountControl().attributes['aria-checked'],'true');
+  s.mount_state='absent'; // new node observation after external unmount
+  assert.equal(mountControl().attributes['aria-checked'],'false');
+  assert.equal(messages.length,1); // rendering never remounts
+  s.mount_state='unknown';
+  assert.equal(mountControl().disabled,true);
+  const a={id:'b'.repeat(32),owner_node:n.node,registration:'present',desired_revision:1,
+    configured:true,service_enabled:true,desired_attached:true,startup_enabled:true};
+  const attach=()=>context.attachmentActions(n,a,'standalone').childNodes.find(x=>x.attributes['aria-label']?.startsWith('Attach'));
+  assert.equal(attach().attributes['aria-checked'],'true');
+  a.configured=false; // external device detach, desired state unchanged
+  assert.equal(attach().attributes['aria-checked'],'false');
+  assert.equal(messages.length,1);
+  s.registration='absent';
   s.credential_readiness='unverified';
   assert.ok(!make().childNodes.some(x=>x.textContent==='Provision credentials'));
   s.credential_readiness='missing';

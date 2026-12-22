@@ -5,11 +5,16 @@
 #create-attachment{margin-top:12px}
 
 
-#credential-dialog{width:min(440px,calc(100% - 32px));background:var(--panel);color:#e3eaf3;border:1px solid var(--border);border-radius:12px;padding:24px}
-#credential-dialog::backdrop{background:rgba(5,10,17,.76)}
-#credential-form{display:grid;gap:14px}
-#credential-form h2,#credential-form p{margin:0}
+#credential-dialog,#share-edit-dialog{width:min(440px,calc(100% - 32px));background:var(--panel);color:#e3eaf3;border:1px solid var(--border);border-radius:12px;padding:24px}
+#credential-dialog::backdrop,#share-edit-dialog::backdrop{background:rgba(5,10,17,.76)}
+#credential-form,#share-edit-form{display:grid;gap:14px}
+#credential-form h2,#credential-form p,#share-edit-form h2,#share-edit-form p{margin:0}
 #credential-target{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
-#credential-form label{display:grid;gap:7px;color:var(--muted);font-size:13px}
-#credential-form input{width:100%;background:#10151d;color:#e3eaf3;border:1px solid var(--border);font:inherit;border-radius:6px;padding:10px}
-#credential-form .actions{justify-content:flex-end}
+#credential-form label,#share-edit-form label{display:grid;gap:7px;color:var(--muted);font-size:13px}
+#credential-form input,#share-edit-form input{width:100%;background:#10151d;color:#e3eaf3;border:1px solid var(--border);font:inherit;border-radius:6px;padding:10px}
+#credential-form .actions,#share-edit-form .actions{justify-content:flex-end}
+
+.live-switch[aria-checked="true"]{background:#173f36;color:#9be1c8;border-color:#4a9d8a}
+.live-switch[aria-checked="false"]{background:#293444;color:#bfcbd9}
+.share-actions select,.section-heading select{background:#10151d;color:#e3eaf3;border:1px solid var(--border);border-radius:6px;padding:5px;font:inherit;font-size:12px}
+.section-heading label{color:var(--muted);font-size:12px}

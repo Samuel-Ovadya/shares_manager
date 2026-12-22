@@ -6,6 +6,7 @@ The network-facing HTTP integration must explicitly enable this separate socket.
 All queue effects remain executed by the existing independent worker.
 """
 import json
+from contextlib import ExitStack
 import os
 import pwd
 import socket
@@ -22,6 +23,8 @@ import node_api_protocol as protocol
 from node_api_broker import authorized
 from queue_worker import production_store
 import startup_guard
+import share_apply
+import share_teardown
 import watcher
 
 MAX_REQUEST = 32768
@@ -34,7 +37,10 @@ COMMANDS = {
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
+    "edit-share": {"share_id", "expected_revision", "name", "server"},
     "provision-credentials": {"share_id", "expected_revision", "username", "password"},
+    "credential-status": {"share_id", "expected_revision"},
+    "update-credentials": {"share_id", "expected_revision", "username", "password", "update_token"},
     "set-policy": {"share_id", "expected_revision", "policy"},
     "assign-node": {"share_id", "expected_revision", "policy"},
     "prepare-action": {"share_id", "expected_revision", "action"},
@@ -66,7 +72,9 @@ def validate(message):
     if "policy" in message:
         need(isinstance(message["policy"], str) and message["policy"] in cm.POLICIES,
              "invalid-policy")
-    if cmd == "provision-credentials":
+    if cmd in ("provision-credentials","update-credentials"):
+        if cmd == "update-credentials":
+            need(cm.matches(q.SHA,message["update_token"]), "invalid-credential-token")
         for key in ("username", "password"):
             value = message[key]
             need(isinstance(value, str) and 0 < len(value) <= credential_guard.MAX_CREDENTIAL
@@ -123,12 +131,48 @@ def provision_credentials(message, node, *, clustered=False):
     data = credential_guard.validate_secret(
         ("username=" + message["username"] + "\npassword=" + message["password"] + "\n").encode("utf-8"))
     result = credential_guard.perform(
-        message["share_id"], "provision", data, clustered=clustered,
+        message["share_id"], "update" if message["command"] == "update-credentials" else "provision", data,
+        **({"expected":message["update_token"]} if message["command"] == "update-credentials" else {}), clustered=clustered,
         expected_node=node, expected_revision=message["expected_revision"])
     need(result["readiness"] == "provisioned" and type(result["changed"]) is bool,
          "credential-publication-unverified")
     return {"credential": {"readiness": "provisioned", "authentication_verified": False,
                            "changed": result["changed"]}}
+
+
+def credential_status(message, node, *, clustered=False):
+    result = credential_guard.perform(message["share_id"],"status",clustered=clustered,
+        expected_node=node,expected_revision=message["expected_revision"])
+    token = result["update_token"]
+    need(token is None or cm.matches(q.SHA,token),"invalid-credential-token")
+    need(result["readiness"] in ("missing","invalid","unverified","provisioned"),"invalid-credential-status")
+    return {"credential":{"readiness":result["readiness"],"update_token":token,
+                          "authentication_verified":False}}
+
+
+def edit_decommissioned_share(message, node):
+    """Standalone identity edit only after complete removal, no auto teardown."""
+    with ExitStack() as stack:
+        for path in credential_guard.LOCKS:
+            stack.enter_context(cm.local_writer_lock(path))
+        need(cm.check_standalone() == node,"deployment-changed")
+        records=cm.list_definitions(cm.DEFAULT_DIRECTORY)
+        record=current(records,message["share_id"],message["expected_revision"])
+        observed=watcher.observe()
+        row=share_apply.checked_row(record,node,watcher.observe,observed)
+        need(row["registration"]=="absent" and row["findings"]==["missing-registration"]
+             and observed["inventory_complete_for_absence"] is True,"share-not-decommissioned")
+        share_teardown.dependencies_clear(record,node,observed)
+        share_teardown.mount_safe(record,False)
+        share_teardown.verify_removed(record)
+        # Reuse canonical endpoint/name validation; retain assignment and ID.
+        candidate=create_record({**message,"policy":cm.effective_policy(record,node,{node})},node)
+        candidate=cm.validate_share({**record,"name":candidate["name"],"server":candidate["server"],
+              "mount_point":candidate["mount_point"],"revision":record["revision"]+1})
+        share_apply.empty_mount_path(candidate["mount_point"])
+        share_teardown.dependencies_clear(candidate,node,observed)
+        return {"share":public_record(cm.publish_definition(cm.DEFAULT_DIRECTORY,candidate,
+                   record["revision"],node,cm.check_standalone,edit_decommissioned=True))}
 
 
 def public_record(record):
@@ -144,8 +188,12 @@ def dispatch(message, *, check_node=cm.check_standalone,
     node = check_node()
     need(node == message["node"], "wrong-target-node")
     need(cmd != "assign-node", "cluster-assignment-only")
-    if cmd == "provision-credentials":
+    if cmd in ("provision-credentials","update-credentials"):
         return provision_credentials(message, node)
+    if cmd == "credential-status":
+        return credential_status(message,node)
+    if cmd == "edit-share":
+        return edit_decommissioned_share(message,node)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
     if cmd == "attachment-catalog":
@@ -223,8 +271,12 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
     cmd=validate(message)
     scope=read_scope()
     need(scope.mode=="clustered" and scope.node==message["node"],"cluster-target-unverified")
-    if cmd=="provision-credentials":
+    if cmd=="edit-share":
+        raise cm.ConfigError("cluster-identity-edit-requires-multi-node-decommission-verification")
+    if cmd in ("provision-credentials","update-credentials","credential-status"):
         need(effects,"cluster-runtime-writes-disabled")
+        if cmd=="credential-status":
+            return credential_status(message,scope.node,clustered=True)
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}

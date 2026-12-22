@@ -10,6 +10,7 @@ import cluster_catalog as cc
 import cluster_transaction as ct
 import config_manager as cm
 import attachment_apply
+import attachment_manager as am
 import attachment_startup
 import share_apply
 import startup_apply
@@ -107,6 +108,26 @@ def consume(node, worker, boot, transaction=ct.transact, observe=watcher.observe
     return {"processed":True,"abandoned":abandoned,"operation":finished["operation"]}
 
 
+def auto_register_cluster(node, transaction=ct.transact, observe=watcher.observe,
+                          catalog=lambda:cm.list_definitions(cm.DEFAULT_DIRECTORY),
+                          attachments=am.list_definitions, read_scope=cc.scope):
+    scope = read_scope()
+    cm.require(scope.mode == "clustered" and scope.node == node,"cluster-worker-unverified")
+    history = transaction({"command":"queue-list","node":node})
+    cm.require(not history["errors"] and read_scope() == scope,"cluster-scope-or-queue-unverified")
+    if not qw.possible_registration(node,catalog(),attachments(),history["operations"]):
+        return False
+    observed = observe()
+    history = transaction({"command":"queue-list","node":node})
+    cm.require(not history["errors"] and read_scope() == scope,"cluster-scope-or-queue-unverified")
+    req = qw.registration_request(observed,node,"clustered",catalog(),attachments(),history["operations"])
+    if req is not None:
+        cm.require(read_scope() == scope,"cluster-scope-changed")
+        transaction({"command":"queue-enqueue-effect","node":node,"request":req,"approval_digest":q.digest(req)})
+        return True
+    return False
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",choices=("once","run"))
@@ -118,6 +139,7 @@ def main():
         cm.require(scope.mode=="clustered","cluster-only")
         worker,boot=secrets.token_hex(16),qw.boot_id()
         with cm.local_writer_lock(qw.WORKER_LOCK):
+            next_discovery=0
             while True:
                 result=consume(scope.node,worker,boot,effects=args.effects)
                 if args.command=="once":
@@ -125,6 +147,12 @@ def main():
                     return 0
                 if result["processed"] or result["abandoned"]:
                     print("cluster queue state updated",flush=True)
+                if args.effects and not result["processed"] and time.monotonic() >= next_discovery:
+                    next_discovery=time.monotonic()+20
+                    try:
+                        auto_register_cluster(scope.node)
+                    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError):
+                        pass
                 time.sleep(2)
     except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,OverflowError,RecursionError):
         print('{"ok":false,"error":"cluster-preview-worker-unavailable"}')

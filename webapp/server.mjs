@@ -44,7 +44,7 @@ function projection(d) {
         roster_matches:bool(n.roster_matches),catalog_matches:bool(n.catalog_matches),
         observed_at:str(e?.observed_at),warning_count:num(e?.warning_count),
         complete_for_absence:bool(e?.inventory_complete_for_absence),shares:e?e.shares.map(r=>({
-          id:str(r.id,128),name:str(r.observed?.name??r.desired?.name,128),mount_point:str(r.observed?.mount_point??r.desired?.mount_point),
+          id:str(r.id,128),name:str(r.observed?.name??r.desired?.name,128),server:str(r.desired?.server??r.observed?.dsm_ip,253),mount_point:str(r.observed?.mount_point??r.desired?.mount_point),
           mount_state:str(r.observed?.mount_state,64),service_enabled:bool(r.observed?.service_enabled),
           nas_reachable:bool(r.observed?.nas_reachable),assignment:str(r.assignment,64),mount_policy:str(r.mount_policy,64),
           registration:str(r.registration,64),desired_revision:num(r.desired_revision),credential_readiness:str(r.credential_readiness,64),identity_matches:bool(r.identity_matches),findings:findings(r.findings)

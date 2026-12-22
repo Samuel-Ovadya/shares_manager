@@ -1,6 +1,6 @@
 # Cluster write architecture and validation
 
-The WebApp uses direct private HTTP to each enrolled node; authentication and TLS at the browser ingress are the operator's Traefik responsibility. Node API access is restricted to the WebApp's configured source IPv4. Watchers observe live CLI evidence, on demand; they do not repair drift.
+The WebApp uses direct private HTTP to each enrolled node; authentication and TLS at the browser ingress are the operator's Traefik responsibility. Node API access is restricted to the WebApp's configured source IPv4. Watchers observe live CLI evidence on demand and discover new eligible registrations through the idle worker; they do not repair mount/device drift.
 
 ## Native transaction boundary
 

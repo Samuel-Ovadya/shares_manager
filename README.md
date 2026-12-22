@@ -2,7 +2,7 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with explicit write actions. Prior standalone live tests passed for individual components; fresh full-system and multi-node validation remain outstanding.
+**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with live observed-state controls, guarded automatic registration and explicit mount/attachment actions. Prior standalone live tests passed for individual components; fresh full-system and multi-node validation remain outstanding.
 
 **Architecture:** one unprivileged WebApp LXC, demand-driven private HTTP node API, durable queue, shared pmxcfs intent and bounded results. Network access is restricted by the operator and the reverse proxy handles authentication. No SSH, continuous observation, database, automatic repair or guest-start veto. HA and actual multi-node effects are not live-validated.
 

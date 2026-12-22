@@ -132,6 +132,72 @@ class BrokerTest(unittest.TestCase):
                 guard.bind(self.record,NODE,"provision",b"username=other\npassword=other\n",base)
             self.assertEqual(cred.read_bytes(),data)
 
+    def test_rotation_token_and_redaction(self):
+        msg={**self.credential_message(),"command":"update-credentials","update_token":"b"*64}
+        with patch.object(w.credential_guard,"perform",return_value={"readiness":"provisioned","changed":True}) as guard:
+            out=self.call(msg)
+            guard.assert_called_once_with(SID,"update",b"username=test-user\npassword=test-secret=123\n",
+                expected="b"*64,clustered=False,expected_node=NODE,expected_revision=1)
+            self.assertNotIn("test-secret",json.dumps(out))
+        with self.assertRaises(cm.ConfigError):
+            self.call({**msg,"update_token":"wrong"})
+        self.store.enqueue.assert_not_called()
+        with patch.object(w.credential_guard,"perform",return_value={"readiness":"provisioned","update_token":"c"*64,
+                "password":"ignored"}) as guard:
+            result=self.call(dict(command="credential-status",node=NODE,share_id=SID,expected_revision=1))
+            self.assertEqual(result["credential"]["update_token"],"c"*64)
+            self.assertNotIn("password",result["credential"])
+
+    def test_actual_rotation_rejects_stale_token(self):
+        guard=w.credential_guard
+        with tempfile.TemporaryDirectory() as temp:
+            base=Path(temp)/"local"
+            old=b"username=test-user\npassword=old\n"
+            new=b"username=test-user\npassword=new\n"
+            guard.bind(self.record,NODE,"provision",old,base)
+            token=guard.update_token(self.record,NODE,base)
+            guard.update(self.record,NODE,new,token,base)
+            with self.assertRaises(cm.ConfigError):
+                guard.update(self.record,NODE,old,token,base)
+            cred,manifest=guard.paths(self.record,base)
+            self.assertEqual(cred.read_bytes(),new)
+            self.assertNotIn(new,manifest.read_bytes())
+            self.assertEqual(cred.stat().st_mode & 0o777,0o600)
+
+    def test_identity_edit_refused_on_cluster(self):
+        message=dict(command="edit-share",node=NODE,share_id=SID,expected_revision=1,name="new",server="nas.invalid")
+        with self.assertRaises(cm.ConfigError):
+            w.cluster_metadata(message,read_scope=lambda:Mock(mode="clustered",node=NODE),effects=True)
+
+    def test_identity_edit_decommission_guard(self):
+        message=dict(command="edit-share",node=NODE,share_id=SID,expected_revision=1,name="new",server="nas.invalid")
+        obs={"inventory_complete_for_absence":True}
+        with patch.object(cm,"check_standalone",return_value=NODE), \
+             patch.object(cm,"local_writer_lock",side_effect=lambda _:contextlib.nullcontext()), \
+             patch.object(cm,"list_definitions",return_value=[self.record]), \
+             patch.object(w.watcher,"observe",return_value=obs), \
+             patch.object(w.share_apply,"checked_row",return_value={"registration":"present"}) as row, \
+             patch.object(w.share_teardown,"dependencies_clear") as deps, \
+             patch.object(w.share_teardown,"mount_safe"), \
+             patch.object(w.share_teardown,"verify_removed") as removed, \
+             patch.object(w.share_apply,"empty_mount_path"), \
+             patch.object(cm,"publish_definition",side_effect=lambda directory,candidate,*args,**kw:candidate) as pub:
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            pub.assert_not_called()
+            row.return_value={"registration":"absent","findings":["missing-registration"]}
+            removed.side_effect=cm.ConfigError("credential-remains")
+            with self.assertRaises(cm.ConfigError):
+                self.call(message)
+            pub.assert_not_called()
+            removed.side_effect=None
+            out=self.call(message)
+            self.assertEqual(out["share"]["name"],"new")
+            self.assertEqual(out["share"]["id"],SID)
+            self.assertEqual(out["share"]["revision"],2)
+            self.assertTrue(pub.call_args.kwargs["edit_decommissioned"])
+            self.assertGreaterEqual(deps.call_count,2)
+
     def test_credential_failure_response_never_echoes_secret(self):
         left,right=socket.socketpair()
         with left,right:

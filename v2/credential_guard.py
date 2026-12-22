@@ -232,6 +232,8 @@ def perform(sid, mode, data=None, expected=None, *, clustered=False,
     need(expected_node is None or expected_node == node, "wrong-target-node")
     if mode == "status":
         record = assigned_record(sid, node)
+        need(expected_revision is None or record["revision"] == expected_revision,
+             "desired-configuration-changed")
         return {"readiness": readiness(record, node),
                 "update_token": update_token(record, node), "authentication_verified": False}
     with ExitStack() as stack:

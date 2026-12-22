@@ -162,7 +162,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             dependencies=mount_dependencies, dependency_check=teardown.dependencies_clear,
             mount_safety=teardown.mount_safe, unmount=teardown.unmount,
             remove_preflight=teardown.removal_preflight, remove=teardown.remove,
-            removed_check=teardown.verify_removed, *, mode="standalone", check_node=None):
+            removed_check=teardown.verify_removed, set_startup=startup_apply.set_policy, *, mode="standalone", check_node=None):
     attempted = False
     check_node = cm.check_standalone if check_node is None else check_node
     try:
@@ -241,6 +241,17 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
                          and after["observed"]["service_active"] == "inactive"
                          and readiness(record, node) == "provisioned", "registration-postcondition")
                     unit_check(after, record, cli)
+                    # Initial explicit Always policy enables the boot unit, but
+                    # never starts it or mounts the NAS as part of registration.
+                    if after["mount_policy"] == "always":
+                        check_request()
+                        set_startup(units.unit_name(sid),"enabled")
+                        final = checked_row(record,node,observe,mode=mode)
+                        need(final["registration"] == "present"
+                             and final["observed"]["mount_state"] == "absent"
+                             and final["observed"]["service_enabled"] is True
+                             and final["observed"]["service_active"] == "inactive","registration-startup-postcondition")
+                        unit_check(final,record,cli)
                     return "succeeded", "share-registered", {**result, "changed": True}
                 need(row["registration"] == "present" and row["observed"]["mount_state"] == "absent",
                      "mount-precondition")

@@ -16,6 +16,8 @@ import watcher
 import startup_apply
 import share_apply
 import attachment_apply
+import attachment_manager as am
+import credential_guard
 
 WORKER_LOCK = cm.LOCK_DIRECTORY / "operations-worker.lock"
 LOCK_WAIT_SECONDS = 3
@@ -221,6 +223,81 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
         return {"processed": True, "abandoned": abandoned, "operation": finished}
 
 
+def registration_attempted(history, action, resource):
+    """Don't replay failed, uncertain or manually removed registrations.
+    A completed explicit share removal clears the earlier registration intent;
+    a fresh, independently provisioned credential is still required.
+    """
+    key = "share_id" if action == "share-register" else "attachment_id"
+    last = None
+    for row in history:
+        req = row.get("request", row)
+        scope = req["scope"]
+        if scope.get(key) != resource or req["operation_type"] not in (action, "share-remove"):
+            continue
+        rank = (req["requested_at"], req["operation_id"])
+        if last is None or rank > last[0]:
+            last = (rank, req["operation_type"], row["state"]["status"])
+    return last is not None and not (last[1] == "share-remove" and last[2] == "succeeded")
+
+
+def registration_request(observation, node, mode, records, attachments, history):
+    """Reuse existing CAS request preparation and explicit local-root queue."""
+    if observation.get("catalog_fingerprint") != watcher.fingerprint(records):
+        return None
+    if observation.get("attachment_catalog", {}).get("fingerprint") != am.fingerprint(attachments):
+        return None
+    shares = {r["id"]:r for r in records}
+    items = {r["id"]:r for r in attachments}
+    for action, resource, rev in watcher.registration_candidates(observation, node, mode):
+        if registration_attempted(history, action, resource):
+            continue
+        record = (shares if action == "share-register" else items).get(resource)
+        if record is None or record["revision"] != rev:
+            continue
+        return (q.prepare_action(records,node,action,resource) if action == "share-register"
+                else q.prepare_attachment(records,attachments,node,action,resource))
+    return None
+
+
+def possible_registration(node, records, attachments, history, *, readiness=credential_guard.readiness,
+                          owners=am.guest_owners, exists=os.path.lexists):
+    # Cheap catalog/local file metadata preflight; don't run CLI observation
+    # scans when there is no new registration intent on this node.
+    assigned={r["id"]:r for r in records if cm.effective_policy(r,node,{node}) is not None}
+    if any(not registration_attempted(history,"share-register",sid)
+           and not exists(watcher.LOCAL_RECORDS/(sid+".conf"))
+           and readiness(record,node)=="provisioned" for sid,record in assigned.items()):
+        return True
+    pending=[item for item in attachments if item["share_id"] in assigned
+             and not registration_attempted(history,"attachment-register",item["id"])
+             and not exists(attachment_apply.LEGACY/(item["id"]+".conf"))]
+    if not pending:
+        return False
+    roster=owners()
+    return any(am.owner(item,roster)==node for item in pending)
+
+
+def auto_register_standalone(open_store=production_store, observe=watcher.observe):
+    with open_store() as store:
+        listing=store.list()
+        q.need(not listing["errors"],"queue-incomplete-review-required")
+        node,records,attachments=store.node,store.catalog(),store.attachments()
+    if not possible_registration(node,records,attachments,listing["operations"]):
+        return False
+    # Heavy live evidence outside the queue lock. No NAS or VM-agent probes.
+    observed = observe()
+    with open_store() as store:
+        listing = store.list()
+        q.need(not listing["errors"], "queue-incomplete-review-required")
+        req = registration_request(observed,store.node,"standalone",
+                                   store.catalog(),store.attachments(),listing["operations"])
+        if req is not None:
+            store.enqueue(req,q.digest(req))
+            return True
+    return False
+
+
 def boot_id():
     value = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
     q.need(cm.matches(cm.ID, value), "invalid-boot-id")
@@ -243,6 +320,7 @@ def main():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         with cm.local_writer_lock(WORKER_LOCK):
+            next_discovery = 0
             while True:
                 result = consume_once(production_store, worker_id, boot, probe_vms=args.probe_vms)
                 if args.command == "once":
@@ -251,6 +329,13 @@ def main():
                 if result["processed"] or result["abandoned"]:
                     # Avoid raw observations in journal.
                     print("pveshare-queue: operation state updated", file=sys.stderr, flush=True)
+                if not result["processed"] and time.monotonic() >= next_discovery:
+                    next_discovery = time.monotonic() + 20
+                    try:
+                        auto_register_standalone()
+                    except (cm.ConfigError, OSError, ValueError, KeyError, TypeError):
+                        # Defer on contention or unverifiable evidence; no replay.
+                        pass
                 time.sleep(2)
     except (cm.ConfigError, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         # A crash/failure after claim leaves running until a later worker

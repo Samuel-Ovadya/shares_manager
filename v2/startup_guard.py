@@ -86,9 +86,11 @@ def share_state(observation, sid, node, *, mode="standalone"):
     row = rows[0]
     need(row["assignment"] == "assigned" and row["registration"] == "present"
          and row["identity_matches"] is True, "share-not-verified")
-    need(set(row["findings"]) <= {"startup-policy-drift"}, "other-share-findings")
+    need(set(row["findings"]) <= {"startup-policy-drift","mount-drift"}, "other-share-findings")
     actual = row["observed"]
-    need(actual["mount_state"] == "matching" and actual["mounted"] is True,
+    need((actual["mount_state"] == "matching" and actual["mounted"] is True)
+         or (actual["mount_state"] == "absent" and actual["mounted"] is False
+             and actual["service_active"] == "inactive"),
          "mount-not-verified")
     need(row["mount_policy"] in cm.POLICIES and
          type(actual["service_enabled"]) is bool, "unknown-startup-policy")

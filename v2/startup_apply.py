@@ -37,7 +37,8 @@ def validate_snapshot(snapshot, node, sid):
          and type(s["desired_revision"]) is int and 1 <= s["desired_revision"] <= 2**53-1
          and cm.matches(cm.NAME, s["name"]) and cm.valid_server(s["server"])
          and cm.valid_path(s["mount_point"]) and s["mount_point"].startswith("/mnt/nas/")
-         and isinstance(s["mount_policy"], str) and s["mount_policy"] in cm.POLICIES and s["mount_state"] == "matching"
+         and isinstance(s["mount_policy"], str) and s["mount_policy"] in cm.POLICIES and (s["mount_state"] == "matching" or
+              (s["mount_state"] == "absent" and s["service_active"] == "inactive"))
          and s["service_active"] in ("active", "inactive")
          and s["current_startup"] in ("enabled", "disabled")
          and s["desired_startup"] == ("enabled" if s["mount_policy"] == "always" else "disabled"),

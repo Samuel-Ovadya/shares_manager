@@ -298,7 +298,7 @@ def local_writer_lock(path):
             os.close(fd)
 
 
-def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None):
+def proposed_catalog(records, candidate, expected_revision, node, *, eligible_nodes=None, edit_decommissioned=False):
     """Validate one CAS publication with no runtime side effects."""
     validate_collection(records)
     validate_share(candidate)
@@ -323,7 +323,8 @@ def proposed_catalog(records, candidate, expected_revision, node, *, eligible_no
             (old is not None and old["revision"] == expected_revision),
             "Revision conflict; reload configuration")
     if old is not None:
-        immutable = ("id", "protocol", "server", "name", "mount_point", "credential_ref")
+        immutable = ("id", "protocol", "credential_ref") if edit_decommissioned else ("id", "protocol", "server", "name", "mount_point", "credential_ref")
+        require(not edit_decommissioned or eligible_nodes is None, "Identity edit requires standalone verified absence")
         require(all(old[key] == candidate[key] for key in immutable),
                 "Identity, location and credential reference changes require a dedicated workflow")
         require(not (old["distribution"] == "all-eligible-nodes" and
@@ -334,7 +335,7 @@ def proposed_catalog(records, candidate, expected_revision, node, *, eligible_no
     return validate_collection([item for item in records if item["id"] != candidate["id"]] + [candidate])
 
 
-def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None):
+def publish_definition(directory, candidate, expected_revision, node, recheck, *, eligible_nodes=None, edit_decommissioned=False):
     """Publish under the caller's exclusive writer lock; roster is verified externally."""
     temp = None
     try:
@@ -344,7 +345,7 @@ def publish_definition(directory, candidate, expected_revision, node, recheck, *
             require(parent.is_dir() and not parent.is_symlink(), "Unsafe configuration parent")
         exists = os.path.lexists(directory)
         records = list_definitions(directory) if exists else []
-        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes)
+        proposed_catalog(records, candidate, expected_revision, node, eligible_nodes=eligible_nodes, edit_decommissioned=edit_decommissioned)
         require(recheck() == node, "Deployment changed; refusing write")
         if not exists:
             parent.mkdir(exist_ok=True)
