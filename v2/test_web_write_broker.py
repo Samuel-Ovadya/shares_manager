@@ -94,6 +94,49 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(len(store.list()["operations"]),1)
             self.assertEqual(self.call(dict(command="get-operation",node=NODE,operation_id=first["request"]["operation_id"]))["operation"],store.read(first["request"]["operation_id"]))
 
+    def test_attachment_definition_policy_and_queue(self):
+        aid = "b"*32
+        records = []
+        def save(record, revision):
+            self.assertEqual(revision, records[0]["revision"] if records else 0)
+            records[:] = [record]
+            return record
+        self.store.attachments.side_effect = lambda: records
+        kwargs = dict(attachments=lambda: records, publish_attachment=save, owners=lambda: {"111":(NODE,"lxc")})
+        create = dict(command="create-attachment",node=NODE,attachment_id=aid,share_id=SID,
+                      guest_type="lxc",vmid="111",subdir="",guest_path="/mnt/media")
+        a = self.call(create, **kwargs)["attachment"]
+        self.assertFalse(a["desired_attached"])
+        self.assertFalse(a["startup_enabled"])
+        self.store.enqueue.assert_not_called()
+        self.assertEqual(self.call(dict(command="attachment-catalog",node=NODE),**kwargs)["guests"],
+                         [{"vmid":"111","type":"lxc"}])
+        change = dict(command="set-attachment-policy",node=NODE,attachment_id=aid,
+                      expected_revision=1,desired_attached=True,startup_enabled=False)
+        self.assertEqual(self.call(change,**kwargs)["attachment"]["revision"],2)
+        with self.assertRaises(cm.ConfigError):
+            self.call(change,**kwargs)
+        prep = dict(command="prepare-attachment-action",node=NODE,attachment_id=aid,
+                    expected_revision=2,action="attachment-attach")
+        result = self.call(prep,**kwargs)
+        self.assertEqual(result["request"]["scope"]["attachment_id"],aid)
+        self.store.enqueue.assert_not_called()
+        message = dict(command="enqueue",node=NODE,request=result["request"],approval_digest=result["approval_digest"])
+        with self.assertRaises(cm.ConfigError):
+            self.call(message,**{**kwargs,"owners":lambda:{"111":("other","lxc")}})
+        self.assertEqual(self.call(message,**kwargs)["operation"]["state"]["status"],"queued")
+
+    def test_attachment_creation_rejects_remote_guest_and_invalid_paths(self):
+        base=dict(command="create-attachment",node=NODE,attachment_id="b"*32,share_id=SID,
+                  guest_type="lxc",vmid="111",subdir="",guest_path="/mnt/media")
+        publish=Mock()
+        for patch,owner in [({},("other","lxc")),({},(NODE,"vm")),
+                            ({"subdir":"../escape"},(NODE,"lxc")),({"guest_path":"relative"},(NODE,"lxc")),
+                            ({"password":"forbidden"},(NODE,"lxc"))]:
+            with self.assertRaises(cm.ConfigError):
+                self.call({**base,**patch},publish_attachment=publish,owners=lambda:{"111":owner})
+        publish.assert_not_called()
+
     def test_socket_peer_and_duplicate_json(self):
         for raw,uid,expected in [(b'{"command":"catalog","command":"create-share"}',os.getuid(),False),
                                  (b'{"command":"catalog"}',os.getuid()+1,None),
