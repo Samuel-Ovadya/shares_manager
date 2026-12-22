@@ -137,7 +137,7 @@ async function writeFlow(fn){
   if(writeBusy)return;writeBusy=true;
   document.querySelectorAll('#create-share button,#create-attachment button,.share-actions button,.share-actions select').forEach(b=>b.disabled=true);
   try{await fn();}catch(e){set('write-result',e.message+' — refresh and inspect before retrying.');}
-  finally{writeBusy=false;if(!document.hidden){refresh(false);if(guestInventory!==null)loadGuests();}}
+  finally{writeBusy=false;if(!document.hidden){refresh(false);if(guestInventory!==null)await loadGuests();}}
 }
 function showCredentialDialog(n,s,update=false,nodes=null){
   if(writeBusy||el('credential-dialog').open)return;
@@ -375,9 +375,52 @@ function guestLabel(vmid){
 function shareCovers(share,nodes){
   return !!share&&[...nodes].every(n=>share.distribution==='all-eligible-nodes'||Object.hasOwn(share.nodes??{},n));
 }
+// Attachment placement uses two existing revision-checked publications.
+// Assignment comes first; if the attachment fails, retain the added assignments
+// (never tear down a possibly shared resource as an automatic rollback).
+async function ensureAttachmentShare(node,shareId,selected){
+  const result=await operation({command:'catalog',node});
+  let share=result.shares.find(s=>s.id===shareId);
+  if(!share)throw Error('Share definition no longer exists');
+  if(shareCovers(share,selected))return {share,added:[]};
+  if(share.distribution!=='selected-nodes')throw Error('Unsupported share distribution');
+  const added=[...selected].filter(n=>!Object.hasOwn(share.nodes,n));
+  const merged=[...new Set([...Object.keys(share.nodes),...selected])];
+  const r=await operation({command:'set-share-nodes',node,share_id:share.id,expected_revision:share.revision,nodes:merged});
+  share=r.share;
+  if(!shareCovers(share,selected))throw Error('Share assignment outcome unverified');
+  return {share,added};
+}
+async function attachmentCredentials(data,share,selected){
+  const available=new Set(provisionableNodes(data,selected));
+  const missing=[],review=[],unavailable=[];
+  for(const node of selected){
+    if(!available.has(node)){unavailable.push(node);continue;}
+    try{
+      const r=await operation({command:'credential-status',node,share_id:share.id,expected_revision:share.revision});
+      // Never automatically rotate or adopt a credential that already exists.
+      if(r.credential?.readiness==='missing')missing.push(node);
+      else if(r.credential?.readiness!=='provisioned')review.push(node);
+    }catch{review.push(node);}
+  }
+  return {share,missing,review,unavailable};
+}
+function reportAttachmentCredentials(result,message){
+  const {missing,review,unavailable}=result;
+  set('write-result',message+
+    (missing.length?' Credentials required on '+missing.join(', ')+'.':'')+
+    (review.length?' Credential status requires review on '+review.join(', ')+'.':'')+
+    (unavailable.length?' Unavailable/disabled nodes: '+unavailable.join(', ')+'. Provision when reachable.':'')+
+    (!missing.length&&!review.length&&!unavailable.length?' Credentials already provisioned.':'')+
+    ' Registration is automatic.');
+}
+function promptAttachmentCredentials(result){
+  if(result?.missing.length)showCredentialDialog({node:result.missing[0]},
+    {id:result.share.id,name:result.share.name,desired_revision:result.share.revision},false,result.missing);
+}
 async function loadGuests(){
   const route=routeNode(last,new Set());
-  if(guestLoading)return;
+  if(guestLoading||el('credential-dialog').open)return;
   if(!route){guestLoadError='No verified node available. Refresh the dashboard and retry.';refreshAttachmentOptions(last);return;}
   if(writeBusy){guestLoadError='Another operation is running. Retry after it completes.';refreshAttachmentOptions(last);return;}
   guestLoading=true;guestLoadError=null;el('refresh-guests').disabled=true;
@@ -413,10 +456,10 @@ function refreshAttachmentOptions(data){
   const selected=attachSelected??new Set();
   const sync=()=>{
     const owner=members.find(n=>n.node===guest?.node&&n.current);
-    const shares=guest?guestShares.filter(s=>shareCovers(s,selected)):[];
+    const shares=guest?guestShares:[];
     options(el('attach-share'),shares.map(s=>[s.id,s.name??s.id]));
     el('attach-submit').disabled=writeBusy||guestLoading||!!guestLoadError||!owner||!validSelection(data,selected)||!shares.length;
-    set('attach-note',guestLoading?'Loading guest inventory…':guestLoadError??(guestInventory?.length===0?'No guests found on verified nodes.':!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Assign a share to every selected node first.':'Share must be provisioned on each allowed node.'));
+    set('attach-note',guestLoading?'Loading guest inventory…':guestLoadError??(guestInventory?.length===0?'No guests found on verified nodes.':!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Create a share definition first.':'Missing share assignments are added automatically. You will be prompted once for missing SMB credentials.'));
   };
   nodeChecklist(el('attach-nodes'),guest?members:[],selected,sync,new Set(guest?[guest.node]:[]));
   sync();
@@ -429,21 +472,30 @@ async function showAttachmentEdit(n,a){
   const share=result.shares.find(s=>s.id===a.share_id);
   const selected=new Set(a.allowed_nodes??[n.node]);selected.add(n.node);
   const sync=()=>{
-    el('attachment-edit-save').disabled=!validSelection(last,selected)||!shareCovers(share,selected);
-    set('attachment-edit-note',shareCovers(share,selected)?'Current owner is required. Other allowed nodes need local SMB credentials.':'Assign the share to every selected node before saving.');
+    el('attachment-edit-save').disabled=!validSelection(last,selected)||!share||!memberNodes(last).some(m=>m.node===n.node&&m.current);
+    set('attachment-edit-note','Current owner is required. Missing share assignments are added automatically; missing credentials are requested once.');
   };
-  attachmentEditTarget={target,selected};
+  attachmentEditTarget={target,selected,shareId:a.share_id};
   set('attachment-edit-target',guestLabel(a.vmid)+' · '+n.node);
   nodeChecklist(el('attachment-edit-nodes'),memberNodes(last),selected,sync,new Set([n.node]));
   sync();el('attachment-edit-dialog').showModal();
 }
 el('attachment-edit-cancel').addEventListener('click',()=>el('attachment-edit-dialog').close());
-el('attachment-edit-form').addEventListener('submit',e=>{e.preventDefault();const edit=attachmentEditTarget;
-  if(!edit||el('attachment-edit-save').disabled)return;
-  return writeFlow(async()=>{
-    await operation({...edit.target,command:'set-attachment-nodes',nodes:[...edit.selected]});
-    el('attachment-edit-dialog').close();set('write-result','Allowed attachment nodes updated.');
+el('attachment-edit-form').addEventListener('submit',async e=>{e.preventDefault();const edit=attachmentEditTarget;
+  if(!edit||el('attachment-edit-save').disabled||writeBusy||guestLoading)return;
+  const data=last,selected=new Set(edit.selected);
+  if(!window.confirm('Save allowed nodes? Missing share assignments will be added; existing assignments will be retained.'))return;
+  let credentials=null;
+  await writeFlow(async()=>{
+    const {share,added}=await ensureAttachmentShare(edit.target.node,edit.shareId,selected);
+    try{
+      await operation({...edit.target,command:'set-attachment-nodes',nodes:[...selected]});
+    }catch(e){throw Error((added.length?'Share assignments added ('+added.join(', ')+'); attachment update not confirmed: ':'Attachment update not confirmed: ')+e.message);}
+    el('attachment-edit-dialog').close();
+    credentials=await attachmentCredentials(data,share,selected);
+    reportAttachmentCredentials(credentials,'Allowed attachment nodes updated.');
   });
+  promptAttachmentCredentials(credentials);
 });
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
@@ -491,22 +543,31 @@ function attachmentActions(n,a,mode){
   }
   return wrap;
 }
-el('create-attachment').addEventListener('submit',e=>{e.preventDefault();writeFlow(async()=>{
-  const vmid=el('attach-vmid').value,share_id=el('attach-share').value;
-  const selected=new Set(attachSelected??[]),data=last;
-  const route=routeNode(data,selected);
-  if(!route||!selected.size)throw Error('Select a current guest node');
-  const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
-  const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
-  if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
-  if(!shareCovers(guestShares.find(s=>s.id===share_id),selected))throw Error('Share not assigned to every allowed node');
-  if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Registration is automatic; the guest device is not attached until requested.'))return;
-  const attachment_id=[...crypto.getRandomValues(new Uint8Array(16))].map(v=>v.toString(16).padStart(2,'0')).join('');
-  const r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
-    vmid,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
-  set('write-result','Attachment definition created: '+r.attachment.id+' · guest '+vmid+' on '+guest.node);
-  el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
-});});
+el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
+  if(writeBusy||guestLoading||el('attach-submit').disabled)return;
+  let credentials=null;
+  await writeFlow(async()=>{
+    const vmid=el('attach-vmid').value,share_id=el('attach-share').value;
+    const selected=new Set(attachSelected??[]),data=last;
+    const route=routeNode(data,selected);
+    if(!route||!validSelection(data,selected))throw Error('Select a current guest node');
+    const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
+    const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
+    if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
+    if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Missing share assignments will be added automatically. The guest device is not attached until requested.'))return;
+    const attachment_id=[...crypto.getRandomValues(new Uint8Array(16))].map(v=>v.toString(16).padStart(2,'0')).join('');
+    const {share,added}=await ensureAttachmentShare(guest.node,share_id,selected);
+    let r;
+    try{
+      r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
+        vmid,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
+    }catch(e){throw Error((added.length?'Share assignments added ('+added.join(', ')+'); attachment creation not confirmed: ':'Attachment creation not confirmed: ')+e.message);}
+    el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
+    credentials=await attachmentCredentials(data,share,selected);
+    reportAttachmentCredentials(credentials,'Attachment definition created: '+r.attachment.id+' · guest '+vmid+' on '+guest.node+'.');
+  });
+  promptAttachmentCredentials(credentials);
+});
 el('create-share').addEventListener('submit',async e=>{
   e.preventDefault();
   if(writeBusy||!createSelected||!validSelection(last,createSelected))return;
