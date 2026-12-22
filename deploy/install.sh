@@ -61,6 +61,7 @@ ln -s /opt/pveshare-api/pve_share_manager.sh /usr/local/sbin/pveshare
 for src in v2/*.py; do
   [[ ${src##*/} == test_* ]] || install -m 0644 "$src" /opt/pveshare-api/
 done
+install -m 0644 v2/cluster_lock.pl /opt/pveshare-api/cluster_lock.pl
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pveshare-api
 printf 'PVESHARE_API_BIND=%s\nPVESHARE_API_NODE=%s\nPVESHARE_API_PORT=9080\nPVESHARE_API_CLIENT=%s\n' "$host" "$node" "$client" > /etc/pveshare-api/api.conf
 for unit in "${units[@]}"; do
