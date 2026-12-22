@@ -10,25 +10,27 @@ usage() {
 Usage (as root on the chosen Proxmox node):
   bash install-webapp-lxc.sh           # interactive new CT creation + live checks
   bash install-webapp-lxc.sh --verify CTID  # read-only checks, running managed CT
+  bash install-webapp-lxc.sh --resume CTID RAM # retry interrupted package bootstrap
 Creates an unprivileged Alpine CT: 1 core, 64 MiB RAM and 2 GiB disk by default.
 Optional RAM: 128/256/512 MiB; disk: 4 GiB. Package bootstrap uses at least 256 MiB.
 Select storage, template and network explicitly; no app listener or HA yet.
 HELP
 }
 [[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
-[[ $# == 0 || ( $# == 2 && $1 == --verify ) ]] || { usage; exit 2; }
+[[ $# == 0 || ( $# == 2 && $1 == --verify ) || ( $# == 3 && $1 == --resume ) ]] || { usage; exit 2; }
 [[ $EUID == 0 ]] || die "Run locally as root on Proxmox."
-for cmd in pct pvesm pvesh pveam python3 ip; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
+for cmd in pct pvesm pvesh pveam python3 ip timeout; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
 [[ -r /etc/pve/.vmlist ]] || die "Proxmox guest inventory unavailable."
 valid_id() { [[ $1 =~ ^[1-9][0-9]{2,8}$ ]] && (( 10#$1 <= 999999999 )); }
 valid_name() { [[ $1 =~ ^[[:alnum:]][[:alnum:]_.-]{0,63}$ ]]; }
-verify() {
+verify_config() {
     local id=$1 conf
     valid_id "$id" || die "Invalid CTID"
     conf=$(pct config "$id")
     grep -qx "tags: $tag" <<<"$conf" || die "CT is not an installer-tagged container."
     grep -qx 'unprivileged: 1' <<<"$conf" || die "CT must be unprivileged."
     grep -qx 'ostype: alpine' <<<"$conf" || die "CT must be Alpine."
+    grep -qx 'hostname: pveshare-web' <<<"$conf" || die "Unexpected hostname."
     grep -qx 'cores: 1' <<<"$conf" && grep -Eq '^memory: (64|128|256|512)$' <<<"$conf" &&
         grep -qx 'swap: 0' <<<"$conf" || die "Unexpected resource configuration."
     grep -Eq '^rootfs: .*,size=(2|4)G(,|$)' <<<"$conf" || die "Unexpected rootfs size."
@@ -38,6 +40,10 @@ verify() {
     if grep -Eq '^onboot: 1$' <<<"$conf"; then die "Unexpected boot activation."; fi
     [[ $(pct status "$id") == 'status: running' ]] || die "CT must already be running."
     pass "Unprivileged Alpine CT, expected resources, no host bind mounts or extra features"
+}
+verify() {
+    local id=$1
+    verify_config "$id"
     pct exec "$id" -- /bin/sh -ec '
         awk "\$1 == 0 && \$2 != 0 {ok=1} END {exit !ok}" /proc/self/uid_map
         test -f /opt/pveshare-web/.bootstrap-v1
@@ -58,6 +64,94 @@ verify() {
     '
     pass "Signed distro runtime, CA bundle, non-root app identity and restricted directories; no SSH server package"
 }
+
+snapshot() {
+    python3 - "$id" <<'PY'
+from pathlib import Path
+import hashlib, sys
+for p in sorted(Path('/etc/pve/nodes').glob('*/*/*.conf')):
+    if p.parent.name not in ('lxc', 'qemu-server') or p.stem == sys.argv[1]:
+        continue
+    print(p, hashlib.sha256(p.read_bytes()).hexdigest())
+PY
+}
+wait_for_network() {
+    local id=$1 attempt
+    echo "Waiting for CT $id network (IPv4, default route, repository DNS)..."
+    for ((attempt=1; attempt<=24; attempt++)); do
+        if timeout 5s pct exec "$id" -- /bin/sh -ec '
+            ip -4 addr show dev eth0 | grep -q "inet "
+            ip -4 route show default | grep -q "^default "
+            mirror=
+            while IFS= read -r repo; do
+                case "$repo" in
+                    http://*|https://*) mirror=${repo#*://}; mirror=${mirror%%/*}; mirror=${mirror%%:*}; break ;;
+                esac
+            done < /etc/apk/repositories
+            test -n "$mirror"
+            nslookup "$mirror" >/dev/null 2>&1
+        ' >/dev/null 2>&1; then
+            pass "CT $id network ready"
+            return 0
+        fi
+        printf 'Waiting for network (%s/24)...\n' "$attempt"
+        (( attempt == 24 )) || sleep 5
+    done
+    die "CT $id network not ready; check DHCP, gateway and DNS inside the CT. Use --resume CTID RAM only if package bootstrap is incomplete."
+}
+
+finish_bootstrap() {
+    local id=$1 ram=$2 bootstrap_ram=$3
+    wait_for_network "$id"
+pct exec "$id" -- /bin/sh -ec '
+    # Stable distribution repositories only; apk verifies signed packages.
+    awk '\''/^[[:space:]]*(#|$)/ {next} $0 !~ /^https?:\/\/[^[:space:]]+\/alpine\/v[0-9]+\.[0-9]+\/(main|community)\/?$/ {bad=1} {n++} END {exit (bad || !n)}'\'' /etc/apk/repositories
+    apk upgrade --no-cache
+    apk add --no-cache nodejs ca-certificates
+    addgroup -S pveshare-web
+    adduser -S -D -H -s /sbin/nologin -G pveshare-web pveshare-web
+    mkdir /opt/pveshare-web /etc/pveshare-web /var/lib/pveshare-web
+    chown root:root /opt/pveshare-web
+    chmod 755 /opt/pveshare-web
+    chown root:pveshare-web /etc/pveshare-web
+    chmod 750 /etc/pveshare-web
+    chown pveshare-web:pveshare-web /var/lib/pveshare-web
+    chmod 700 /var/lib/pveshare-web
+    touch /opt/pveshare-web/.bootstrap-v1
+    chmod 644 /opt/pveshare-web/.bootstrap-v1
+'
+if (( bootstrap_ram != ram )); then
+    pct shutdown "$id" --timeout 60
+    [[ $(pct status "$id") == 'status: stopped' ]] || die "New CT did not stop cleanly"
+    pct set "$id" --memory "$ram"
+    pct start "$id"
+    wait_for_network "$id"
+fi
+}
+
+if [[ ${1:-} == --resume ]]; then
+    id=$2
+    ram=$3
+    [[ -t 0 && $ram =~ ^(64|128|256|512)$ ]] || die "Interactive resume with valid RAM required."
+    verify_config "$id"
+    bootstrap_ram=$(pct config "$id" | awk '$1=="memory:" {print $2}')
+    [[ $bootstrap_ram =~ ^(256|512)$ ]] && (( bootstrap_ram >= ram )) || die "Unexpected bootstrap RAM; refusing resume."
+    pct exec "$id" -- /bin/sh -ec '
+        for p in /opt/pveshare-web /etc/pveshare-web /var/lib/pveshare-web; do
+            test ! -e "$p" && test ! -L "$p"
+        done
+        test -r /etc/passwd && test -r /etc/group
+        ! grep -q "^pveshare-web:" /etc/passwd /etc/group
+    ' || die "Existing application state; refusing package-bootstrap resume."
+    read -rp "Type RESUME to finish only installer-tagged CT $id: " confirm
+    [[ $confirm == RESUME ]] || die "Cancelled."
+    before=$(snapshot)
+    finish_bootstrap "$id" "$ram" "$bootstrap_ram"
+    verify "$id"
+    [[ $(snapshot) == "$before" ]] || die "Other guest configuration changed during bootstrap."
+    pass "Resumed WebApp LXC bootstrap; CTID=$id"
+    exit
+fi
 
 if [[ $# == 2 ]]; then verify "$2"; exit; fi
 [[ -t 0 ]] || die "Interactive terminal required."
@@ -123,16 +217,7 @@ printf 'Requires container Internet/DNS access for Alpine packages. No host DNS 
 printf 'Choose an unused static address or existing DHCP, trusted template/storage, no parallel admin changes.\n'
 read -rp "Type CREATE to create and start ONLY the new CT: " confirm
 [[ $confirm == CREATE ]] || die "Cancelled before changes."
-snapshot() {
-    python3 - "$id" <<'PY'
-from pathlib import Path
-import hashlib, sys
-for p in sorted(Path('/etc/pve/nodes').glob('*/*/*.conf')):
-    if p.parent.name not in ('lxc', 'qemu-server') or p.stem == sys.argv[1]:
-        continue
-    print(p, hashlib.sha256(p.read_bytes()).hexdigest())
-PY
-}
+
 before=$(snapshot)
 if (( download )); then pveam download "$tmpl_storage" "$template"; fi
 # No reuse, clone, host network adjustment, or automatic deletion on failure.
@@ -146,29 +231,7 @@ trap 'printf "Bootstrap interrupted/failed. Inspect new CTID %s; nothing will be
         --net0 "$net" --onboot 0 --tags "$tag"
 )
 pct start "$id"
-pct exec "$id" -- /bin/sh -ec '
-    # Stable distribution repositories only; apk verifies signed packages.
-    awk '\''/^[[:space:]]*(#|$)/ {next} $0 !~ /^https?:\/\/[^[:space:]]+\/alpine\/v[0-9]+\.[0-9]+\/(main|community)\/?$/ {bad=1} {n++} END {exit (bad || !n)}'\'' /etc/apk/repositories
-    apk upgrade --no-cache
-    apk add --no-cache nodejs ca-certificates
-    addgroup -S pveshare-web
-    adduser -S -D -H -s /sbin/nologin -G pveshare-web pveshare-web
-    mkdir /opt/pveshare-web /etc/pveshare-web /var/lib/pveshare-web
-    chown root:root /opt/pveshare-web
-    chmod 755 /opt/pveshare-web
-    chown root:pveshare-web /etc/pveshare-web
-    chmod 750 /etc/pveshare-web
-    chown pveshare-web:pveshare-web /var/lib/pveshare-web
-    chmod 700 /var/lib/pveshare-web
-    touch /opt/pveshare-web/.bootstrap-v1
-    chmod 644 /opt/pveshare-web/.bootstrap-v1
-'
-if (( bootstrap_ram != ram )); then
-    pct shutdown "$id" --timeout 60
-    [[ $(pct status "$id") == 'status: stopped' ]] || die "New CT did not stop cleanly"
-    pct set "$id" --memory "$ram"
-    pct start "$id"
-fi
+finish_bootstrap "$id" "$ram" "$bootstrap_ram"
 verify "$id"
 [[ $(snapshot) == "$before" ]] || die "Other guest configuration changed during bootstrap; investigate (no automatic repair)."
 pass "Existing guest configuration hashes unchanged"

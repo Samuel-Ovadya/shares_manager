@@ -61,6 +61,27 @@ pct() {
         subprocess.run(["bash", "-c", setup + block + '\n[[ $(umask) == 0077 ]]'], check=True)
 
 
+    def test_network_wait_retries_and_times_out(self):
+        script = (ROOT.parent / "webapp/install-webapp-lxc.sh").read_text()
+        block = script[script.index("wait_for_network() {"):script.index("finish_bootstrap() {")]
+        setup = r'''set -eu
+count=0
+timeout() {
+    [[ $1 == 5s && $2 == pct && $3 == exec && $4 == 110 ]] || return 99
+    count=$((count+1))
+    [[ $count -ge $ready ]]
+}
+sleep() { [[ $1 == 5 ]]; }
+pass() { :; }
+die() { echo "$*"; exit 1; }
+'''
+        for ready, expected in [(3, 0), (25, 1)]:
+            result = subprocess.run(["bash", "-c", setup + block + f"\nready={ready}\nwait_for_network 110\n[[ $count == 3 ]]"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            if expected:
+                self.assertIn("(24/24)", result.stdout)
+
+
 class ClientTests(unittest.TestCase):
     def test_validated_address_and_bound_http(self):
         cfg = "PVESHARE_API_CLIENT=10.0.0.3\nPVESHARE_API_BIND=10.0.0.2\n"

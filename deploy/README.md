@@ -23,3 +23,16 @@ The manifest covers the deployment payload and scripts; obtain the checkout from
 ### Cluster installation (experimental, not live-validated)
 
 Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, add its management IP as an exact /32 to the WebApp registration allowlist and restart the WebApp, then run `bash deploy/install.sh --clustered-node` on that host. Enter the existing WebApp CT's direct private IP/URL; do not create another CT. The node-only path preserves the shared catalog. With manual enrollment, add each endpoint to the WebApp configuration instead. All nodes must use the same version. Provision SMB credentials locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered` per assigned node. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
+
+
+### Recover from DHCP or repository connectivity delay
+
+The WebApp bootstrap waits for IPv4, a default route and repository DNS before installing packages and after resizing/restarting the CT. It times out after 24 bounded attempts; it never edits host DNS or silently ignores unavailable repositories.
+If creation succeeded but package bootstrap failed before application identity/directories were created, retry only that tagged CT:
+
+```bash
+bash webapp/install-webapp-lxc.sh --resume CTID 64
+bash deploy/install.sh
+```
+
+Choose **n** when asked to create a new CT, then enter the resumed CTID. If runtime bootstrap already completed, use the existing-CT path directly.
