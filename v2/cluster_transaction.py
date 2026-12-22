@@ -46,6 +46,35 @@ def transact(message):
             p.wait()
 
 
+def cluster_queue_records(queue_root, directory, guard):
+    """Read every target queue under the one native domain lock.
+    Local target directory names are not a source of membership authority.
+    Unknown/malformed records block new publication rather than being ignored.
+    """
+    if not queue_root.exists():
+        return []
+    cm.require(queue_root.is_dir() and not queue_root.is_symlink(), "unsafe-queue-root")
+    records=[]
+    for target in sorted(queue_root.iterdir()):
+        cm.require(target.is_dir() and not target.is_symlink() and cm.matches(cm.NODE,target.name),
+                   "unknown-queue-directory")
+        store=q.Store(queue_root,target.name,lambda: (guard() and target.name),lambda:cm.list_definitions(directory))
+        listing=store.list()
+        cm.require(not listing["errors"],"active-or-unverified-operation")
+        records.extend(listing["operations"])
+    guard()
+    return records
+
+
+def effect_reservation_clear(records):
+    """Future effect claims must serialize across the cluster; uncertainty
+    remains a reservation until explicit operator review, never auto-released.
+    """
+    cm.require(not any(r["request"]["operation_type"] in q.MUTATING_ACTIONS|{"reconcile-apply"}
+                       and r["state"]["status"] in ("running","uncertain") for r in records),
+               "active-or-uncertain-effect")
+
+
 def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIRECTORY,
              queue_root=q.DIRECTORY, clock=time.monotonic):
     cm.require(isinstance(message, dict) and isinstance(message.get("command"), str), "invalid-transaction")
@@ -74,15 +103,9 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
     if cmd == "publish-share":
         # Prevent metadata changes during any active cluster operation. Queue
         # directories are shared; malformed evidence is a blocking condition.
-        if queue_root.exists():
-            for target in queue_root.iterdir():
-                cm.require(target.is_dir() and not target.is_symlink() and cm.matches(cm.NODE,target.name),
-                           "unknown-queue-directory")
-                store = q.Store(queue_root,target.name,lambda: (guard() and target.name),
-                                lambda:cm.list_definitions(directory))
-                listing=store.list()
-                cm.require(not listing["errors"] and not any(r["state"]["status"]=="running"
-                           for r in listing["operations"]), "active-or-unverified-operation")
+        records=cluster_queue_records(queue_root,directory,guard)
+        effect_reservation_clear(records)
+        cm.require(not any(r["state"]["status"]=="running" for r in records),"active-or-unverified-operation")
         return {"share":cc.publish_locked(directory,message["candidate"],message["expected_revision"],
                           expected,lambda: (guard() and expected))}
     store=q.Store(queue_root,expected.node,guard,lambda:cm.list_definitions(directory))
