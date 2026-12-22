@@ -22,23 +22,26 @@ unit=$3
 systemctl() {
     case "$1" in
         list-unit-files)
-            [[ $scenario != error ]] || return 1
-            if [[ $scenario == installed ]]; then echo "$2 enabled"; fi ;;
+            # Simulate systemd 257: filtered empty results exit 1.
+            [[ $# == 3 && $scenario != error ]] || return 1
+            echo 'unrelated.service enabled'
+            echo "${unit}.extra enabled"
+            if [[ $scenario == installed ]]; then echo "$unit enabled"; fi
+            if [[ $scenario == instance_file ]]; then echo 'pveshare-api-broker@4.service enabled'; fi ;;
         list-units)
-            [[ $scenario != loaderror ]] || return 1
-            if [[ $unit == *@.service ]]; then
-                [[ ${@: -1} == 'pveshare-api-broker@*.service' ]] || return 99
-            fi
-            if [[ $scenario == loaded ]]; then echo 'loaded'; fi ;;
+            [[ $# == 5 && $scenario != loaderror ]] || return 1
+            echo 'unrelated.service loaded active running'
+            if [[ $scenario == loaded ]]; then echo "$unit loaded active running"; fi
+            if [[ $scenario == instance_loaded ]]; then echo 'pveshare-api-broker@4.service loaded active running'; fi ;;
         *) return 99 ;;
     esac
 }
 absent_unit "$unit"
 '''
         for unit in ("pveshare-api-broker@.service", "pveshare-api.service"):
-            for scenario in ("absent", "installed", "loaded", "error", "loaderror"):
+            for scenario in ("absent", "installed", "loaded", "error", "loaderror", "instance_file", "instance_loaded"):
                 result = subprocess.run(["bash", "-c", script, "_", str(ROOT/"unit-preflight.sh"), scenario, unit])
-                self.assertEqual(result.returncode == 0, scenario == "absent")
+                self.assertEqual(result.returncode == 0, scenario == "absent" or (scenario.startswith("instance_") and "@." not in unit), (unit, scenario))
 
 
 class ClientTests(unittest.TestCase):
