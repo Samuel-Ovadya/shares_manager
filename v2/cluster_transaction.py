@@ -12,11 +12,14 @@ import signal
 import subprocess
 import time
 
+import attachment_manager as am
+import attachment_apply
 import cluster_catalog as cc
 import config_manager as cm
 import operation_queue as q
 import watcher
 
+EFFECTS = q.MUTATING_ACTIONS | {"reconcile-apply"}
 MAX = 65536
 HELPER = "/opt/pveshare-api/cluster_lock.pl"
 
@@ -76,15 +79,26 @@ def effect_reservation_clear(records):
 
 
 def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIRECTORY,
-             queue_root=q.DIRECTORY, clock=time.monotonic):
+             queue_root=q.DIRECTORY, clock=time.monotonic,
+             attachment_directory=am.DIRECTORY, owners=am.guest_owners,
+             legacy_fingerprint=am.legacy_fingerprint):
     cm.require(isinstance(message, dict) and isinstance(message.get("command"), str), "invalid-transaction")
     cmd = message["command"]
     fields = {
         "check": set(),
         "publish-share": {"candidate", "expected_revision"},
+        "publish-attachment": {"candidate", "expected_revision", "legacy_fingerprint"},
         "queue-list": set(),
         "queue-get": {"operation_id"},
         "queue-enqueue-preview": {"request", "approval_digest"},
+        "queue-enqueue-effect": {"request", "approval_digest"},
+        "queue-prepare-apply": {"preview_id", "snapshot"},
+        "queue-claim-effect": {"operation_id", "revision", "worker_id", "boot_id"},
+        "queue-expire-effect": {"operation_id", "revision"},
+        "queue-check-effect": {"operation_id", "claim", "request"},
+        "queue-remove-attachment-effect": {"operation_id", "claim", "request", "legacy_present", "legacy_fingerprint"},
+        "queue-finish-effect": {"operation_id", "claim", "status", "code", "result"},
+        "queue-review-effect": {"operation_id", "revision"},
         "queue-expire-preview": {"operation_id","revision"},
         "queue-claim-preview": {"operation_id", "revision", "worker_id", "boot_id"},
         "queue-finish-preview": {"operation_id", "claim", "status", "code", "result"},
@@ -98,17 +112,58 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
         return expected.node
 
     guard()
+    if cmd.endswith("-effect") or cmd == "queue-prepare-apply":
+        cm.require(expected.mode == "clustered", "cluster-only-effect-command")
     if cmd == "check":
         return {"node":expected.node,"mode":expected.mode}
-    if cmd == "publish-share":
+    if cmd in ("publish-share", "publish-attachment"):
         # Prevent metadata changes during any active cluster operation. Queue
         # directories are shared; malformed evidence is a blocking condition.
         records=cluster_queue_records(queue_root,directory,guard)
         effect_reservation_clear(records)
         cm.require(not any(r["state"]["status"]=="running" for r in records),"active-or-unverified-operation")
+        if cmd == "publish-attachment":
+            candidate = am.validate(message["candidate"])
+            shares = cm.list_definitions(directory)
+            share = next((r for r in shares if r["id"] == candidate["share_id"]), None)
+            cm.require(share is not None and cm.effective_policy(share, expected.node, expected.members) is not None,
+                       "share-not-assigned")
+            def recheck():
+                guard()
+                cm.require(am.owner(candidate, owners()) == expected.node, "guest-owner-not-local")
+                cm.require(cm.matches(q.SHA, message["legacy_fingerprint"]) and
+                           legacy_fingerprint() == message["legacy_fingerprint"], "legacy-attachment-changed")
+                guard()
+            recheck()
+            return {"attachment":am.publish(attachment_directory, candidate, message["expected_revision"],
+                                             shares, recheck)}
         return {"share":cc.publish_locked(directory,message["candidate"],message["expected_revision"],
                           expected,lambda: (guard() and expected))}
-    store=q.Store(queue_root,expected.node,guard,lambda:cm.list_definitions(directory))
+    store=q.Store(queue_root,expected.node,guard,lambda:cm.list_definitions(directory),
+                  attachments=lambda:am.list_definitions(attachment_directory))
+    def effect_bound(req):
+        guard()
+        cm.require(req["target_node"] == expected.node and req["operation_type"] in EFFECTS,
+                   "effect-not-supported")
+        share = next((r for r in store.catalog() if r["id"] == req["scope"]["share_id"]), None)
+        cm.require(share is not None and cm.effective_policy(share,expected.node,expected.members) is not None,
+                   "share-not-assigned")
+        if req["scope"]["kind"] == "attachment":
+            item = next((r for r in store.attachments() if r["id"] == req["scope"]["attachment_id"]), None)
+            cm.require(item is not None and am.owner(item,owners()) == expected.node,"guest-owner-not-local")
+        cm.require(req["expected"] == store.expected(req["scope"]),"desired-configuration-changed")
+        if req["operation_type"]=="reconcile-apply":
+            store.verify_preview(req)
+        q.check_time(req,store.clock())
+    if cmd == "queue-prepare-apply":
+        req = store.prepare_apply(message["preview_id"],message["snapshot"])
+        effect_bound(req)
+        return {"request":req,"approval_digest":q.digest(req)}
+    if cmd == "queue-enqueue-effect":
+        req = q.validate_request(message["request"])
+        cm.require(q.digest(req)==message["approval_digest"],"explicit-approval-required")
+        effect_bound(req)
+        return {"operation":store.enqueue(req,message["approval_digest"])}
     if cmd == "queue-list":
         listing=store.list()
         return {"errors":listing["errors"],"operations":[
@@ -124,7 +179,41 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
                    "only-approved-preview-supported")
         return {"operation":store.enqueue(req,message["approval_digest"])}
     rec=store.read(message["operation_id"])
-    cm.require(rec["request"]["operation_type"]=="reconcile-preview","only-preview-supported")
+    req = rec["request"]
+    if cmd.endswith("-effect"):
+        cm.require(req["operation_type"] in EFFECTS,"effect-not-supported")
+        if cmd == "queue-expire-effect":
+            return {"operation":store.update(message["operation_id"],message["revision"],"expired")}
+        if cmd == "queue-review-effect":
+            return {"operation":store.review_effect(message["operation_id"],message["revision"])}
+        if cmd == "queue-claim-effect":
+            records=cluster_queue_records(queue_root,directory,guard)
+            if any(r["request"]["operation_type"] in q.MUTATING_ACTIONS|{"reconcile-apply"}
+                   and r["state"]["status"] in ("running","uncertain") for r in records):
+                return {"busy":True}
+            # Stale requests can be claimed, then definitively blocked before
+            # any effect; never leave a stale queued request head-of-line.
+            return {"operation":store.claim(message["operation_id"],message["revision"],
+                                              message["worker_id"],message["boot_id"])}
+        if cmd in ("queue-check-effect","queue-remove-attachment-effect"):
+            cm.require(req == message["request"] and rec["state"]["status"]=="running"
+                       and rec["state"]["claim"] == message["claim"],"claim-conflict")
+            effect_bound(req)
+            if cmd == "queue-remove-attachment-effect":
+                cm.require(req["operation_type"]=="attachment-remove" and type(message["legacy_present"]) is bool
+                           and cm.matches(q.SHA,message["legacy_fingerprint"])
+                           and legacy_fingerprint()==message["legacy_fingerprint"],"attachment-removal-unverified")
+                item=next(r for r in store.attachments() if r["id"]==req["scope"]["attachment_id"])
+                cm.require(not item["desired_attached"] and not item["startup_enabled"],"attachment-removal-not-desired")
+                def recheck():
+                    guard()
+                    cm.require(am.owner(item,owners())==expected.node,"guest-owner-changed")
+                attachment_apply.erase(item, {} if message["legacy_present"] else None, recheck=recheck,
+                                       desired_directory=attachment_directory)
+            return {"approved":True}
+        return {"operation":store.finish(message["operation_id"],message["claim"],message["status"],
+                                           message["code"],message["result"])}
+    cm.require(req["operation_type"]=="reconcile-preview","only-preview-supported")
     if cmd == "queue-expire-preview":
         return {"operation":store.update(message["operation_id"],message["revision"],"expired")}
     if cmd == "queue-claim-preview":
@@ -143,12 +232,25 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--locked", nargs=2, metavar=("DEADLINE","PAYLOAD"))
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--review-effect", metavar="OPERATION_ID")
     args=parser.parse_args()
     try:
         cm.require(os.geteuid()==0, "root-required")
-        if args.check and not args.locked:
+        if args.review_effect and not args.check and not args.locked:
+            import sys
+            import queue_worker as qw
+            cm.require(sys.stdin.isatty() and cm.matches(cm.ID,args.review_effect),"interactive-review-required")
+            node=cc.scope().node
+            with cm.local_writer_lock(qw.WORKER_LOCK):
+                record=transact({"command":"queue-get","node":node,"operation_id":args.review_effect})["operation"]
+                cm.require(record["state"]["status"]=="uncertain","not-an-uncertain-effect")
+                print("Inspect the actual effect before acknowledging. No retry or repair will be performed.",file=sys.stderr)
+                cm.require(input("Type REVIEW "+args.review_effect+": ")=="REVIEW "+args.review_effect,"review-not-confirmed")
+                result=transact({"command":"queue-review-effect","node":node,"operation_id":args.review_effect,
+                                 "revision":record["state"]["revision"]})
+        elif args.check and not args.locked and not args.review_effect:
             result=transact({"command":"check","node":cc.scope().node})
-        elif args.locked and not args.check:
+        elif args.locked and not args.check and not args.review_effect:
             deadline=float(args.locked[0])
             cm.require(time.monotonic()<deadline<=time.monotonic()+20,"invalid-lock-deadline")
             message=cm.strict_json(args.locked[1].encode(),MAX)

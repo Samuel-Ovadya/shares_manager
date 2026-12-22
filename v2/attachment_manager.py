@@ -8,6 +8,7 @@ from pathlib import Path
 import posixpath
 import re
 import sys
+import stat
 import tempfile
 import unicodedata
 
@@ -92,6 +93,40 @@ def list_definitions(directory=DIRECTORY):
 def fingerprint(records):
     return hashlib.sha256(json.dumps(sorted(records, key=lambda r:r["id"]),
                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def legacy_fingerprint(directory=cm.PVE_ROOT / "share-manager" / "attachments"):
+    """Hash shared legacy attachment records, without executing shell syntax."""
+    if not os.path.lexists(directory):
+        return fingerprint([])
+    need(directory.is_dir() and not directory.is_symlink(), "unsafe-legacy-attachment-directory")
+    records = []
+    for path in sorted(directory.iterdir()):
+        if path.name.startswith(".") or path.suffix != ".conf":
+            continue
+        need(cm.matches(cm.ID, path.stem) and len(records) < cm.MAX_DEFINITIONS,
+             "invalid-legacy-attachment-filename")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                 and not st.st_mode & 0o022, "unsafe-legacy-attachment-record")
+            raw = stream.read(cm.MAX_DOCUMENT + 1)
+            need(len(raw) <= cm.MAX_DOCUMENT, "legacy-attachment-too-large")
+            records.append({"id": path.stem, "digest": hashlib.sha256(raw).hexdigest()})
+    return fingerprint(records)
+
+
+def validate_legacy_identity(candidate, observation, node, mode):
+    need(observation["ok"] is True and observation["read_only"] is True
+         and observation["mode"] == mode and observation["node"] == node
+         and observation["warning_count"] == 0, "attachment-observation-unverified")
+    for view in observation["attachments"]:
+        legacy = view["observed"]
+        if legacy["id"] == candidate["id"]:
+            need(same_identity(candidate, legacy), "attachment-identity-conflict")
+        else:
+            need(not conflicts(candidate, legacy), "legacy-attachment-conflict")
 
 
 def guest_owners(path=None):
@@ -252,13 +287,7 @@ def apply(candidate, expected):
         recheck()
         shares = cm.list_definitions(cm.DEFAULT_DIRECTORY)
         observation = watcher.observe()
-        need(observation["warning_count"] == 0, "attachment-observation-unverified")
-        for view in observation["attachments"]:
-            legacy = view["observed"]
-            if legacy["id"] == candidate["id"]:
-                need(same_identity(candidate, legacy), "attachment-identity-conflict")
-            else:
-                need(not conflicts(candidate, legacy), "legacy-attachment-conflict")
+        validate_legacy_identity(candidate, observation, node, "standalone")
         return publish(DIRECTORY, candidate, expected, shares, recheck)
 
 

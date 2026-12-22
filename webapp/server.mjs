@@ -128,7 +128,7 @@ export function createApp({collector=null,writer=null,registry=null,publicDir=fi
     }
     const url=req.url;
     if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
-    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{})}:{})});return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{ }),...(writer.clusterEffects?{cluster_effects_enabled:true}:{})}:{})});return;}
     if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
       send(404,{error:'not-found'});return;
     }

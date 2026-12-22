@@ -6,6 +6,7 @@ it and the host mount; it never edits a guest, starts/stops one, or detaches.
 """
 import argparse
 from contextlib import ExitStack
+from pathlib import Path
 import os
 from pathlib import Path
 import subprocess
@@ -19,7 +20,9 @@ import startup_guard as units
 import watcher
 
 need = cm.require
-VERIFY_PATH = "/opt/pveshare-watcher/attachment_startup.py"
+VERIFY_PATH = ("/opt/pveshare-api/attachment_startup.py"
+               if Path(__file__).resolve().parent == Path("/opt/pveshare-api")
+               else "/opt/pveshare-watcher/attachment_startup.py")
 ENV = share_apply.ENV
 ACTIONS = {"attachment-enable-startup", "attachment-disable-startup"}
 
@@ -64,10 +67,10 @@ def inspect_unit(record, row, read=units.read_unit, show=units.show_unit,
     return props["UnitFileState"]
 
 
-def dependency(record, share, node, obs, row, cli, inspect_share=units.inspect_unit):
+def dependency(record, share, node, obs, row, cli, inspect_share=units.inspect_unit, *, mode="standalone"):
     need(record["desired_attached"] and record["startup_enabled"]
          and row["configured"], "attachment-startup-not-desired-or-configured")
-    host = share_apply.checked_row(share, node, watcher.observe, obs)
+    host = share_apply.checked_row(share, node, watcher.observe, obs, mode=mode)
     need(host["registration"] == "present"
          and host["observed"]["mount_state"] == "matching"
          and host["mount_policy"] in ("always", "on-demand"), "attachment-startup-share-not-ready")
@@ -79,7 +82,7 @@ def dependency(record, share, node, obs, row, cli, inspect_share=units.inspect_u
          and host["mount_policy"] == "always" and host["observed"]["service_enabled"] is True),
          "attachment-startup-credential-not-ready")
     # Confirm that the dependency invoked at boot is the exact managed unit.
-    state = units.share_state(obs, share["id"], node)
+    state = units.share_state(obs, share["id"], node, mode=mode)
     inspect_share(state, cli)
     return host
 
@@ -120,7 +123,9 @@ def boot_verify(aid):
     """Read-only check; no repair if desired or actual configuration drifted."""
     import attachment_apply
     need(os.geteuid() == 0 and cm.matches(cm.ID, aid), "invalid-boot-verification")
-    node = cm.check_standalone()
+    import cluster_catalog as cc
+    scope = cc.scope()
+    node = scope.node
     with ExitStack() as stack:
         for path in startup_apply.LOCKS:
             stack.enter_context(cm.local_writer_lock(path))
@@ -132,10 +137,10 @@ def boot_verify(aid):
                       if r["id"] == record["share_id"]), None)
         need(share is not None, "share-definition-missing")
         obs = watcher.observe()
-        row = attachment_apply.legacy_row(record, node, obs)
+        row = attachment_apply.legacy_row(record, node, obs, mode=scope.mode)
         need(row is not None and row["service_enabled"] is True, "attachment-startup-not-enabled")
-        dependency(record, share, node, obs, row, watcher.trusted_cli())
-        need(cm.check_standalone() == node and am.owner(record, am.guest_owners()) == node,
+        dependency(record, share, node, obs, row, watcher.trusted_cli(), mode=scope.mode)
+        need(cc.scope() == scope and am.owner(record, am.guest_owners()) == node,
              "attachment-owner-changed")
 
 

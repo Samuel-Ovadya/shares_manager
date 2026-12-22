@@ -21,10 +21,10 @@ ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 need = cm.require
 
 
-def checked_row(record, node, observe, observation=None):
+def checked_row(record, node, observe, observation=None, *, mode="standalone"):
     observation = observe() if observation is None else observation
     need(observation["ok"] is True and observation["read_only"] is True
-         and observation["node"] == node and observation["mode"] == "standalone"
+         and observation["node"] == node and observation["mode"] == mode
          and observation["warning_count"] == 0
          and observation["inventory_complete_for_absence"] is True,
          "inventory-not-verified")
@@ -162,10 +162,11 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             dependencies=mount_dependencies, dependency_check=teardown.dependencies_clear,
             mount_safety=teardown.mount_safe, unmount=teardown.unmount,
             remove_preflight=teardown.removal_preflight, remove=teardown.remove,
-            removed_check=teardown.verify_removed):
+            removed_check=teardown.verify_removed, *, mode="standalone", check_node=None):
     attempted = False
+    check_node = cm.check_standalone if check_node is None else check_node
     try:
-        need(action in ACTIONS and os.geteuid() == 0 and cm.check_standalone() == node,
+        need(action in ACTIONS and os.geteuid() == 0 and check_node() == node,
              "invalid-action")
         with ExitStack() as outer:
             for path in startup_apply.LOCKS[:2]:
@@ -177,7 +178,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             result = {"share_id": sid, "changed": False}
             with lock(startup_apply.LOCKS[2]):
                 observation = observe()
-                row = checked_row(record, node, observe, observation)
+                row = checked_row(record, node, observe, observation, mode=mode)
                 check_request()
                 if action in ("share-unmount", "share-remove"):
                     try:
@@ -199,7 +200,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
                         check_request()
                         attempted = True
                         success = unmount(record)
-                        after = checked_row(record, node, observe)
+                        after = checked_row(record, node, observe, mode=mode)
                         need(after["registration"] == "present", "registration-changed")
                         if success:
                             need(after["observed"]["mount_state"] == "absent", "unmount-unverified")
@@ -215,7 +216,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
                     check_request()
                     attempted = True
                     remove(prepared)
-                    after = checked_row(record, node, observe)
+                    after = checked_row(record, node, observe, mode=mode)
                     need(after["registration"] == "absent", "removal-unverified")
                     mount_safety(record, False)
                     removed_check(record)
@@ -234,7 +235,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
                     check_request()
                     attempted = True
                     create(record, prepared, path)
-                    after = checked_row(record, node, observe)
+                    after = checked_row(record, node, observe, mode=mode)
                     need(after["registration"] == "present" and after["observed"]["mount_state"] == "absent"
                          and after["observed"]["service_enabled"] is False
                          and after["observed"]["service_active"] == "inactive"
@@ -251,7 +252,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             attempted = True
             outcome = mount(cli, sid)
             with lock(startup_apply.LOCKS[2]):
-                after = checked_row(record, node, observe)
+                after = checked_row(record, node, observe, mode=mode)
                 need(after["registration"] == "present", "mount-postcondition")
                 if outcome == "mounted":
                     need(after["observed"]["mount_state"] == "matching", "mount-postcondition")

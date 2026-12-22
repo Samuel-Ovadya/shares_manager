@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
-let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, writeBusy=false;
+let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
 function boolean(v,yes,no){return v===true?pill(yes,'good'):v===false?pill(no,'neutral'):pill('Unknown','neutral');}
@@ -107,11 +107,11 @@ function shareActions(n,s,mode){
     if(!wrap.childNodes.length)wrap.textContent='Unavailable';
     return wrap;
   }
-  if(mode==='standalone'&&s.registration==='absent'){
+  if((mode==='standalone'||clusterEffects)&&s.registration==='absent'){
     if(s.credential_readiness==='provisioned')make('Register',action('share-register'));
     else{const p=document.createElement('small');p.textContent='Provision SMB credentials locally first';wrap.append(p);}
   }
-  if(mode==='standalone'&&s.registration==='present'&&s.identity_matches===true){
+  if((mode==='standalone'||clusterEffects)&&s.registration==='present'&&s.identity_matches===true){
     if(s.mount_state==='matching')make('Unmount',action('share-unmount'));
     if(s.mount_state==='absent'){make('Mount',action('share-mount'));if(s.service_enabled===false)make('Remove registration',action('share-remove'));}
   }
@@ -120,9 +120,9 @@ function shareActions(n,s,mode){
     const policy=s.mount_policy==='always'?'on-demand':'always';
     if(!window.confirm('Change desired policy to '+policy+'? This does not change the active mount or startup service.'))return;
     await operation({...base,command:'set-policy',policy});
-    set('write-result',mode==='standalone'?'Desired policy saved. Use Apply startup after refresh to reconcile the unit.':'Cluster desired policy saved. Runtime application is not enabled.');
+    set('write-result',(mode==='standalone'||clusterEffects)?'Desired policy saved. Use Apply startup after refresh to reconcile the unit.':'Cluster desired policy saved. Runtime application is not enabled.');
   });
-  if(mode==='standalone'&&s.registration==='present'&&s.mount_state==='matching'&&s.identity_matches===true)make('Apply startup',async()=>{
+  if((mode==='standalone'||clusterEffects)&&s.registration==='present'&&s.mount_state==='matching'&&s.identity_matches===true)make('Apply startup',async()=>{
     const preview=await approved(n.node,await operation({...base,command:'prepare-preview'}));
     if(!preview||preview.state.status!=='succeeded')return;
     const apply=await operation({...base,command:'prepare-startup-apply',preview_id:preview.request.operation_id});
@@ -136,7 +136,7 @@ function options(select,items){
   if([...select.options].some(o=>o.value===old))select.value=old;
 }
 function refreshAttachmentOptions(data){
-  const current=(data.nodes??[]).filter(n=>n.current&&data.mode==='standalone');
+  const current=(data.nodes??[]).filter(n=>n.current&&(data.mode==='standalone'||(data.mode==='clustered'&&clusterCatalog)));
   options(el('attach-node'),current.map(n=>[n.node,n.node]));
   const node=current.find(n=>n.node===el('attach-node').value);
   options(el('attach-share'),(node?.shares??[]).filter(s=>s.assignment==='assigned'&&Number.isInteger(s.desired_revision)).map(s=>[s.id,s.name??s.id]));
@@ -145,7 +145,7 @@ function refreshAttachmentOptions(data){
 el('attach-node').addEventListener('change',()=>{if(last)refreshAttachmentOptions(last);});
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
-  if(mode!=='standalone'||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
+  if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
     wrap.textContent='Unavailable';return wrap;
   }
   const make=(caption,fn)=>{const b=document.createElement('button');b.className='secondary';b.textContent=caption;b.disabled=writeBusy;b.addEventListener('click',()=>writeFlow(fn));wrap.append(b);};
@@ -154,10 +154,10 @@ function attachmentActions(n,a,mode){
   const policy=(desired_attached,startup_enabled)=>async()=>{
     if(!window.confirm('Save desired attachment policy? Guest configuration and services change only through an explicit action.'))return;
     await operation({...base,command:'set-attachment-policy',desired_attached,startup_enabled});
-    set('write-result','Attachment policy saved. Refresh and apply the requested action.');
+    set('write-result',(mode==='standalone'||clusterEffects)?'Attachment policy saved. Refresh and apply the requested action.':'Cluster attachment policy saved. Runtime application is not enabled.');
   };
-  if(a.registration==='not-observed')make('Register',queue('attachment-register'));
-  if(a.registration==='present'){
+  if((mode==='standalone'||clusterEffects)&&a.registration==='not-observed')make('Register',queue('attachment-register'));
+  if((mode==='standalone'||clusterEffects)&&a.registration==='present'){
     if(a.configured===false&&a.desired_attached===true)make('Attach (stopped guest)',queue('attachment-attach'));
     if(a.configured===true&&a.desired_attached===false&&a.startup_enabled===false&&a.service_enabled===false)make('Detach (stopped guest)',queue('attachment-detach'));
     if(a.startup_enabled===true&&a.service_enabled===false)make('Apply startup enable',queue('attachment-enable-startup'));
@@ -167,7 +167,7 @@ function attachmentActions(n,a,mode){
     if(a.desired_attached===false)make('Desire attached',policy(true,false));
     if(a.desired_attached===true)make('Desire detached',policy(false,false));
     if(a.desired_attached===true)make(a.startup_enabled?'Desire startup disabled':'Desire startup enabled',policy(true,!a.startup_enabled));
-    if(a.desired_attached===false&&a.startup_enabled===false&&(a.registration==='not-observed'||(a.configured===false&&a.service_enabled===false)))make('Remove attachment',queue('attachment-remove'));
+    if((mode==='standalone'||clusterEffects)&&a.desired_attached===false&&a.startup_enabled===false&&(a.registration==='not-observed'||(a.configured===false&&a.service_enabled===false)))make('Remove attachment',queue('attachment-remove'));
   }
   return wrap;
 }
@@ -189,7 +189,7 @@ el('create-share').addEventListener('submit',e=>{e.preventDefault();writeFlow(as
 });});
 async function initialize(){
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
-    writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;
+    writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;
     set('sidebar-mode',writeEnabled?'Share management':'Read-only dashboard');set('footer-mode',writeEnabled?'Live observations · Queued operations':'Live discovery only');
   }catch{}

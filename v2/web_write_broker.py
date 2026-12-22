@@ -20,6 +20,7 @@ import node_api_protocol as protocol
 from node_api_broker import authorized
 from queue_worker import production_store
 import startup_guard
+import watcher
 
 MAX_REQUEST = 32768
 SHARE_ACTIONS = frozenset(("share-register", "share-mount", "share-unmount", "share-remove"))
@@ -192,13 +193,67 @@ def dispatch(message, *, check_node=cm.check_standalone,
 
 
 def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_definitions(cm.DEFAULT_DIRECTORY),
-                     transaction=ct.transact):
-    """Explicit cluster metadata only. Runtime and attachments remain gated."""
+                     transaction=ct.transact, attachments=am.list_definitions,
+                     owners=am.guest_owners, observe=lambda:watcher.observe(inventory_timeout=30),
+                     legacy_fingerprint=am.legacy_fingerprint, effects=False, inspect_startup=startup_guard.inspect):
+    """Explicit cluster metadata only. Runtime effects remain gated."""
     cmd=validate(message)
     scope=read_scope()
     need(scope.mode=="clustered" and scope.node==message["node"],"cluster-target-unverified")
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
+    if cmd == "attachment-catalog":
+        roster = owners()
+        return {"attachments": [r for r in attachments() if am.owner(r, roster) == scope.node],
+                "guests": [{"vmid": vmid, "type": kind} for vmid, (owner, kind) in sorted(roster.items())
+                           if owner == scope.node]}
+    if cmd in ("create-attachment", "set-attachment-policy"):
+        if cmd == "create-attachment":
+            revision = 0
+            candidate = am.validate({"schema_version":1,"revision":1,"id":message["attachment_id"],
+                "share_id":message["share_id"],"type":message["guest_type"],"vmid":message["vmid"],
+                "subdir":message["subdir"],"guest_path":message["guest_path"],
+                "desired_attached":False,"startup_enabled":False})
+        else:
+            revision = message["expected_revision"]
+            record = current(attachments(), message["attachment_id"], revision)
+            candidate = am.validate({**record,"revision":revision+1,
+                        "desired_attached":message["desired_attached"],"startup_enabled":message["startup_enabled"]})
+        need(am.owner(candidate, owners()) == scope.node, "guest-owner-not-local")
+        share = next((r for r in catalog() if r["id"] == candidate["share_id"]), None)
+        need(share is not None and cm.effective_policy(share, scope.node, scope.members) is not None, "share-not-assigned")
+        # Full observation stays outside the bounded native lock. Compare the
+        # shared legacy record digest before/after observing and inside publish.
+        before = legacy_fingerprint()
+        am.validate_legacy_identity(candidate, observe(), scope.node, scope.mode)
+        need(before == legacy_fingerprint() and read_scope() == scope, "legacy-attachment-or-scope-changed")
+        result = transaction({"command":"publish-attachment","node":scope.node,"candidate":candidate,
+                              "expected_revision":revision,"legacy_fingerprint":before})
+        return {"attachment":result["attachment"]}
+    if cmd in ("prepare-action","prepare-attachment-action","prepare-startup-apply"):
+        need(effects,"cluster-runtime-writes-disabled")
+        records=catalog()
+        if cmd=="prepare-attachment-action":
+            items=attachments()
+            item=current(items,message["attachment_id"],message["expected_revision"])
+            need(am.owner(item,owners())==scope.node and message["action"] in ct.EFFECTS,"guest-owner-not-local-or-action-disabled")
+            record=next((r for r in records if r["id"]==item["share_id"]),None)
+            need(record is not None and cm.effective_policy(record,scope.node,scope.members) is not None,"share-not-assigned")
+            req=q.prepare_attachment(records,items,scope.node,message["action"],item["id"])
+        else:
+            record=current(records,message["share_id"],message["expected_revision"])
+            need(cm.effective_policy(record,scope.node,scope.members) is not None,"share-not-assigned")
+            if cmd=="prepare-startup-apply":
+                def check_node():
+                    need(read_scope()==scope,"cluster-scope-changed")
+                    return scope.node
+                snapshot=inspect_startup(record["id"],mode="clustered",check_node=check_node,
+                                         observe=lambda:watcher.observe(inventory_timeout=15))
+                result=transaction({"command":"queue-prepare-apply","node":scope.node,
+                                    "preview_id":message["preview_id"],"snapshot":snapshot})
+                return {"request":result["request"],"approval_digest":result["approval_digest"]}
+            req=q.prepare_action(records,scope.node,message["action"],record["id"])
+        return {"request":req,"approval_digest":q.digest(req)}
     if cmd=="prepare-preview":
         records=catalog()
         record=current(records,message["share_id"],message["expected_revision"])
@@ -207,8 +262,9 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return {"request":req,"approval_digest":q.digest(req)}
     if cmd=="enqueue":
         req=message["request"]
-        need(req["operation_type"]=="reconcile-preview","cluster-runtime-writes-disabled")
-        result=transaction({"command":"queue-enqueue-preview","node":scope.node,
+        is_effect=req["operation_type"] in ct.EFFECTS
+        need(req["operation_type"]=="reconcile-preview" or (effects and is_effect),"cluster-runtime-writes-disabled")
+        result=transaction({"command":"queue-enqueue-"+("effect" if is_effect else "preview"),"node":scope.node,
                             "request":req,"approval_digest":message["approval_digest"]})
         return {"operation":result["operation"]}
     if cmd=="get-operation":
@@ -241,7 +297,7 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
 def production_dispatch(message):
     # This gate must be deliberately enabled on a reviewed cluster installation.
     if os.environ.get("PVESHARE_CLUSTER_CATALOG")=="1" and cc.scope().mode=="clustered":
-        return cluster_metadata(message)
+        return cluster_metadata(message,effects=os.environ.get("PVESHARE_CLUSTER_EFFECTS")=="1")
     return dispatch(message)
 
 

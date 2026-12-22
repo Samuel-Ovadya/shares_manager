@@ -20,7 +20,7 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   if(!['http:','https:'].includes(origin.protocol)||origin.origin!==config.write_origin)throw fail('invalid-write-origin');
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
-  return {origin:origin.origin,clusterCatalog:config.enable_cluster_catalog===true,request(message){
+  return {origin:origin.origin,clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
     const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);

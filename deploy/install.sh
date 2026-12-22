@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh standalone installation from a reviewed complete repository checkout.
+# Fresh standalone, or explicitly opted-in clustered installation.
 set -Eeuo pipefail
 umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -8,47 +8,82 @@ sha256sum -c deploy/SHA256SUMS
 command -v pct
 command -v mount.cifs
 /usr/bin/python3 -E -s -c 'import uvicorn,h11'
-node=$(cd v2; /usr/bin/python3 -B -c 'import config_manager as c; print(c.check_standalone())')
-echo "Verified standalone node: $node"
+mode=standalone
+node_only=0
+case "${1:-}" in
+  '') ;;
+  --clustered) mode=clustered ;;
+  --clustered-node) mode=clustered; node_only=1 ;;
+  *) echo 'Usage: install.sh [--clustered | --clustered-node]'; exit 2 ;;
+esac
+[[ $# -le 1 ]]
+if [[ $mode == standalone ]]; then
+  node=$(cd v2; /usr/bin/python3 -B -c 'import config_manager as c; print(c.check_standalone())')
+else
+  node=$(cd v2; /usr/bin/python3 -B -c 'import cluster_catalog as c; s=c.scope(); assert s.mode=="clustered"; print(s.node)')
+fi
+echo "Verified $mode node: $node"
 units=(pveshare-api.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-queue-worker.service)
 die(){ echo "$*" >&2; exit 1; }
-for p in /opt/pveshare-api /opt/pveshare-watcher /etc/pveshare-api /etc/share_manager /etc/pve/share-manager /usr/local/sbin/pveshare /run/pveshare-api; do
+for p in /opt/pveshare-api /opt/pveshare-watcher /etc/pveshare-api /etc/share_manager /usr/local/sbin/pveshare /run/pveshare-api; do
   [[ ! -e $p && ! -L $p ]] || die "Existing installation path: $p"
 done
+if [[ $node_only == 0 ]]; then
+  [[ ! -e /etc/pve/share-manager && ! -L /etc/pve/share-manager ]] || die 'Existing shared catalog; first-node install requires a clean catalog'
+else
+  [[ -d /etc/pve/share-manager && ! -L /etc/pve/share-manager ]] || die 'Existing shared catalog required on additional node'
+  for d in shares attachments attachment-definitions operations; do
+    [[ -d /etc/pve/share-manager/$d && ! -L /etc/pve/share-manager/$d ]] || die 'Shared catalog incomplete'
+  done
+fi
 for unit in "${units[@]}" pveshare-watcher.service; do
   [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || die "Existing unit: $unit"
 done
+[[ ! -e /etc/systemd/system/pveshare-write-broker@.service.d && ! -L /etc/systemd/system/pveshare-write-broker@.service.d ]] || die 'Existing write broker override'
 ! getent passwd pveshare-api >/dev/null || die 'Existing API account'
 ! getent group pveshare-api >/dev/null || die 'Existing API group'
+if [[ $node_only == 0 ]]; then
 read -rp 'Create a new WebApp CT now? [y/N]: ' create
 if [[ $create == y ]]; then bash webapp/install-webapp-lxc.sh; fi
 read -rp 'Bootstrapped WebApp CTID: ' ct
 bash webapp/install-webapp-lxc.sh --verify "$ct"
+fi
 read -rp 'Proxmox management IPv4: ' host
 read -rp 'WebApp CT IPv4: ' client
+if [[ $node_only == 0 ]]; then
 read -rp 'Browser origin (e.g. https://shares.example.internal, no trailing slash): ' origin
+else
+origin="http://$client:8080"
+fi
 read -rp "Automatic enrollment URL [http://$client:8080, or manual]: " url
 url=${url:-http://$client:8080}
 [[ $url == manual || $url == "http://$client:8080" ]] || die 'Use the direct private CT origin or manual.'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-/usr/bin/python3 - "$host" "$client" "$node" "$origin" "$url" "$tmp/nodes.json" <<'PY'
+/usr/bin/python3 - "$host" "$client" "$node" "$origin" "$url" "$tmp/nodes.json" "$mode" <<'PY'
 import ipaddress,json,sys,urllib.parse
-host,client,node,origin,url,out=sys.argv[1:]
+host,client,node,origin,url,out,mode=sys.argv[1:]
 a,b=map(ipaddress.IPv4Address,(host,client))
 assert a!=b
 assert all(any(x in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')) for x in (a,b))
 o=urllib.parse.urlsplit(origin)
 assert o.scheme in ('http','https') and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
 cfg={'transport':'http','nodes':[] if url!='manual' else [{'node':node,'host':host,'port':9080}], 'enable_writes':True,'write_origin':origin}
+if mode=='clustered':
+    cfg.update(enable_cluster_catalog=True, enable_cluster_effects=True)
 if url!='manual':
     cfg['registration']={'enabled':True,'allowed_cidrs':[host+'/32']}
 else: cfg['anchor']=node
 with open(out,'w') as f: json.dump(cfg,f)
 PY
 ip -4 addr show | grep -F "inet $host/" >/dev/null
+if [[ $node_only == 0 ]]; then
 pct exec "$ct" -- ip -4 addr show | grep -F "inet $client/" >/dev/null
 pct exec "$ct" -- sh -ec 'for p in /opt/pveshare-web/dashboard /etc/pveshare-web/nodes.json /etc/init.d/pveshare-web /etc/conf.d/pveshare-web; do test ! -e "$p" && test ! -L "$p"; done'
+fi
+if [[ $mode == clustered ]]; then
+  echo 'Experimental cluster runtime: every participating node must use this release and native queue. No concurrent manual guest/mount/migration changes. Review the documented validation limits first.'
+fi
 echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enrollment; browser ingress restricted to trusted Traefik/admin.'
 read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
 [[ $answer == INSTALL ]] || die 'Cancelled'
@@ -59,7 +94,9 @@ if [[ ! -e /mnt/nas && ! -L /mnt/nas ]]; then install -d -m 0755 /mnt/nas; fi
 [[ -d /mnt/nas && ! -L /mnt/nas && $(stat -c %u /mnt/nas) == 0 ]] || die 'Unsafe canonical mount parent'
 install -d -m 0755 /opt/pveshare-api
 install -d -m 0700 /etc/share_manager /etc/share_manager/shares /etc/share_manager/credentials /etc/pveshare-api
-mkdir -p /etc/pve/share-manager/{shares,attachments,attachment-definitions,operations}
+if [[ $node_only == 0 ]]; then
+  mkdir -p /etc/pve/share-manager/{shares,attachments,attachment-definitions,operations}
+fi
 install -m 0755 v2/pve_share_manager.sh /opt/pveshare-api/pve_share_manager.sh
 ln -s /opt/pveshare-api/pve_share_manager.sh /usr/local/sbin/pveshare
 for src in v2/*.py; do
@@ -92,8 +129,15 @@ UNIT
   esac
   install -m 0644 "$tmp/$unit" "/etc/systemd/system/$unit"
 done
+if [[ $mode == clustered ]]; then
+  /usr/bin/python3 -B /opt/pveshare-api/cluster_transaction.py --check
+  install -d -m 0755 /etc/systemd/system/pveshare-write-broker@.service.d
+  printf '[Service]\nEnvironment=PVESHARE_CLUSTER_CATALOG=1 PVESHARE_CLUSTER_EFFECTS=1\n' > /etc/systemd/system/pveshare-write-broker@.service.d/cluster.conf
+  sed -i 's@queue_worker.py run@cluster_preview_worker.py run --effects@;s@standalone queue worker@cluster queue worker@' /etc/systemd/system/pveshare-queue-worker.service
+fi
 systemctl daemon-reload
 systemctl enable --now pveshare-api-broker.socket pveshare-write-broker.socket pveshare-queue-worker.service pveshare-api.service
+if [[ $node_only == 0 ]]; then
 pct exec "$ct" -- mkdir -p /opt/pveshare-web/dashboard/public
 for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs public/index.html public/app.js public/style.css; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
@@ -103,6 +147,7 @@ printf 'PVESHARE_WEB_BIND=0.0.0.0\nPVESHARE_WEB_PORT=8080\n' > "$tmp/web.conf"
 pct push "$ct" "$tmp/web.conf" /etc/conf.d/pveshare-web --perms 0644
 pct push "$ct" "$tmp/nodes.json" /etc/pveshare-web/nodes.json --perms 0644
 pct exec "$ct" -- sh -ec 'chown -R root:root /opt/pveshare-web/dashboard; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-update add pveshare-web default; rc-service pveshare-web start'
+fi
 if [[ $url != manual ]]; then
   for attempt in {1..10}; do
     if /usr/bin/python3 -B /opt/pveshare-api/register_watcher.py --webapp-url "$url" --node-api-ip "$host"; then break; fi
@@ -110,5 +155,9 @@ if [[ $url != manual ]]; then
     sleep 2
   done
 fi
-bash deploy/smoke.sh "$ct" "$node" "$origin"
-echo "PASS: standalone install and HTTP smoke tests. CT=$ct"
+if [[ $node_only == 0 ]]; then
+  bash deploy/smoke.sh "$ct" "$node" "$origin"
+  echo "PASS: $mode install and HTTP smoke tests. CT=$ct"
+else
+  echo "Installed clustered node $node. Validate its live status in the existing WebApp."
+fi

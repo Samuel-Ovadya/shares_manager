@@ -214,6 +214,14 @@ def validate_state(state, req):
     updated = timestamp(state["updated_at"])
     need(updated >= timestamp(req["requested_at"]), "invalid-state-timestamp")
     status = state["status"]
+    if status == "reviewed":
+        # Explicit operator release of an uncertain effect reservation. Keep
+        # original claim and outcome code; do not represent review as success.
+        need(set(state) == WORKER_FIELDS and type(state["revision"]) is int and state["revision"] == 4
+             and req["operation_type"] in MUTATING_ACTIONS | {"reconcile-apply"},
+             "invalid-reviewed-effect")
+        validate_state({**state, "status":"uncertain", "revision":3}, req)
+        return state
     need(type(state["revision"]) is int and isinstance(status, str), "invalid-state")
     if set(state) == STATE_FIELDS:
         if status == "queued":
@@ -575,6 +583,19 @@ class Store:
                                 "updated_at": iso(now), "claim": {"worker_id": worker_id,
                                 "boot_id": boot_id, "claimed_at": iso(now)}, "result": None}, req)
         self.publish(self.path(oid, "state"), state, prior, before=lambda: check_time(req, self.clock()))
+        return self.read(oid)
+
+    def review_effect(self, oid, revision):
+        self.guard()
+        rec = self.read(oid)
+        req, prior = rec["request"], rec["state"]
+        need(prior["status"] == "uncertain" and prior["revision"] == revision
+             and req["operation_type"] in MUTATING_ACTIONS | {"reconcile-apply"},
+             "not-an-uncertain-effect")
+        now = self.clock()
+        need(now >= timestamp(prior["updated_at"]), "clock-uncertain")
+        state = validate_state({**prior, "status":"reviewed", "revision":4, "updated_at":iso(now)}, req)
+        self.publish(self.path(oid, "state"), state, prior)
         return self.read(oid)
 
     def finish(self, oid, claim, status, code, result=None, before=None):

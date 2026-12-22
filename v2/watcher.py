@@ -453,14 +453,14 @@ def run_inventory(executable, connectivity=False, vm_probe=False, timeout=TIMEOU
         process.wait()
 
 
-def observe(connectivity=False, vm_probe=False):
+def observe(connectivity=False, vm_probe=False, *, inventory_timeout=TIMEOUT):
     need(os.geteuid() == 0, "observer-requires-root")
     node, mode, eligible, membership = deployment()
     first = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     desired_attachments = attachment_manager.list_definitions()
     owners = attachment_manager.guest_owners() if desired_attachments else {}
     before = registration_manifest()
-    raw = run_inventory(trusted_cli(), connectivity, vm_probe)
+    raw = run_inventory(trusted_cli(), connectivity, vm_probe, timeout=inventory_timeout)
     after = registration_manifest()
     second = cm.list_definitions(cm.DEFAULT_DIRECTORY)
     need(fingerprint(first) == fingerprint(second), "catalog-changed-during-poll")
