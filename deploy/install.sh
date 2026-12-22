@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Fresh standalone installation from a reviewed complete repository checkout.
+set -Eeuo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+[[ $EUID == 0 && -t 0 ]] || { echo 'Run interactively as root on Proxmox.'; exit 1; }
+sha256sum -c deploy/SHA256SUMS
+command -v pct
+command -v mount.cifs
+/usr/bin/python3 -E -s -c 'import uvicorn,h11'
+node=$(cd v2; /usr/bin/python3 -B -c 'import config_manager as c; print(c.check_standalone())')
+echo "Verified standalone node: $node"
+units=(pveshare-api.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-queue-worker.service)
+die(){ echo "$*" >&2; exit 1; }
+for p in /opt/pveshare-api /opt/pveshare-watcher /etc/pveshare-api /etc/share_manager /etc/pve/share-manager /usr/local/sbin/pveshare /run/pveshare-api; do
+  [[ ! -e $p && ! -L $p ]] || die "Existing installation path: $p"
+done
+for unit in "${units[@]}" pveshare-watcher.service; do
+  [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || die "Existing unit: $unit"
+done
+! getent passwd pveshare-api >/dev/null || die 'Existing API account'
+! getent group pveshare-api >/dev/null || die 'Existing API group'
+read -rp 'Create a new WebApp CT now? [y/N]: ' create
+if [[ $create == y ]]; then bash webapp/install-webapp-lxc.sh; fi
+read -rp 'Bootstrapped WebApp CTID: ' ct
+bash webapp/install-webapp-lxc.sh --verify "$ct"
+read -rp 'Proxmox management IPv4: ' host
+read -rp 'WebApp CT IPv4: ' client
+read -rp 'Browser origin (e.g. https://shares.example.internal, no trailing slash): ' origin
+read -rp "Automatic enrollment URL [http://$client:8080, or manual]: " url
+url=${url:-http://$client:8080}
+[[ $url == manual || $url == "http://$client:8080" ]] || die 'Use the direct private CT origin or manual.'
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+/usr/bin/python3 - "$host" "$client" "$node" "$origin" "$url" "$tmp/nodes.json" <<'PY'
+import ipaddress,json,sys,urllib.parse
+host,client,node,origin,url,out=sys.argv[1:]
+a,b=map(ipaddress.IPv4Address,(host,client))
+assert a!=b
+assert all(any(x in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')) for x in (a,b))
+o=urllib.parse.urlsplit(origin)
+assert o.scheme in ('http','https') and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
+cfg={'transport':'http','nodes':[] if url!='manual' else [{'node':node,'host':host,'port':9080}], 'enable_writes':True,'write_origin':origin}
+if url!='manual':
+    cfg['registration']={'enabled':True,'allowed_cidrs':[host+'/32']}
+else: cfg['anchor']=node
+with open(out,'w') as f: json.dump(cfg,f)
+PY
+ip -4 addr show | grep -F "inet $host/" >/dev/null
+pct exec "$ct" -- ip -4 addr show | grep -F "inet $client/" >/dev/null
+pct exec "$ct" -- sh -ec 'for p in /opt/pveshare-web/dashboard /etc/pveshare-web/nodes.json /etc/init.d/pveshare-web /etc/conf.d/pveshare-web; do test ! -e "$p" && test ! -L "$p"; done'
+echo 'Confirm private firewall access: CT -> host:9080; host -> CT:8080 for enrollment; browser ingress restricted to trusted Traefik/admin.'
+read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
+[[ $answer == INSTALL ]] || die 'Cancelled'
+trap 'echo "Install interrupted. Run deploy/cleanup.sh for inventory; no automatic destructive rollback." >&2' ERR
+install -d -m 0755 /opt/pveshare-api
+install -d -m 0700 /etc/share_manager /etc/share_manager/shares /etc/share_manager/credentials /etc/pveshare-api
+mkdir -p /etc/pve/share-manager/{shares,attachments,attachment-definitions,operations}
+install -m 0755 v2/pve_share_manager.sh /opt/pveshare-api/pve_share_manager.sh
+ln -s /opt/pveshare-api/pve_share_manager.sh /usr/local/sbin/pveshare
+for src in v2/*.py; do
+  [[ ${src##*/} == test_* ]] || install -m 0644 "$src" /opt/pveshare-api/
+done
+useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pveshare-api
+printf 'PVESHARE_API_BIND=%s\nPVESHARE_API_NODE=%s\nPVESHARE_API_PORT=9080\nPVESHARE_API_CLIENT=%s\n' "$host" "$node" "$client" > /etc/pveshare-api/api.conf
+for unit in "${units[@]}"; do
+  case "$unit" in
+    pveshare-api.service)
+      sed 's@/opt/pveshare-watcher/node_api.py @/opt/pveshare-api/node_api_http.py @;s@--port ${PVESHARE_API_PORT}@--port ${PVESHARE_API_PORT} --client-ip ${PVESHARE_API_CLIENT} --enable-writes@;s@Requires=pveshare-api-broker.socket@Requires=pveshare-api-broker.socket pveshare-write-broker.socket@;s@authenticated node read API@private HTTP node API@' "v2/systemd/$unit" > "$tmp/$unit";;
+    pveshare-queue-worker.service)
+      cat > "$tmp/$unit" <<'UNIT'
+[Unit]
+Description=PVE Share Manager standalone queue worker
+After=pve-cluster.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -E -s -B /opt/pveshare-api/queue_worker.py run
+User=root
+UMask=0077
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+      ;;
+    *) sed 's@/opt/pveshare-watcher/@/opt/pveshare-api/@g' "v2/systemd/$unit" > "$tmp/$unit";;
+  esac
+  install -m 0644 "$tmp/$unit" "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+systemctl enable --now pveshare-api-broker.socket pveshare-write-broker.socket pveshare-queue-worker.service pveshare-api.service
+pct exec "$ct" -- mkdir -p /opt/pveshare-web/dashboard/public
+for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs public/index.html public/app.js public/style.css; do
+  pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
+done
+pct push "$ct" webapp/pveshare-web.openrc /etc/init.d/pveshare-web --perms 0755
+printf 'PVESHARE_WEB_BIND=0.0.0.0\nPVESHARE_WEB_PORT=8080\n' > "$tmp/web.conf"
+pct push "$ct" "$tmp/web.conf" /etc/conf.d/pveshare-web --perms 0644
+pct push "$ct" "$tmp/nodes.json" /etc/pveshare-web/nodes.json --perms 0644
+pct exec "$ct" -- sh -ec 'chown -R root:root /opt/pveshare-web/dashboard; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-update add pveshare-web default; rc-service pveshare-web start'
+if [[ $url != manual ]]; then
+  for attempt in {1..10}; do
+    if /usr/bin/python3 -B /opt/pveshare-api/register_watcher.py --webapp-url "$url" --node-api-ip "$host"; then break; fi
+    [[ $attempt != 10 ]] || die 'Enrollment failed; inspect services.'
+    sleep 2
+  done
+fi
+bash deploy/smoke.sh "$ct" "$node" "$origin"
+echo "PASS: standalone install and HTTP smoke tests. CT=$ct"
