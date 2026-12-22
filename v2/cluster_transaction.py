@@ -56,6 +56,7 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
         "queue-list": set(),
         "queue-get": {"operation_id"},
         "queue-enqueue-preview": {"request", "approval_digest"},
+        "queue-expire-preview": {"operation_id","revision"},
         "queue-claim-preview": {"operation_id", "revision", "worker_id", "boot_id"},
         "queue-finish-preview": {"operation_id", "claim", "status", "code", "result"},
     }
@@ -86,7 +87,12 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
                           expected,lambda: (guard() and expected))}
     store=q.Store(queue_root,expected.node,guard,lambda:cm.list_definitions(directory))
     if cmd == "queue-list":
-        return store.list()
+        listing=store.list()
+        return {"errors":listing["errors"],"operations":[
+            {"operation_id":r["request"]["operation_id"],"operation_type":r["request"]["operation_type"],
+             "requested_at":r["request"]["requested_at"],"scope":r["request"]["scope"],
+             "state":{k:r["state"].get(k) for k in ("status","revision","claim","result_code","updated_at")},
+             "expired_pending":r["expired_pending"]} for r in listing["operations"]]}
     if cmd == "queue-get":
         return {"operation":store.read(message["operation_id"])}
     if cmd == "queue-enqueue-preview":
@@ -96,6 +102,8 @@ def dispatch(message, deadline, *, read_scope=cc.scope, directory=cm.DEFAULT_DIR
         return {"operation":store.enqueue(req,message["approval_digest"])}
     rec=store.read(message["operation_id"])
     cm.require(rec["request"]["operation_type"]=="reconcile-preview","only-preview-supported")
+    if cmd == "queue-expire-preview":
+        return {"operation":store.update(message["operation_id"],message["revision"],"expired")}
     if cmd == "queue-claim-preview":
         return {"operation":store.claim(message["operation_id"],message["revision"],message["worker_id"],message["boot_id"])}
     # Only valid result/state transitions are accepted by Store, which rechecks
