@@ -146,7 +146,10 @@ fi
 systemctl daemon-reload
 systemctl enable --now pveshare-api-broker.socket pveshare-write-broker.socket pveshare-queue-worker.service pveshare-api.service
 if [[ $node_only == 0 ]]; then
-pct exec "$ct" -- mkdir -p /opt/pveshare-web/dashboard/public
+# The parent umask is 077; root-owned application directories must be
+# traversable by the dedicated unprivileged WebApp account.
+pct exec "$ct" -- mkdir -m 0755 /opt/pveshare-web/dashboard
+pct exec "$ct" -- mkdir -m 0755 /opt/pveshare-web/dashboard/public
 for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs public/index.html public/app.js public/style.css; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
@@ -154,7 +157,7 @@ pct push "$ct" webapp/pveshare-web.openrc /etc/init.d/pveshare-web --perms 0755
 printf 'PVESHARE_WEB_BIND=0.0.0.0\nPVESHARE_WEB_PORT=8080\n' > "$tmp/web.conf"
 pct push "$ct" "$tmp/web.conf" /etc/conf.d/pveshare-web --perms 0644
 pct push "$ct" "$tmp/nodes.json" /etc/pveshare-web/nodes.json --perms 0644
-pct exec "$ct" -- sh -ec 'chown -R root:root /opt/pveshare-web/dashboard; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-update add pveshare-web default; rc-service pveshare-web start'
+pct exec "$ct" -- sh -ec 'chown -R root:root /opt/pveshare-web/dashboard; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; su -s /bin/sh -c "test -r /opt/pveshare-web/dashboard/server.mjs && test -r /opt/pveshare-web/dashboard/public/index.html && test -r /etc/pveshare-web/nodes.json" pveshare-web; rc-update add pveshare-web default; rc-service pveshare-web start'
 fi
 if [[ $url != manual ]]; then
   for attempt in {1..10}; do

@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch, Mock
 import json
@@ -80,6 +81,27 @@ die() { echo "$*"; exit 1; }
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             if expected:
                 self.assertIn("(24/24)", result.stdout)
+
+
+    def test_dashboard_directories_are_traversable_with_private_umask(self):
+        script = (ROOT / "install.sh").read_text()
+        commands = "\n".join(line for line in script.splitlines()
+                             if line.startswith('pct exec "$ct" -- mkdir'))
+        self.assertEqual(len(commands.splitlines()), 2)
+        setup = r'''set -eu
+umask 077
+ct=110
+pct() {
+    [[ $1 == exec && $2 == 110 && $3 == -- && $4 == mkdir ]]
+    shift 3
+    mkdir "$2" "$3" "$base$4"
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "opt/pveshare-web").mkdir(parents=True)
+            subprocess.run(["bash", "-c", "base=$1\n"+setup+commands, "_", tmp], check=True)
+            for rel in ("opt/pveshare-web/dashboard", "opt/pveshare-web/dashboard/public"):
+                self.assertEqual((Path(tmp)/rel).stat().st_mode & 0o777, 0o755)
 
 
 class ClientTests(unittest.TestCase):
