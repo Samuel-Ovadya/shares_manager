@@ -13,7 +13,7 @@ function rows(id,data,width,empty) {
 function time(s){return s?new Date(s).toLocaleString():'Unknown';}
 function state(s,current){if(!current)return pill('Unverified','warn');return pill(label(s),s==='matching'?'good':s==='conflict'?'bad':'neutral');}
 function clear(message){
-  last=null;if(writeEnabled){el('create-share').querySelector('button').disabled=true;el('create-attachment').querySelector('button').disabled=true;}['node-count','share-count','mount-count','attachment-count'].forEach(x=>set(x,'—'));
+  last=null;if(writeEnabled){el('create-share').querySelector('button').disabled=true;el('attach-submit').disabled=true;}['node-count','share-count','mount-count','attachment-count'].forEach(x=>set(x,'—'));
   set('node-detail','Membership unverified');set('timestamp','No current observations');set('mode','No verified live inventory');
   rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
 }
@@ -407,6 +407,7 @@ el('attach-vmid').addEventListener('change',()=>{
   refreshAttachmentOptions(last);
 });
 function refreshAttachmentOptions(data){
+  el('refresh-guests').disabled=guestLoading||writeBusy;
   const members=memberNodes(data),guest=guestInventory?.find(g=>g.vmid===el('attach-vmid').value);
   if(guest&&!attachSelected)attachSelected=new Set([guest.node]);
   const selected=attachSelected??new Set();
@@ -414,7 +415,7 @@ function refreshAttachmentOptions(data){
     const owner=members.find(n=>n.node===guest?.node&&n.current);
     const shares=guest?guestShares.filter(s=>shareCovers(s,selected)):[];
     options(el('attach-share'),shares.map(s=>[s.id,s.name??s.id]));
-    el('create-attachment').querySelector('button').disabled=writeBusy||guestLoading||!!guestLoadError||!owner||!validSelection(data,selected)||!shares.length;
+    el('attach-submit').disabled=writeBusy||guestLoading||!!guestLoadError||!owner||!validSelection(data,selected)||!shares.length;
     set('attach-note',guestLoading?'Loading guest inventory…':guestLoadError??(guestInventory?.length===0?'No guests found on verified nodes.':!guest?'Select a guest first.':!owner?'Current owner unavailable.':!shares.length?'Assign a share to every selected node first.':'Share must be provisioned on each allowed node.'));
   };
   nodeChecklist(el('attach-nodes'),guest?members:[],selected,sync,new Set(guest?[guest.node]:[]));
