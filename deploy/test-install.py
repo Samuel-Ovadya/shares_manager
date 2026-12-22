@@ -44,6 +44,23 @@ absent_unit "$unit"
                 self.assertEqual(result.returncode == 0, scenario == "absent" or (scenario.startswith("instance_") and "@." not in unit), (unit, scenario))
 
 
+class BootstrapTests(unittest.TestCase):
+    def test_native_create_has_scoped_umask(self):
+        # Execute the actual creation block with a fake pct, never a real guest.
+        script = (ROOT.parent / "webapp/install-webapp-lxc.sh").read_text()
+        start = script.index("(\n    umask 022\n")
+        end = script.index("\npct start", start)
+        block = script[start:end]
+        setup = r'''set -eu
+umask 077
+id=110 volume=template bootstrap_ram=256 root_storage=local-lvm disk=2 net=dhcp tag=pveshare-web-bootstrap
+pct() {
+    [[ $1 == create && $(umask) == 0022 ]]
+}
+'''
+        subprocess.run(["bash", "-c", setup + block + '\n[[ $(umask) == 0077 ]]'], check=True)
+
+
 class ClientTests(unittest.TestCase):
     def test_validated_address_and_bound_http(self):
         cfg = "PVESHARE_API_CLIENT=10.0.0.3\nPVESHARE_API_BIND=10.0.0.2\n"

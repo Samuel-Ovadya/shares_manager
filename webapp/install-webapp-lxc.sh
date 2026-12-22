@@ -137,9 +137,14 @@ before=$(snapshot)
 if (( download )); then pveam download "$tmpl_storage" "$template"; fi
 # No reuse, clone, host network adjustment, or automatic deletion on failure.
 trap 'printf "Bootstrap interrupted/failed. Inspect new CTID %s; nothing will be destroyed automatically.\n" "$id" >&2' ERR
-pct create "$id" "$volume" --hostname pveshare-web --ostype alpine \
-    --unprivileged 1 --cores 1 --memory "$bootstrap_ram" --swap 0 --rootfs "$root_storage:$disk" \
-    --net0 "$net" --onboot 0 --tags "$tag"
+# The parent deployment uses umask 077 for private configuration.
+# pct creates host-side directories that unprivileged mapped root must traverse.
+(
+    umask 022
+    pct create "$id" "$volume" --hostname pveshare-web --ostype alpine \
+        --unprivileged 1 --cores 1 --memory "$bootstrap_ram" --swap 0 --rootfs "$root_storage:$disk" \
+        --net0 "$net" --onboot 0 --tags "$tag"
+)
 pct start "$id"
 pct exec "$id" -- /bin/sh -ec '
     # Stable distribution repositories only; apk verifies signed packages.
