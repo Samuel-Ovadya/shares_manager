@@ -20,7 +20,7 @@ BLOCK_REASONS = {"guest-not-stopped", "guest-owner-changed", "guest-owner-not-al
     "guest-path-still-referenced", "vm-device-still-referenced", "vm-mapping-still-referenced",
     "attachment-unit-remains", "attachment-unit-active-or-overridden", "attachment-unit-identity-mismatch",
     "attachment-unit-state-unverified", "attachment-unit-absence-unverified",
-    "attachment-startup-not-inactive", "attachment-still-attached", "attachment-inventory-unverified",
+    "attachment-startup-not-inactive", "attachment-still-attached", "attachment-runtime-still-present", "attachment-inventory-unverified",
     "attachment-identity-unverified", "attachment-not-desired", "attachment-detach-not-desired",
     "share-not-mounted", "share-not-registered"}
 ENV = share_apply.ENV
@@ -211,14 +211,19 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                          "attachment-detach-not-desired")
                     if row is not None:
                         inactive(row)
-                    check_stopped(record)
                     if action=="attachment-detach":
+                        check_stopped(record)
                         need(row is not None,"attachment-not-registered")
                         if not row["configured"]:
                             check_no_device(record,share,node)
                             return "succeeded","attachment-already-detached",result
                     else:
+                        # Metadata-only removal never modifies a guest. Do not
+                        # require a shutdown when the configuration, mapping and
+                        # startup unit are already absent. Known live runtime
+                        # evidence still prevents removal.
                         need(row is None or not row["configured"],"attachment-still-attached")
+                        need(row is None or row["runtime"] in ("absent","unknown"),"attachment-runtime-still-present")
                         check_no_device(record,share,node)
                         check_no_unit(record)
                         check_owner()

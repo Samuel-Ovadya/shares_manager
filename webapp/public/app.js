@@ -587,7 +587,7 @@ function attachmentActions(n,a,mode){
   if(effects&&(verified||a.registration==='not-observed')){
     const b=document.createElement('button');b.className='secondary';b.textContent='Remove attachment';b.disabled=writeBusy;
     b.addEventListener('click',()=>writeFlow(async()=>{
-      if(!window.confirm('Remove this attachment? The guest must be stopped. Startup will be disabled and the device detached if configured. No guest or NAS files will be deleted.'))return;
+      if(!window.confirm('Remove this attachment? Startup will be disabled and the device detached if configured. '+(a.configured===true?'The guest must be stopped for detachment. ':'An already detached definition can be removed without stopping the guest. ')+'No guest or NAS files will be deleted.'))return;
       if(verified&&typeof a.configured!=='boolean')throw Error('Attachment device state is unverified');
       const next=a.desired_attached||a.startup_enabled?await policy(false,false):base;
       if(verified){
