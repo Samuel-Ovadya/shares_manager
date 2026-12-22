@@ -138,5 +138,30 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(c.request.call_args.args[2]["Origin"], "http://wrong.invalid")
 
 
+    def test_reuse_only_decommissioned_test_share(self):
+        sid = "a" * 32
+        c = Mock(node="myEnv")
+        record = {"id":sid, "name":"docker", "server":"100.64.0.6",
+                  "revision":3, "distribution":"selected-nodes",
+                  "nodes":{"myEnv":{"mount_policy":"on-demand"}}}
+        c.op.return_value = {"shares":[record]}
+        share = {"id":sid,"registration":"absent","service_enabled":None,"desired_revision":3}
+        attached = {"share_id":sid,"registration":"not-observed","configured":None,
+                    "service_enabled":None,"desired_attached":False,"startup_enabled":False}
+        view = {"node":"myEnv","current":True,"complete_for_absence":True,
+                "catalog_matches":True,"shares":[share],"attachments":[attached]}
+        c.call.return_value = {"mode":"standalone","nodes":[view]}
+        self.assertEqual(client.check_reuse(c,sid,"docker","100.64.0.6")["revision"],3)
+        with self.assertRaises(AssertionError):
+            client.check_reuse(c,sid,"other","100.64.0.6")
+        for item,key,value in [(share,"registration","present"),(view,"current",False),
+                               (attached,"desired_attached",True),(attached,"registration","present")]:
+            old=item[key]
+            item[key]=value
+            with self.assertRaises(AssertionError):
+                client.check_reuse(c,sid,"docker","100.64.0.6")
+            item[key]=old
+
+
 if __name__ == "__main__":
     unittest.main()

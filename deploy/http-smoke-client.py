@@ -95,16 +95,50 @@ def smoke(c, mode):
         print("PASS: desired catalog creation/revision, durable queue and worker preview")
 
 
+def lifecycle_record(c, sid, name, server):
+    records = c.op("catalog")["shares"]
+    record = next((r for r in records if r["id"] == sid), None)
+    assert record is not None, "Desired share is absent"
+    assert record["name"] == name and record["server"] == server, "SMB endpoint mismatch"
+    assert record["distribution"] == "selected-nodes" and record["nodes"] == {
+        c.node: {"mount_policy": "on-demand"}}, "Not a local on-demand test share"
+    return record
+
+
+def check_reuse(c, sid, name, server):
+    record = lifecycle_record(c, sid, name, server)
+    dashboard = c.call("/api/v1/dashboard")
+    assert dashboard["mode"] == "standalone", "Reuse test requires standalone mode"
+    node = next(n for n in dashboard["nodes"] if n["node"] == c.node)
+    assert node["current"] and node["complete_for_absence"] and node["catalog_matches"], (
+        "No complete, current matching catalog observation")
+    row = next(r for r in node["shares"] if r["id"] == sid)
+    assert row["registration"] == "absent" and row["service_enabled"] is not True, (
+        "Share is still registered or startup-enabled")
+    assert row["desired_revision"] == record["revision"], "Catalog revision changed"
+    for attachment in node["attachments"]:
+        if attachment["share_id"] == sid:
+            assert (attachment["registration"] == "not-observed" and not attachment["configured"]
+                    and attachment["desired_attached"] is False and attachment["startup_enabled"] is False
+                    and not attachment["service_enabled"]), "Share still has an active or desired attachment"
+    return record
+
+
 def lifecycle(c, phase, sid, name, server, typ, guest, path):
     if phase == "create":
         r = c.op("create-share", share_id=sid, name=name, server=server, policy="on-demand")
         assert r["share"]["id"] == sid
         print("Created disposable desired share", sid)
         return
+    if phase == "reuse":
+        record = check_reuse(c, sid, name, server)
+        print("Reusing decommissioned desired share", sid, "revision", record["revision"], flush=True)
+        return
     assert phase == "cycle"
     aid = secrets.token_hex(16)
     print("Disposable attachment ID:", aid, flush=True)
-    rev = ar = 1
+    rev = lifecycle_record(c, sid, name, server)["revision"]
+    ar = 1
 
     def share(action):
         return c.submit(c.op("prepare-action", share_id=sid, expected_revision=rev, action=action))
