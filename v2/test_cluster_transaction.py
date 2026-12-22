@@ -69,3 +69,12 @@ class NativeTransactionTests(unittest.TestCase):
         self.assertTrue(result["processed"])
         self.assertEqual(result["operation"]["state"]["status"],"succeeded")
         self.assertEqual(self.call("queue-get",operation_id=req["operation_id"])["operation"]["state"]["result_code"],"preview-generated")
+
+
+    def test_effect_reservation_blocks_running_and_uncertain_across_nodes(self):
+        for status in ("running","uncertain"):
+            records=[{"request":{"operation_type":"share-mount","target_node":"pve02"},"state":{"status":status}}]
+            with self.assertRaises(cm.ConfigError):
+                ct.effect_reservation_clear(records)
+        ct.effect_reservation_clear([{"request":{"operation_type":"share-mount"},"state":{"status":"succeeded"}}])
+        ct.effect_reservation_clear([{"request":{"operation_type":"reconcile-preview"},"state":{"status":"uncertain"}}])
