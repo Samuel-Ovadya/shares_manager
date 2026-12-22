@@ -50,3 +50,22 @@ class NativeTransactionTests(unittest.TestCase):
         with self.assertRaises(cm.ConfigError):
             w.cluster_metadata({"command":"prepare-action","node":NODE,"share_id":old["id"],"expected_revision":1,"action":"share-mount"},read_scope=lambda:self.scope,catalog=lambda:[old],transaction=txn)
         self.assertEqual(txn.call_count,1)
+
+    def test_preview_worker_claims_and_finishes_real_queue(self):
+        import cluster_preview_worker as worker
+        import watcher
+        self.call("publish-share",candidate=self.record,expected_revision=0)
+        req=q.prepare([self.record],NODE,self.record["id"])
+        self.call("queue-enqueue-preview",request=req,approval_digest=q.digest(req))
+        def transaction(message):
+            return {"ok":True,**ct.dispatch(message,100,read_scope=lambda:self.scope,
+                         directory=self.directory,queue_root=self.root,clock=lambda:0)}
+        observation={"ok":True,"read_only":True,"node":NODE,"mode":"clustered",
+                     "catalog_fingerprint":watcher.fingerprint([self.record]),
+                     "observed_at":q.iso(q.utcnow()),"warning_count":0,
+                     "shares":[{"id":self.record["id"],"desired_revision":1,"findings":[]}],"attachments":[]}
+        result=worker.consume(NODE,"1"*32,"2"*32,transaction=transaction,
+                              observe=lambda *_:{**observation,"observed_at":q.iso(q.utcnow())},catalog=lambda:[self.record],read_scope=lambda:self.scope)
+        self.assertTrue(result["processed"])
+        self.assertEqual(result["operation"]["state"]["status"],"succeeded")
+        self.assertEqual(self.call("queue-get",operation_id=req["operation_id"])["operation"]["state"]["result_code"],"preview-generated")
