@@ -16,4 +16,4 @@ Reference: Proxmox VE administration guide, pmxcfs special status files (https:/
 
 Next: validate on real PVE (standalone regression plus real cluster fixture), then enrich owner-dependent and forced-placement readiness without mutating assignments. Clustered writer and queue coordination remain separate design work.
 
-Standalone live validation (administrator output, 2026-12-20): pinned checksums passed; two read-only polls on myEnv succeeded with membership null, stable catalog fingerprint, complete inventory, zero warnings, matching active share, and unchanged attached/detached VM observations. Guest runtime was unknown because VM probes were not requested; credential provisioning remained unverified. No actual cluster was tested.
+Standalone live validation (administrator output, 2026-12-20): pinned checksums passed; two read-only polls on node-a succeeded with membership null, stable catalog fingerprint, complete inventory, zero warnings, matching active share, and unchanged attached/detached VM observations. Guest runtime was unknown because VM probes were not requested; credential provisioning remained unverified. No actual cluster was tested.
