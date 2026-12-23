@@ -17,11 +17,11 @@ class RegistrationTests(unittest.TestCase):
         conn=factory.return_value
         response=conn.getresponse.return_value
         response.status=200
-        response.read.return_value=b'{"ok":true,"node":"myEnv","registered":true,"changed":true}'
-        self.assertTrue(reg.register("http://192.0.2.30:8080","192.0.2.21","myEnv",factory)["registered"])
+        response.read.return_value=b'{"ok":true,"node":"node-a","registered":true,"changed":true}'
+        self.assertTrue(reg.register("http://192.0.2.30:8080","192.0.2.21","node-a",factory)["registered"])
         factory.assert_called_once_with("192.0.2.30",8080,timeout=8,source_address=("192.0.2.21",0))
         self.assertEqual(conn.request.call_args.args[:2],("POST","/api/v1/nodes/register"))
         conn.close.assert_called_once()
         response.status=302
         with self.assertRaises(cm.ConfigError):
-            reg.register("http://192.0.2.30:8080","192.0.2.21","myEnv",factory)
+            reg.register("http://192.0.2.30:8080","192.0.2.21","node-a",factory)
