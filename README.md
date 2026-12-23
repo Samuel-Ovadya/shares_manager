@@ -85,7 +85,7 @@ For existing installations, update the same executable referenced by existing se
 - v2/operation_queue.py, queue_worker.py — durable requests/results and independent worker.
 - v2/startup_guard.py, startup_apply.py, share_apply.py, share_teardown.py, attachment_apply.py, attachment_startup.py — guarded lifecycle actions.
 - v2/systemd/, v2/test_*.py, v2/live-*.sh — units, isolated and administrator-reviewed live test scripts.
-- Earlier root-level shell scripts are retained for reference; do not mix their configuration assumptions or treat PVEUI_share_manager.sh as the new web application.
+- The supported entry points are `deploy/install.sh` for the WebApp and node services, and `v2/pve_share_manager.sh` for the node CLI.
 
 See the [feature tracker and live validation record](docs/development-status.md) for exact status and outstanding tests.
 
