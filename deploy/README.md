@@ -58,7 +58,7 @@ Run `python3 deploy/test-migration.py` for isolated orchestration and failure-pa
 
 ### Existing validated installations
 
-The final main branch contains the same runtime payload as the last tested development revision. To move an existing clean checkout to main, fetch and switch branches; do not reinstall or remove the WebApp CT, credentials or catalog. Use the guarded attachment placement updater only if the installed code needs updating. Always quiesce operations first. The older per-feature update commands below document incremental development upgrades, not a required sequence for new installs.
+The final main branch contains the same runtime payload as the last tested development revision. To move an existing clean checkout to main, fetch and switch branches; do not reinstall or remove the WebApp CT, credentials or catalog. Use the guarded attachment placement updater only if the installed code needs updating. Always quiesce operations first.
 
 ### Recover from DHCP or repository connectivity delay
 
@@ -90,13 +90,10 @@ After creating a desired share definition, select **Provision credentials** in t
 
 **Transport:** passwords are in plaintext on the private HTTP WebApp-to-node link, as explicitly chosen for this deployment. Use HTTPS via trusted Traefik for browser access. Do not log request bodies at any proxy and restrict direct WebApp and node API access to trusted systems.
 
-For an existing standalone installation from the web-write branch, run `git pull --ff-only && bash deploy/update-credential-ui.sh CTID` from the checkout. The updater preserves installed configuration, queue, registry and credentials; it backs up the changed files, restarts only the WebApp, and relies on socket activation to load updated broker code at the next request. No cluster upgrade is performed by this script.
 
 
 ### Live controls and automatic registration
 
-For the standalone web-write deployment with the previous worker revision:
-`git pull --ff-only && bash deploy/update-live-controls.sh CTID`. Quiesce operations first; this updater backs up the code, stops ingress, refuses a queued/running operation, and restarts the worker and WebApp. It preserves existing origins, catalog, registry, and credentials. New auto-registration may create local registration/unit records once the worker restarts.
 
 - The watcher identifies eligible new share registrations after credential provisioning, and new attachment registrations once the associated node share is registered. The guarded worker enqueues them under the existing standalone/native cluster queue contracts. It checks local metadata for potential registrations every 20 seconds while idle, then observes base state only when needed. It does not poll NAS connectivity or VM agents. No observation-triggered mount, unmount, attach, detach, or replay of failed/uncertain actions. Explicit Attach may first mount its dependency; experimental owner-change mounting is described below. Inspect registration to see a terminal result and explicitly retry a blocked/failed/expired/cancelled registration after review.
 - All visible browser tabs refresh base inventory every ten seconds (plus after operations and when becoming visible). Mount and attachment switches are derived from observed mount/configuration states, not desired policy or a cached click. Attachment runtime is separately reported; unknown evidence disables controls.
@@ -106,7 +103,6 @@ For the standalone web-write deployment with the previous worker revision:
 
 ### Assigned node checklist
 
-For an existing standalone live-controls deployment: `git pull --ff-only && bash deploy/update-node-selection.sh CTID`. The compatibility entry point delegates to the attachment placement updater, which backs up and updates the broker, idle worker and WebApp modules. No catalog migration, guest state changes, or origin changes are performed by this upgrade.
 
 Create a share using the Assigned nodes checklist (standalone requires the only node). A single desired definition is written with all selected node names, validated against verified membership. After creation and after adding nodes in Edit, the WebApp opens an SMB credential prompt for the selected currently reachable nodes. One submission sends credentials independently to each named node and reports successful/failed targets. Offline/unavailable assigned nodes remain desired; provision them when reachable. Each node's existing watcher and queue worker automatically register after local credentials are available. No credentials enter cluster config or queue; same private HTTP transport limitation applies.
 
