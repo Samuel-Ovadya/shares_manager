@@ -18,9 +18,9 @@ test('explicit attach mounts Auto/Always first, respects Manual, and reports par
   const sid='a'.repeat(32),aid='b'.repeat(32);
   const share={id:sid,name:'docker',registration:'present',identity_matches:true,assignment:'assigned',
     desired_revision:5,mount_state:'absent',mount_policy:'on-demand'};
-  const node={node:'myEnv',current:true,shares:[share]};
-  const attachment={id:aid,share_id:sid,vmid:'111',type:'lxc',owner_node:'myEnv',registration:'present',
-    desired_revision:7,configured:false,service_enabled:false,desired_attached:true,startup_enabled:false,allowed_nodes:['myEnv']};
+  const node={node:'node-a',current:true,shares:[share]};
+  const attachment={id:aid,share_id:sid,vmid:'111',type:'lxc',owner_node:'node-a',registration:'present',
+    desired_revision:7,configured:false,service_enabled:false,desired_attached:true,startup_enabled:false,allowed_nodes:['node-a']};
   let failMount=false,failAttach=false;
   const context={document,window:{confirm:()=>true},recordAction:async(base,command,action)=>{
     calls.push({action,...base});
