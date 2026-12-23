@@ -141,7 +141,7 @@ class ClientTests(unittest.TestCase):
     def test_reuse_only_decommissioned_test_share(self):
         sid = "a" * 32
         c = Mock(node="myEnv")
-        record = {"id":sid, "name":"docker", "server":"100.64.0.6",
+        record = {"id":sid, "name":"docker", "server":"203.0.113.6",
                   "revision":3, "distribution":"selected-nodes",
                   "nodes":{"myEnv":{"mount_policy":"on-demand"}}}
         c.op.return_value = {"shares":[record]}
@@ -151,15 +151,15 @@ class ClientTests(unittest.TestCase):
         view = {"node":"myEnv","current":True,"complete_for_absence":True,
                 "catalog_matches":True,"shares":[share],"attachments":[attached]}
         c.call.return_value = {"mode":"standalone","nodes":[view]}
-        self.assertEqual(client.check_reuse(c,sid,"docker","100.64.0.6")["revision"],3)
+        self.assertEqual(client.check_reuse(c,sid,"docker","203.0.113.6")["revision"],3)
         with self.assertRaises(AssertionError):
-            client.check_reuse(c,sid,"other","100.64.0.6")
+            client.check_reuse(c,sid,"other","203.0.113.6")
         for item,key,value in [(share,"registration","present"),(view,"current",False),
                                (attached,"desired_attached",True),(attached,"registration","present")]:
             old=item[key]
             item[key]=value
             with self.assertRaises(AssertionError):
-                client.check_reuse(c,sid,"docker","100.64.0.6")
+                client.check_reuse(c,sid,"docker","203.0.113.6")
             item[key]=old
 
 
