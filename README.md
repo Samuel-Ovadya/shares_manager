@@ -23,6 +23,10 @@ and runs an HTTP smoke test. For write and real SMB/guest lifecycle tests, follo
 The node API and WebApp use private HTTP with no built-in authentication; restrict direct network access
 and protect browser ingress with your reverse proxy. Cluster mode is experimental.
 
+## Migrate standalone to a cluster
+
+The experimental [two-phase migration procedure](deploy/README.md#convert-standalone-to-the-first-node-of-a-new-cluster-experimental) converts the existing standalone node into the first node of a newly created Proxmox cluster. It preserves the existing WebApp LXC, catalogs, local credentials, guest configuration and mounts. The procedure does not support joining that standalone node to an already existing cluster. Real multi-node behavior is not validated yet.
+
 ## Using the WebApp
 
 - Create a share definition, assign nodes and provision SMB credentials. The worker registers eligible shares automatically.

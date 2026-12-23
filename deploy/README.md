@@ -25,6 +25,37 @@ The manifest covers the deployment payload and scripts; obtain the checkout from
 Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, add its management IP as an exact /32 to the WebApp registration allowlist and restart the WebApp, then run `bash deploy/install.sh --clustered-node` on that host. Enter the existing WebApp CT's direct private IP/URL; do not create another CT. The node-only path preserves the shared catalog. With manual enrollment, add each endpoint to the WebApp configuration instead. All nodes must use the same version. Provision SMB credentials per assigned node using the WebApp credential dialog with cluster effects enabled, or locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered`. Cluster UI provisioning is not live-validated. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
 
 
+
+### Convert standalone to the first node of a new cluster (experimental)
+
+Use the two-phase in-place migration only when creating a **new Proxmox cluster on the original standalone node**, not joining an existing cluster. The installed runtime must match this checkout. Keep the original node name, management IP, WebApp CT and its IP. Take independent Proxmox guest/configuration backups too.
+
+1. Before creating the cluster, restrict browser ingress (including direct access) for the entire maintenance window. Keep the host-to-CT test route available. Do not make concurrent guest, CLI, mount or catalog changes. Run:
+
+   ```bash
+   bash deploy/migrate-to-cluster.sh --prepare CTID
+   ```
+
+   Enter `PREPARE`. The script verifies the installed payload and original membership, refuses pending/uncertain work or pending automatic registrations, closes ingress and pauses the project services and their startup entries. The CT itself stays running. Existing NAS mounts, guest configurations and their startup units are untouched. A root-only backup is retained at `/root/pveshare-cluster-migration`. It contains local credentials; never publish or share it.
+
+2. Create the new cluster on the original node using the normal Proxmox procedure. Do not add another node yet. Verify that the original node is the sole member and quorate. The script does not edit Corosync.
+
+3. Run:
+
+   ```bash
+   bash deploy/migrate-to-cluster.sh --apply CTID
+   ```
+
+   Enter `MIGRATE`. The script verifies the same catalogs, queue and local configuration fingerprints and the native lock. It enables cluster broker and WebApp flags, switches the worker to the native cluster queue, tests the existing HTTP WebApp and origin gate, then starts the cluster worker. No new WebApp, credential replication, share recreation or data deletion. Reopen browser access only after successful validation.
+
+4. Once additional clean nodes have joined the cluster, install their services with `bash deploy/install.sh --clustered-node`. Add each management IP to the existing WebApp registration allowlist or use manual enrollment, as described above. Existing selected-node shares stay assigned to the original node; explicitly add assignments and provision credentials on additional nodes.
+
+To abort **before forming the cluster**, run `bash deploy/migrate-to-cluster.sh --cancel CTID` and enter `CANCEL`. It verifies unchanged original standalone state before re-enabling services. Backups are retained; before another prepare, review and move the previous backup directory out of the fixed path.
+
+If apply fails before worker activation and recorded state remains unchanged, it restores the old configuration but keeps services paused on clustered PVE. Inspect the error and retry apply. Failure or interruption after worker activation requires manual inspection of the recorded phase, services and queue. Never blindly restore the old configuration or replay operations. No automated cluster downgrade, data restore or cleanup.
+
+Run `python3 deploy/test-migration.py` for isolated orchestration and failure-path tests. Real Proxmox cluster conversion, multi-node behavior and HA remain unvalidated; test on a disposable original node first.
+
 ### Existing validated installations
 
 The final main branch contains the same runtime payload as the last tested development revision. To move an existing clean checkout to main, fetch and switch branches; do not reinstall or remove the WebApp CT, credentials or catalog. Use the guarded attachment placement updater only if the installed code needs updating. Always quiesce operations first. The older per-feature update commands below document incremental development upgrades, not a required sequence for new installs.
