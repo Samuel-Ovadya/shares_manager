@@ -14,14 +14,14 @@ test('private enrollment binds actual peer, persists, is idempotent and denies c
   const request=async(e,k,o)=>{calls++;assert.equal(k,'health');assert.equal(e.port,9080);assert.equal(o.timeoutMs,3000);return health(e);};
   try{
     const registry=createRegistry(config,path,{request});
-    const msg={schema_version:1,node:'myEnv'};
+    const msg={schema_version:1,node:'node-a'};
     assert.equal(registry.isConfigured(),false);
     await assert.rejects(registry.register('192.168.21.1',msg),{code:'registration-peer-denied'});
     await assert.rejects(registry.register('192.168.20.21',{...msg,host:'192.168.20.1'}),{code:'invalid-registration'});
     assert.equal(calls,0);
     assert.equal((await registry.register('::ffff:192.168.20.21',msg)).changed,true);
-    assert.equal(registry.getConfig().anchor,'myEnv');
-    assert.deepEqual(registry.getConfig().nodes,[{node:'myEnv',host:'192.168.20.21',port:9080}]);
+    assert.equal(registry.getConfig().anchor,'node-a');
+    assert.deepEqual(registry.getConfig().nodes,[{node:'node-a',host:'192.168.20.21',port:9080}]);
     assert.equal((await registry.register('192.168.20.21',msg)).changed,false);
     await assert.rejects(registry.register('192.168.20.22',msg),{code:'registration-conflict'});
     await assert.rejects(registry.register('192.168.20.21',{...msg,node:'another'}),{code:'registration-conflict'});
@@ -37,7 +37,7 @@ test('health mismatch cannot publish; explicit enrollment required',async()=>{
   try{
     assert.equal(createRegistry({nodes:[]},path),null);
     const r=createRegistry(config,path,{request:async()=>health({node:'foreign'})});
-    await assert.rejects(r.register('192.168.20.21',{schema_version:1,node:'myEnv'}),{code:'node-health-unverified'});
+    await assert.rejects(r.register('192.168.20.21',{schema_version:1,node:'node-a'}),{code:'node-health-unverified'});
     assert.equal(r.isConfigured(),false);
     assert.throws(()=>readFileSync(path),{code:'ENOENT'});
     assert.throws(()=>createRegistry({...config,registration:{enabled:true,allowed_cidrs:['0.0.0.0/0']}},path));
@@ -45,10 +45,10 @@ test('health mismatch cannot publish; explicit enrollment required',async()=>{
 });
 test('browser/proxy requests cannot enroll; route uses TCP peer not forwarded address',async()=>{
   let calls=0;
-  const s=createApp({registry:{register(peer,msg){calls++;assert.equal(peer,'127.0.0.1');assert.equal(msg.node,'myEnv');return {ok:true};}}});
+  const s=createApp({registry:{register(peer,msg){calls++;assert.equal(peer,'127.0.0.1');assert.equal(msg.node,'node-a');return {ok:true};}}});
   await new Promise(r=>s.listen(0,'127.0.0.1',r));
   const url='http://127.0.0.1:'+s.address().port+'/api/v1/nodes/register';
-  const post=headers=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify({schema_version:1,node:'myEnv'})});
+  const post=headers=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify({schema_version:1,node:'node-a'})});
   try{
     // fetch adds sec-fetch-mode, but not sec-fetch-site in Node; explicit browser/proxy signals denied.
     assert.equal((await post({Origin:'http://example.test'})).status,403);
