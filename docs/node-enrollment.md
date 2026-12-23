@@ -5,7 +5,7 @@
 The fresh node installer will ask for an optional internal WebApp URL. Leave it empty for manual configuration. Install the node API first, confirm its health, then call:
 
     python3 -B /opt/pveshare-api/register_watcher.py \
-      --webapp-url http://10.10.30.3:8080 --node-api-ip 192.168.20.21
+      --webapp-url http://192.0.2.30:8080 --node-api-ip 192.0.2.21
 
 The helper derives the node identity from local pmxcfs, binds the request to the node API management IPv4, and sends only the schema version and node name. A failed enrollment does not undo node services or change the local watcher. Repeat the same command safely after fixing connectivity. No daemon, heartbeat, certificate, credentials, DNS or SSH changes. The final installer must stage this helper and its already-required observer/config dependencies.
 
@@ -18,7 +18,7 @@ Optional auto-enrollment in root-controlled /etc/pveshare-web/nodes.json:
       "nodes": [],
       "registration": {
         "enabled": true,
-        "allowed_cidrs": ["192.168.20.0/24"]
+        "allowed_cidrs": ["192.0.2.0/24"]
       },
       "enable_writes": false
     }

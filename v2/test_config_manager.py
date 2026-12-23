@@ -28,7 +28,7 @@ def example(**updates):
 def inventory(**updates):
     record = {
         "ok": True, "exit_code": 0, "schema_version": 1, "node": NODE, "errors": [],
-        "shares": [{"id": SID, "name": "work", "dsm_ip": "100.64.0.6",
+        "shares": [{"id": SID, "name": "work", "dsm_ip": "203.0.113.6",
                     "mount_point": "/mnt/nas/work-" + SID, "mounted": True,
                     "service_enabled": True}],
     }
@@ -96,7 +96,7 @@ class SchemaTests(unittest.TestCase):
                 cm.validate_share(example(server=value))
 
     def test_valid_server(self):
-        for value in ("100.64.0.6", "nas", "NAS.Example.test.", "2001:db8::1"):
+        for value in ("203.0.113.6", "nas", "NAS.Example.test.", "2001:db8::1"):
             with self.subTest(value=value):
                 cm.validate_share(example(server=value))
 

@@ -110,7 +110,7 @@ class ClientTests(unittest.TestCase):
         with patch.object(client.Path, "read_text", return_value=cfg), patch.object(
             client.subprocess, "check_output", return_value="  inet 10.0.0.3/24\n"
         ):
-            c = client.Client("112", "myEnv", "https://shares.example")
+            c = client.Client("112", "node-a", "https://shares.example")
         response = Mock(status=200)
         response.read.return_value = b'{"ok":true,"shares":[]}'
         with patch.object(client.http.client, "HTTPConnection") as make:
@@ -119,18 +119,18 @@ class ClientTests(unittest.TestCase):
             make.assert_called_once_with("10.0.0.3", 8080, timeout=90, source_address=("10.0.0.2", 0))
             args, kwargs = make.return_value.request.call_args
             self.assertEqual(args, ("POST", "/api/v1/ops"))
-            self.assertEqual(json.loads(kwargs["body"]), {"node":"myEnv", "command":"catalog"})
+            self.assertEqual(json.loads(kwargs["body"]), {"node":"node-a", "command":"catalog"})
             self.assertEqual(kwargs["headers"]["Origin"], "https://shares.example")
             make.return_value.close.assert_called_once()
         with patch.object(client.Path, "read_text", return_value=cfg), patch.object(
             client.subprocess, "check_output", return_value="inet 10.0.0.4/24\n"
         ):
             with self.assertRaises(AssertionError):
-                client.Client("112", "myEnv", "https://shares.example")
+                client.Client("112", "node-a", "https://shares.example")
 
     def test_smoke_read_and_origin_rejection(self):
-        c = Mock(node="myEnv", headers={"Origin":"https://shares.example"})
-        c.call.side_effect = [{"configured":True,"write_enabled":True}, {"nodes":[{"node":"myEnv","current":True}]}]
+        c = Mock(node="node-a", headers={"Origin":"https://shares.example"})
+        c.call.side_effect = [{"configured":True,"write_enabled":True}, {"nodes":[{"node":"node-a","current":True}]}]
         c.request.side_effect = [(200,b"Share inventory"),(403,b"")]
         c.op.return_value = {"shares":[]}
         client.smoke(c, "read")
@@ -140,26 +140,26 @@ class ClientTests(unittest.TestCase):
 
     def test_reuse_only_decommissioned_test_share(self):
         sid = "a" * 32
-        c = Mock(node="myEnv")
-        record = {"id":sid, "name":"docker", "server":"100.64.0.6",
+        c = Mock(node="node-a")
+        record = {"id":sid, "name":"docker", "server":"203.0.113.6",
                   "revision":3, "distribution":"selected-nodes",
-                  "nodes":{"myEnv":{"mount_policy":"on-demand"}}}
+                  "nodes":{"node-a":{"mount_policy":"on-demand"}}}
         c.op.return_value = {"shares":[record]}
         share = {"id":sid,"registration":"absent","service_enabled":None,"desired_revision":3}
         attached = {"share_id":sid,"registration":"not-observed","configured":None,
                     "service_enabled":None,"desired_attached":False,"startup_enabled":False}
-        view = {"node":"myEnv","current":True,"complete_for_absence":True,
+        view = {"node":"node-a","current":True,"complete_for_absence":True,
                 "catalog_matches":True,"shares":[share],"attachments":[attached]}
         c.call.return_value = {"mode":"standalone","nodes":[view]}
-        self.assertEqual(client.check_reuse(c,sid,"docker","100.64.0.6")["revision"],3)
+        self.assertEqual(client.check_reuse(c,sid,"docker","203.0.113.6")["revision"],3)
         with self.assertRaises(AssertionError):
-            client.check_reuse(c,sid,"other","100.64.0.6")
+            client.check_reuse(c,sid,"other","203.0.113.6")
         for item,key,value in [(share,"registration","present"),(view,"current",False),
                                (attached,"desired_attached",True),(attached,"registration","present")]:
             old=item[key]
             item[key]=value
             with self.assertRaises(AssertionError):
-                client.check_reuse(c,sid,"docker","100.64.0.6")
+                client.check_reuse(c,sid,"docker","203.0.113.6")
             item[key]=old
 
 

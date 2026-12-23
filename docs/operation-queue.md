@@ -38,7 +38,7 @@ Explicit administrative mount/unmount/attach/detach/enable/disable/register oper
 ## Staged implementation and acceptance
 
 1. Strict schema and state transition model; bounded standalone root-only enqueue/list/get and compare-and-swap queue records, no worker/mount changes. Tests include invalid/unknown fields/types, path traversal, secret rejection, duplicate ID, stale revisions, concurrent writer, wrong target, cluster refusal, expiry, malformed/partial publication and permissions.
-2. Standalone read-only queue consumer for reconcile-preview only; no infrastructure mutations, safe claim, persisted results, expiry/restart uncertainty, no other-node execution, independent polling, live test on myEnv. Fresh observation and per-resource evidence, plan digest, no new registration or change to guest.
+2. Standalone read-only queue consumer for reconcile-preview only; no infrastructure mutations, safe claim, persisted results, expiry/restart uncertainty, no other-node execution, independent polling, live test on node-a. Fresh observation and per-resource evidence, plan digest, no new registration or change to guest.
 3. Define safe executable action subset and infrastructure locking, verified credentials and approved-plan authorization before introducing reconcile-apply. Exercise disposable resources with explicit operator approval; verify mount/service/guest preservation.
 4. Implement authenticated web broker and minimal Alpine LXC UI; prove distributed locking/quorum and validate real multi-node operation independently before enabling clustered writes/claims. Migration/startup/HA guards are separate work, not guarantees of the queue.
 

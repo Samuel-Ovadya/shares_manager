@@ -19,8 +19,8 @@ class MigrationTests(unittest.TestCase):
         self.raw=json.dumps({"transport":"http","enable_writes":True,"nodes":[],
                              "write_origins":["https://shares.example","https://shares.example:444"],
                              "registration":{"enabled":True,"allowed_cidrs":["192.168.1.1/32"]}}).encode()
-        self.record={"phase":"prepared","ctid":"110","node":"myEnv","snapshot":{"catalog":"x"}}
-        self.scope=m.cc.Scope("myEnv","clustered",frozenset({"myEnv"}))
+        self.record={"phase":"prepared","ctid":"110","node":"node-a","snapshot":{"catalog":"x"}}
+        self.scope=m.cc.Scope("node-a","clustered",frozenset({"node-a"}))
 
     def test_only_enable_flags(self):
         new=json.loads(m.cluster_config(self.raw))
@@ -34,12 +34,12 @@ class MigrationTests(unittest.TestCase):
 
     def test_only_same_single_quorate_node(self):
         for scope in (m.cc.Scope("other","clustered",frozenset({"other"})),
-                      m.cc.Scope("myEnv","clustered",frozenset({"myEnv","peer"})),
-                      m.cc.Scope("myEnv","standalone",frozenset({"myEnv"}))):
+                      m.cc.Scope("node-a","clustered",frozenset({"node-a","peer"})),
+                      m.cc.Scope("node-a","standalone",frozenset({"node-a"}))):
             with patch.object(m.cc,"scope",return_value=scope),self.assertRaises(m.cm.ConfigError):
-                m.single_scope("clustered","myEnv")
+                m.single_scope("clustered","node-a")
         with patch.object(m.cc,"scope",return_value=self.scope):
-            self.assertEqual(m.single_scope("clustered","myEnv"),self.scope)
+            self.assertEqual(m.single_scope("clustered","node-a"),self.scope)
 
     def test_pending_or_uncertain_queue_refused(self):
         for status in ("queued","running","uncertain","unknown"):
@@ -86,7 +86,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_prepare_stops_before_backup_and_records_identity(self):
         events=[]
-        standalone=m.cc.Scope("myEnv","standalone",frozenset({"myEnv"}))
+        standalone=m.cc.Scope("node-a","standalone",frozenset({"node-a"}))
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             state=root/"state"
@@ -110,7 +110,7 @@ class MigrationTests(unittest.TestCase):
                 m.prepare("110")
             self.assertTrue((state/"original.tar").is_file())
             record=json.loads((state/"state.json").read_bytes())
-            self.assertEqual((record["phase"],record["ctid"],record["node"]),("prepared","110","myEnv"))
+            self.assertEqual((record["phase"],record["ctid"],record["node"]),("prepared","110","node-a"))
             self.assertLess(events.index(("disable","--now",m.API,*m.SOCKETS)),events.index(("disable","--now",m.WORKER)))
             self.assertEqual((state/"nodes.json").read_bytes(),self.raw)
 
@@ -145,7 +145,7 @@ class MigrationTests(unittest.TestCase):
                 events.append(("web", json.loads(raw).get("enable_cluster_effects",False)))
             def transact(msg):
                 if msg["command"]=="check":
-                    return {"ok":True,"mode":"clustered","node":"myEnv"}
+                    return {"ok":True,"mode":"clustered","node":"node-a"}
                 return {"errors":[],"operations":[]}
             phases=[]
             with patch.multiple(m,STATE=state,UNIT=root,DROP=drop), \
