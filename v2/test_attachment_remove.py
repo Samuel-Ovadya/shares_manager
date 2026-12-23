@@ -9,7 +9,7 @@ import web_write_broker as w
 
 SID="a"*32
 AID="b"*32
-NODE="myEnv"
+NODE="node-a"
 
 
 class AttachmentRemoveTest(unittest.TestCase):
