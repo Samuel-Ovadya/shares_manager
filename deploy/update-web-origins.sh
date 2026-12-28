@@ -26,7 +26,9 @@ if [[ $mode == --list ]]; then
 else
   [[ $# -ge 1 && $# -le 8 ]] || { usage >&2; exit 2; }
 fi
-sha256sum -c deploy/SHA256SUMS
+sha256sum --quiet -c deploy/SHA256SUMS
+# Bound container operations and never attach the caller's stdin.
+pct() { timeout 30s pct "$@" </dev/null; }
 # Serialize origin changes on the host (including the legacy updater).
 exec 9>"/run/lock/pveshare-web-origins-$ct.lock"
 flock -n 9 || { echo 'Another origin update is running.' >&2; exit 1; }
@@ -36,88 +38,121 @@ grep -qx 'hostname: pveshare-web' <<<"$conf"
 grep -qx 'unprivileged: 1' <<<"$conf"
 [[ $(pct status "$ct") == 'status: running' ]]
 
-# Routine origin changes use the installed runtime and do not overwrite code.
+# Routine changes use host Python; the CT only receives the updated config.
 if [[ $mode != legacy ]]; then
-  js=$(cat <<'JS'
-import fs from 'node:fs';
-import {dirname, join} from 'node:path';
-import {pathToFileURL} from 'node:url';
+  backup=$(mktemp -d /root/pveshare-web-origins.XXXXXX)
+  keep_backup=0
+  trap 'if [[ $keep_backup == 0 ]]; then rm -rf -- "$backup"; fi' EXIT
+  path=/etc/pveshare-web/nodes.json
+  pct pull "$ct" "$path" "$backup/nodes.json"
+  chmod 600 "$backup/nodes.json"
+  python3 - "$backup/nodes.json" "$backup/new-nodes.json" "$mode" "$@" <<'PY'
+import ipaddress
+import json
+import re
+import sys
+from urllib.parse import urlsplit
 
-const [path, writerPath, backupRoot, mode, ...requested] = process.argv.slice(1);
-function fail(message) { throw new Error(message); }
-function validate(origins) {
-  if (!Array.isArray(origins) || origins.length < 1 || origins.length > 8 ||
-      new Set(origins).size !== origins.length) fail('Expected 1–8 distinct origins.');
-  for (const value of origins) {
-    if (typeof value !== 'string' || value.includes('*')) fail('Invalid origin.');
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== value || url.port === '0')
-      fail('Use exact HTTP(S) origins without credentials, paths, or default ports.');
-  }
-}
-const stat = fs.lstatSync(path);
-if (!stat.isFile() || stat.uid !== process.getuid()) fail('Expected an administrator-owned WebApp config file.');
-const original = fs.readFileSync(path);
-const cfg = JSON.parse(original);
-if (cfg.enable_writes !== true || cfg.transport !== 'http') fail('Expected enabled HTTP writes.');
-if (Object.hasOwn(cfg, 'write_origins') && Object.hasOwn(cfg, 'write_origin'))
-  fail('Ambiguous origin configuration.');
-const current = Object.hasOwn(cfg, 'write_origins') ? cfg.write_origins : [cfg.write_origin];
-validate(current);
-if (mode === '--list') {
-  if (requested.length) fail('List accepts no origins.');
-  console.log(current.join('\n'));
-} else {
-  validate(requested);
-  let next;
-  if (mode === '--add') next = [...new Set([...current, ...requested])];
-  else if (mode === '--remove') next = current.filter(origin => !requested.includes(origin));
-  else if (mode === '--replace') next = requested;
-  else fail('Unknown operation.');
-  validate(next);
-  if (JSON.stringify(current) === JSON.stringify(next)) {
-    console.log('UNCHANGED');
-    console.log(current.join('\n'));
-  } else {
-    delete cfg.write_origin;
-    cfg.write_origins = next;
-    const stage = fs.mkdtempSync(join(dirname(path), '.origins-'));
-    try {
-      const candidate = join(stage, 'nodes.json');
-      fs.writeFileSync(candidate, JSON.stringify(cfg, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
-      // Verify the candidate against the actual installed origin gate before activation.
-      const {loadWriter} = await import(pathToFileURL(writerPath));
-      const writer = loadWriter(stage, () => null);
-      if (!writer || typeof writer.allowsOrigin !== 'function' ||
-          !next.every(origin => writer.allowsOrigin(origin)) ||
-          current.some(origin => !next.includes(origin) && writer.allowsOrigin(origin)))
-        fail('Installed writer does not support this allowlist; use the legacy updater first.');
-      fs.chownSync(candidate, stat.uid, stat.gid);
-      fs.chmodSync(candidate, stat.mode & 0o777);
-      if (!fs.readFileSync(path).equals(original)) fail('Config changed concurrently; retry.');
-      const backup = fs.mkdtempSync(join(backupRoot, 'pveshare-web-origins.'));
-      fs.writeFileSync(join(backup, 'nodes.json'), original, {mode: 0o600, flag: 'wx'});
-      fs.renameSync(candidate, path);
-      console.log('CHANGED');
-      console.log('Backup (inside WebApp CT): ' + join(backup, 'nodes.json'));
-      console.log('Allowed origins:\n' + next.join('\n'));
-    } finally {
-      fs.rmSync(stage, {recursive: true, force: true});
-    }
-  }
-}
-JS
-)
-  result=$(pct exec "$ct" -- node --input-type=module -e "$js" \
-    /etc/pveshare-web/nodes.json /opt/pveshare-web/dashboard/write-client.mjs /root "$mode" "$@")
-  printf '%s\n' "$result"
-  if [[ $result == CHANGED$'\n'* ]]; then
-    pct exec "$ct" -- rc-service pveshare-web restart || {
-      echo 'Restart failed. Inspect the service and restore the reported backup if necessary.' >&2
+src, dst, mode, *requested = sys.argv[1:]
+
+def fail(message):
+    raise SystemExit(message)
+
+def validate(origins):
+    if (not isinstance(origins, list) or not 1 <= len(origins) <= 8
+            or any(not isinstance(x, str) for x in origins)
+            or len(set(origins)) != len(origins)):
+        fail("Expected 1–8 distinct origins.")
+    for value in origins:
+        try:
+            if not value.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in value):
+                raise ValueError()
+            if any(c in value for c in "*\\%"):
+                raise ValueError()
+            o = urlsplit(value)
+            if o.scheme not in ("http", "https") or not o.hostname:
+                raise ValueError()
+            host = o.hostname
+            if ":" in host:
+                host = "[" + ipaddress.IPv6Address(host).compressed + "]"
+            else:
+                if not re.fullmatch(r"[a-z0-9_.-]+", host):
+                    raise ValueError()
+                last = host.rstrip(".").rsplit(".", 1)[-1]
+                if last.isdigit() or re.fullmatch(r"0x[0-9a-f]*", last):
+                    if str(ipaddress.IPv4Address(host)) != host:
+                        raise ValueError()
+            port = o.port
+            if port is not None and (port == 0 or port == (443 if o.scheme == "https" else 80)):
+                raise ValueError()
+            expected = o.scheme + "://" + host + (":" + str(port) if port is not None else "")
+            if value != expected:
+                raise ValueError()
+        except ValueError:
+            fail("Use exact HTTP(S) origins without credentials, paths, wildcards or default ports.")
+
+with open(src, encoding="utf-8") as f:
+    cfg = json.load(f)
+if not isinstance(cfg, dict) or cfg.get("enable_writes") is not True or cfg.get("transport") != "http":
+    fail("Expected enabled HTTP writes.")
+if "write_origins" in cfg and "write_origin" in cfg:
+    fail("Ambiguous origin configuration.")
+current = cfg.get("write_origins", [cfg.get("write_origin")])
+validate(current)
+if mode == "--list":
+    print("\n".join(current))
+    sys.exit(0)
+validate(requested)
+if mode == "--add":
+    next_origins = list(dict.fromkeys(current + requested))
+elif mode == "--remove":
+    next_origins = [x for x in current if x not in requested]
+else:
+    next_origins = requested
+validate(next_origins)
+if next_origins == current:
+    print("UNCHANGED")
+    print("\n".join(current))
+    sys.exit(0)
+# A singular config may belong to the old single-origin writer.
+if "write_origins" not in cfg:
+    if len(next_origins) != 1:
+        fail("Legacy single-origin config; use the positional updater to upgrade first.")
+    cfg["write_origin"] = next_origins[0]
+else:
+    cfg["write_origins"] = next_origins
+with open(dst, "x", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=True, allow_nan=False)
+    f.write("\n")
+print("Allowed origins:\n" + "\n".join(next_origins))
+PY
+  [[ -f $backup/new-nodes.json ]] || exit 0
+  keep_backup=1
+  echo "Original config backed up on Proxmox: $backup/nodes.json"
+  read -r original_hash _ < <(sha256sum "$backup/nodes.json")
+  candidate="$path.$(basename "$backup").new"
+  pct push "$ct" "$backup/new-nodes.json" "$candidate" --perms 0600
+  # Replace in the same directory only if the original has not changed.
+  # The CT image uses root:pveshare-web 0640 for nodes.json.
+  pct exec "$ct" -- sh -ec '
+    path=$1; candidate=$2; expected=$3
+    trap "rm -f -- \"$candidate\"" EXIT
+    test -f "$path" && test ! -L "$path"
+    actual=$(sha256sum "$path")
+    if [ "$actual" != "$expected  $path" ]; then
+      echo "Config changed concurrently; retry." >&2
       exit 1
-    }
-    pct exec "$ct" -- rc-service pveshare-web status
-  fi
+    fi
+    chown root:pveshare-web "$candidate"
+    chmod 640 "$candidate"
+    mv -f -- "$candidate" "$path"
+    rc-service pveshare-web restart
+    rc-service pveshare-web status
+  ' sh "$path" "$candidate" "$original_hash" || {
+    echo "Update or restart failed; inspect the CT and backup before retrying." >&2
+    exit 1
+  }
+  echo "WebApp restarted."
   exit 0
 fi
 
@@ -149,5 +184,5 @@ for f in server.mjs write-client.mjs; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
 pct push "$ct" "$backup/new-nodes.json" /etc/pveshare-web/nodes.json --perms 0640
-pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/write-client.mjs; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; su -s /bin/sh -c "node --input-type=module -e '\''import {loadWriter} from \"/opt/pveshare-web/dashboard/write-client.mjs\"; loadWriter(undefined,()=>null);'\''" pveshare-web; rc-service pveshare-web start'
+pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/write-client.mjs; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-service pveshare-web start'
 echo "WebApp restarted; allowed origins: $*"
