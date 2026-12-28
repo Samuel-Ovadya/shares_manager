@@ -27,11 +27,12 @@ else
   [[ $# -ge 1 && $# -le 8 ]] || { usage >&2; exit 2; }
 fi
 sha256sum --quiet -c deploy/SHA256SUMS
-# Bound container operations and never attach the caller's stdin.
-pct() { timeout 30s pct "$@" </dev/null; }
+# Bound container operations; never pass stdin or the host lock to the CT.
+pct() { timeout 30s pct "$@" </dev/null 9>&-; }
 # Serialize origin changes on the host (including the legacy updater).
 exec 9>"/run/lock/pveshare-web-origins-$ct.lock"
 flock -n 9 || { echo 'Another origin update is running.' >&2; exit 1; }
+trap 'flock -u 9' EXIT
 conf=$(pct config "$ct")
 grep -qx 'tags: pveshare-web-bootstrap' <<<"$conf"
 grep -qx 'hostname: pveshare-web' <<<"$conf"
@@ -42,7 +43,7 @@ grep -qx 'unprivileged: 1' <<<"$conf"
 if [[ $mode != legacy ]]; then
   backup=$(mktemp -d /root/pveshare-web-origins.XXXXXX)
   keep_backup=0
-  trap 'if [[ $keep_backup == 0 ]]; then rm -rf -- "$backup"; fi' EXIT
+  trap 'if [[ $keep_backup == 0 ]]; then rm -rf -- "$backup"; fi; flock -u 9' EXIT
   path=/etc/pveshare-web/nodes.json
   pct pull "$ct" "$path" "$backup/nodes.json"
   chmod 600 "$backup/nodes.json"
