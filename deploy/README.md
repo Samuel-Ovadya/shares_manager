@@ -79,15 +79,26 @@ bash deploy/install.sh
 Choose **n** when asked to create a new CT, then enter the resumed CTID. If runtime bootstrap already completed, use the existing-CT path directly.
 
 
-### Browser access using more than one reverse-proxy port
+### Manage allowed browser origins
 
-Specify each exact origin, such as `https://shares.example.internal,https://shares.example.internal:444`, during installation. Browser requests remain origin-checked; the WebApp does not trust forwarded host headers or wildcard origins. For an existing WebApp, update only the WebApp files and configuration with:
+Specify each exact origin, such as `https://shares.example.internal,https://shares.example.internal:444`, during installation. Browser requests remain origin-checked; the WebApp does not trust forwarded host headers or wildcard origins.
+
+On the Proxmox host, as root, from a reviewed checkout, manage the existing WebApp's allowlist:
+
+```bash
+bash deploy/update-web-origins.sh CTID --list
+bash deploy/update-web-origins.sh CTID --add https://new.example.internal
+bash deploy/update-web-origins.sh CTID --remove https://old.example.internal
+bash deploy/update-web-origins.sh CTID --replace https://shares.example.internal https://shares.example.internal:444
+```
+
+Add preserves existing entries; remove preserves all other entries. Multiple origins can be supplied in one call. Duplicate additions and removing absent entries are no-ops. A list must contain 1–8 distinct exact origins without trailing slashes, wildcards, credentials, paths or default ports; removal of the final origin is refused. Listing and no-op changes do not restart the service. The updater reads the config with `pct pull` and edits it using Python 3 on the Proxmox host; it does not launch Node.js to validate or edit JSON. Actual changes retain a root-only backup on the Proxmox host under `/root/pveshare-web-origins.*`, push a candidate file, atomically replace the config and briefly restart the WebApp. Container commands have a 30-second timeout each. A legacy `write_origin` configuration supports single-origin changes; use the positional updater below to upgrade before adding multiple origins. The script reports the backup path; if restart fails, inspect the service and recover from that backup if needed. Do not run concurrent manual configuration edits. Registered nodes, application code and all unrelated config are preserved. The reverse proxy must protect every allowed origin; keep direct access restricted.
+
+The original invocation (without a mode) remains available for upgrading older origin-gate code and replacing the complete allowlist:
 
 ```bash
 bash deploy/update-web-origins.sh CTID https://shares.example.internal https://shares.example.internal:444
 ```
-
-This restarts the WebApp briefly and preserves its node registration state. The reverse proxy must protect every allowed origin. Keep direct access restricted as before.
 
 
 ### Provision credentials in the WebApp
