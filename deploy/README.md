@@ -201,3 +201,63 @@ or bind path becomes unavailable; a later NAS outage can also expose an
 unmounted host directory if it exists. Pending staging does not reserve
 NAS availability. Avoid using a staged attachment across node migration
 until verified. No live PVE validation has been performed by the developer.
+
+
+## Optional Linux VM guest agent
+
+This standalone-only feature adds a guest-only HTTP listener at TCP 8081 in
+the existing unprivileged WebApp process. It does not add node polling processes,
+SSH access, guest power controls or startup hooks. It is disabled by default.
+
+From a clean reviewed checkout on the Proxmox host, as root:
+
+```bash
+bash deploy/update-guest-agent.sh CTID https://agent.example.internal
+```
+
+Use the actual dedicated HTTPS origin you will configure in Traefik. An exact
+lowercase canonical origin, without a path or default port, is required.
+The script requires ENABLE and the existing guarded updater's UPDATE confirmation.
+It installs the host broker and WebApp changes, retains backups and creates the
+separate root-owned agent endpoint configuration. Do not route guest traffic to
+8080 or 9080. Restrict guest networks from directly accessing the administration
+listener and private Proxmox API: the existing origin checks are **not**
+authentication. Configure Traefik's agent router to port 8081 only, with a valid
+TLS certificate, no authorization-header logging and rate limiting. Restrict
+direct access to 8081 to Traefik, as tokens traverse the proxy-to-CT private HTTP
+link. Keep the administrative hostname behind its existing authentication.
+
+Example conceptual Traefik dynamic configuration (replace host and CT address):
+
+```yaml
+http:
+  routers:
+    pveshare-agent:
+      rule: Host(`agent.example.internal`) && PathPrefix(`/api/v1/agent/`)
+      entryPoints: [websecure]
+      tls: {}
+      service: pveshare-agent
+  services:
+    pveshare-agent:
+      loadBalancer:
+        servers:
+          - url: http://WEBAPP_CT_IP:8081
+```
+
+No guest-agent traffic uses the administration route. Agent endpoints accept
+only a per-VM bearer token. Management traffic continues on port 8080.
+
+After enabling, open a Linux VM attachment's **Guest agent** dialog, enroll
+the VM, copy the token shown once, and configure Automatic for the required
+attachments. Follow [guest-side install and validation](../guest-agent/README.md).
+The guest agent policy store and hashed tokens live at
+`/var/lib/pveshare-web/guest-agents.json` in the CT. Preserve it in private
+backups; status reports are in memory and lost when WebApp restarts. Revocation
+stops future configuration access but intentionally does not unmount existing
+guest filesystems. To remove access cleanly, disable each policy and check
+unmount status before revoking. Do not remove server config or the registry
+while a guest is expecting automatic management.
+
+Native device/mapping and host mount checks are targeted metadata reads; no
+full inventory refresh is required on each pull. Cluster mode and noncanonical
+legacy VirtIO-FS tags are intentionally unsupported in this initial release.
