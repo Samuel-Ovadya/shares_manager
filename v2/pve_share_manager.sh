@@ -590,8 +590,10 @@ mount_share_core() (
         return 0
     fi
     log "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
+    # Shared RW presentation for all attached guest UIDs; NAS authorization
+    # still uses the provisioned SMB credential. Never chmod NAS contents.
     local mount_diagnostic mount_failure=mount-failed
-    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,iocharset=utf8,vers=3.0" 2>&1)"; then
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=0666,dir_mode=0777,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1

@@ -275,3 +275,36 @@ while a guest is expecting automatic management.
 Native device/mapping and host mount checks are targeted metadata reads; no
 full inventory refresh is required on each pull. Cluster mode and noncanonical
 legacy VirtIO-FS tags are intentionally unsupported in this initial release.
+
+
+## Shared read/write SMB permissions and updating existing mounts
+
+New SMB mounts keep root ownership but request `file_mode=0666,dir_mode=0777`
+so attached Linux guests do not require matching numeric UIDs/GIDs. This
+intentionally permits every local identity that can reach the RW share to
+write, subject to the mounted SMB credential's NAS permissions. Regular files
+do not receive execute bits under this mode. If the server supplies Unix
+ownership or mode metadata, verify the actual presented permissions; the modes
+may not override server-supplied permissions. No NAS ACLs are modified. Guest
+read-only mount settings continue to apply locally; they are not protection
+against a guest administrator.
+
+For an existing standalone installation update the checkout and run
+`bash deploy/update-attachment-placement.sh CTID`. This updates the node CLI
+and its guarded-operation compatibility checksum. It does not remount active
+shares. Schedule downtime for all consumers of the share, including attached
+VMs/CTs, and shut them down gracefully. Verify no other applications or
+storage consumers are using it, that the operation queue is idle, and prevent
+concurrent admin/guest-start operations. The WebApp's guarded unmount refuses
+managed attachment references; for planned maintenance with stopped consumers
+the existing root CLI supports a normal unmount without deleting definitions:
+
+```bash
+pveshare unmount SHARE </dev/null && pveshare mount SHARE
+```
+
+Never use lazy unmount, force or terminate mount users for this update. If the
+normal unmount fails, stop and investigate. Verify the correct CIFS mount and
+presented mode before starting any guest; do not start guests if the remount
+fails. Repeat for each relevant node/share. A VM/CT restart after the host
+remount ensures it references the new filesystem, not a stale old mount.
