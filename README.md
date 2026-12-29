@@ -35,6 +35,14 @@ The experimental [two-phase migration procedure](deploy/README.md#convert-standa
 - Remove an attachment, including any startup unit and device configuration; an already-detached definition can be removed without shutting down the guest. Delete a share after removing attachments, unmounting and disabling startup. No NAS files are deleted.
 - Existing standalone deployments from the WebApp development branch can use `bash deploy/update-attachment-placement.sh CTID` after updating their checkout. Do not clean or reinstall a working deployment just to change branches.
 
+## Optional Linux VM guest agent (standalone)
+
+Install once inside a Linux VM to pull only its own attachment configuration over
+HTTPS and reconcile VirtIO-FS guest mounts using a systemd oneshot timer. Enabled
+explicitly on a separate guest-only listener (8081), with per-VM revocable tokens.
+The existing manual Guest setup remains available. See
+[guest-agent setup](guest-agent/README.md) and [deployment](deploy/README.md#optional-linux-vm-guest-agent).
+
 ## Start developing here
 
 - [Architecture](docs/architecture.md) — canonical design and component boundaries.
