@@ -20,7 +20,7 @@ done
 python3 -B -c 'import sys; sys.path.insert(0,"/opt/pveshare-api"); import config_manager as cm; print("Standalone node:",cm.check_standalone())'
 host=/opt/pveshare-api
 dashboard=/opt/pveshare-web/dashboard
-host_files=(config_manager.py cluster_transaction.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py attachment_manager.py attachment_apply.py attachment_startup.py operation_queue.py)
+host_files=(pve_share_manager.sh config_manager.py cluster_transaction.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py attachment_manager.py attachment_apply.py attachment_startup.py operation_queue.py)
 ct_files=(server.mjs write-client.mjs public/index.html public/app.js public/style.css)
 [[ -d "$host" && ! -L "$host" && $(stat -c %u "$host") == 0 ]]
 for f in "${host_files[@]}"; do
@@ -28,7 +28,7 @@ for f in "${host_files[@]}"; do
 done
 pct exec "$ct" -- sh -ec 'for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public; do test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0; done; for f in "$@"; do test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done' sh "${ct_files[@]/#/$dashboard/}"
 pct exec "$ct" -- rc-service pveshare-web status
-echo 'Update the attachment placement API, queue worker, and WebApp guest picker.'
+echo 'Update attachment placement, guarded guest lifecycle API, CLI, queue worker and WebApp.'
 echo 'No reinstall, guest changes, credential changes or origin changes. New automatic registrations can be queued after restart.'
 echo 'SMB credentials will travel in plaintext between WebApp and node over private HTTP.'
 echo 'Restrict both links to trusted systems; use HTTPS through Traefik from the browser.'
