@@ -40,3 +40,6 @@
 
 #guest-setup-dialog textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;font-family:monospace;margin:.5rem 0;}
 #guest-setup-dialog label{display:block;margin-top:1rem;}
+
+#agent-settings-dialog textarea{width:100%;box-sizing:border-box;resize:vertical;font-family:monospace;margin:.5rem 0;}
+#agent-settings-dialog label{display:block;margin-top:.75rem;}
