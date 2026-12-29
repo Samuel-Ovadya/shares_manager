@@ -581,6 +581,24 @@ async function agentAdmin(message){
   const r=await fetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
   const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
 }
+function guestAgentInstallCommand(endpoint,vmid,digest){
+  if(!/^[a-f0-9]{64}$/.test(digest??''))throw Error('Agent installer unavailable; update the WebApp.');
+  const script=[
+    'set -euo pipefail',
+    'umask 077',
+    'read -rsp "Paste the guest enrollment token (shown once): " token; echo',
+    '[[ $token =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid token" >&2; exit 1; }',
+    'tmp=$(mktemp -d)',
+    "trap 'rm -rf -- \"$tmp\"' EXIT",
+    'cd "$tmp"',
+    'printf "Authorization: Bearer %s\\n" "$token" | curl -q --header @- --fail --silent --show-error --proto =https --connect-timeout 10 --max-time 60 --max-filesize 262144 --output agent.tar.gz '+shellQuote(endpoint+'/api/v1/agent/install.tar.gz'),
+    'printf "%s  agent.tar.gz\\n" '+shellQuote(digest)+' | sha256sum -c -',
+    'tar -xzf agent.tar.gz --no-same-owner',
+    'printf "%s\\n" "$token" | bash ./install.sh "$@"',
+    'unset token'
+  ].join('\n');
+  return 'sudo bash -c '+shellQuote(script)+' -- '+shellQuote(endpoint)+' '+shellQuote(vmid);
+}
 async function refreshAgentDialog(){
   if(!agentTarget)return;
   const target=agentTarget;
@@ -598,13 +616,13 @@ async function refreshAgentDialog(){
   set('agent-state',!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
   const reported=d.status?.attachments?.find(a=>a.id===target.id);
   set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
-  el('agent-install-command').value='sudo bash guest-agent/install.sh '+shellQuote(d.endpoint)+' '+shellQuote(target.vmid);
+  el('agent-install-command').value=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
 }
 async function openAgentDialog(n,a){
   if(agentBusy)return;
   agentTarget={node:n.node,vmid:String(a.vmid),id:a.id};
   set('agent-target',guestLabel(a.vmid)+' · '+(n.shares?.find(s=>s.id===a.share_id)?.name??a.share_id));
-  set('agent-note','');el('agent-token').value='';el('agent-token-row').hidden=true;
+  set('agent-note','');el('agent-install-command').value='';el('agent-token').value='';el('agent-token-row').hidden=true;
   for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save'])el(id).disabled=true;
   el('agent-settings-dialog').showModal();
   try{await refreshAgentDialog();}catch(e){set('agent-note',e.message);}

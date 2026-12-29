@@ -58,9 +58,9 @@
 <p id="agent-target"></p><p id="agent-state"></p><p id="agent-runtime"></p>
 <div class="actions"><button type="button" id="agent-enroll">Enroll VM</button><button type="button" id="agent-rotate" class="secondary">Rotate token</button><button type="button" id="agent-revoke" class="secondary">Revoke</button></div>
 <div id="agent-token-row" hidden><label>Token (shown once)<input id="agent-token" type="text" readonly autocomplete="off" spellcheck="false"></label><button type="button" id="agent-copy-token">Copy token</button></div>
-<label for="agent-install-command">Install command (run in VM from reviewed checkout)</label><textarea id="agent-install-command" readonly rows="3"></textarea>
+<label for="agent-install-command">Install command (run inside the VM; downloads and verifies the agent)</label><textarea id="agent-install-command" readonly rows="9"></textarea>
 <button type="button" id="agent-copy-install">Copy install command</button>
-<p>Optional arguments: mount root (default /mnt), then local desktop username. Paste token at the installer prompt, not in command arguments.</p>
+<p>Requires curl, tar, sha256sum, Python 3 and systemd. Optional trailing arguments: mount root (default /mnt), then local desktop username. Paste token at the installer prompt, not in command arguments.</p>
 <hr>
 <label>Guest mount policy<select id="agent-policy"><option value="manual">Manual</option><option value="automatic">Automatic</option><option value="disabled">Disabled</option></select></label>
 <label><input id="agent-read-only" type="checkbox"> Read-only guest mount</label>

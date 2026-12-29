@@ -244,12 +244,26 @@ http:
           - url: http://WEBAPP_CT_IP:8081
 ```
 
-No guest-agent traffic uses the administration route. Agent endpoints accept
-only a per-VM bearer token. Management traffic continues on port 8080.
+No guest-agent traffic uses the administration route. All agent endpoints require a per-VM bearer token. The fixed GET
+`/api/v1/agent/install.tar.gz` route serves only the root-owned installer bundle
+(no credentials or VM-specific data). Management
+traffic continues on port 8080. The existing `/api/v1/agent/` Traefik path rule
+covers the download as well. The enrollment dialog supplies the bundle SHA-256
+over the administration connection.
+
+Already enabled the agent API? Apply the updated payload without changing
+the configured endpoint or rotating tokens:
+
+```bash
+bash deploy/update-attachment-placement.sh CTID
+```
+
+The updater builds the fixed bundle from the checksum-verified repository
+files; refresh the browser after the WebApp restart.
 
 After enabling, open a Linux VM attachment's **Guest agent** dialog, enroll
-the VM, copy the token shown once, and configure Automatic for the required
-attachments. Follow [guest-side install and validation](../guest-agent/README.md).
+the VM, copy the token shown once, copy the generated download-and-install
+command into the VM, and configure Automatic for the required attachments. Follow [guest-side install and validation](../guest-agent/README.md).
 The guest agent policy store and hashed tokens live at
 `/var/lib/pveshare-web/guest-agents.json` in the CT. Preserve it in private
 backups; status reports are in memory and lost when WebApp restarts. Revocation

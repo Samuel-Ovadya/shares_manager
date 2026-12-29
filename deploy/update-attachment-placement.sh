@@ -26,7 +26,7 @@ ct_files=(server.mjs write-client.mjs guest-agents.mjs public/index.html public/
 for f in "${host_files[@]}"; do
   [[ -f "$host/$f" && ! -L "$host/$f" && $(stat -c %u "$host/$f") == 0 ]]
 done
-pct exec "$ct" -- sh -ec 'for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public; do test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0; done; for f in "$@"; do if [ "$f" = /opt/pveshare-web/dashboard/guest-agents.mjs ] && [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi; test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done' sh "${ct_files[@]/#/$dashboard/}"
+pct exec "$ct" -- sh -ec 'for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public; do test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0; done; for f in "$@"; do if { [ "$f" = /opt/pveshare-web/dashboard/guest-agents.mjs ] || [ "$f" = /opt/pveshare-web/dashboard/guest-agent.tar.gz ]; } && [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi; test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done' sh "${ct_files[@]/#/$dashboard/}" "$dashboard/guest-agent.tar.gz"
 pct exec "$ct" -- rc-service pveshare-web status
 echo 'Update attachment placement, guarded guest lifecycle API, CLI, queue worker and WebApp.'
 echo 'No reinstall, guest changes, credential changes or origin changes. New automatic registrations can be queued after restart.'
@@ -38,6 +38,8 @@ backup=$(mktemp -d /root/pveshare-attachment-placement.XXXXXX)
 mkdir -p "$backup/host" "$backup/ct/public"
 for f in "${host_files[@]}"; do cp -p "$host/$f" "$backup/host/$f"; done
 for f in "${ct_files[@]}"; do if pct exec "$ct" -- test -f "$dashboard/$f"; then pct pull "$ct" "$dashboard/$f" "$backup/ct/$f"; elif [[ $f != guest-agents.mjs ]]; then exit 1; fi; done
+if pct exec "$ct" -- test -f "$dashboard/guest-agent.tar.gz"; then pct pull "$ct" "$dashboard/guest-agent.tar.gz" "$backup/ct/guest-agent.tar.gz"; fi
+bash deploy/build-guest-agent-bundle.sh "$backup/guest-agent.tar.gz"
 echo "Backup: $backup"
 trap 'echo "Update interrupted; original files retained at $backup. Inspect service before retrying." >&2' ERR
 # Accept only known worker implementations. The automatic worker requires
@@ -82,6 +84,8 @@ for f in "${ct_files[@]}"; do
   pct push "$ct" "webapp/$f" "$dashboard/$f" --perms 0644
   pct exec "$ct" -- chown root:root "$dashboard/$f"
 done
+pct push "$ct" "$backup/guest-agent.tar.gz" "$dashboard/guest-agent.tar.gz" --perms 0644
+pct exec "$ct" -- chown root:root "$dashboard/guest-agent.tar.gz"
 systemctl start pveshare-write-broker.socket pveshare-api.service pveshare-queue-worker.service
 pct exec "$ct" -- sh -ec 'su -s /bin/sh -c "test -r /opt/pveshare-web/dashboard/write-client.mjs && test -r /opt/pveshare-web/dashboard/public/index.html && test -r /opt/pveshare-web/dashboard/public/app.js && test -r /opt/pveshare-web/dashboard/public/style.css" pveshare-web; rc-service pveshare-web start'
 sleep 3

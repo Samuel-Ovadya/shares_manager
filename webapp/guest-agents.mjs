@@ -3,6 +3,7 @@
 import http from 'node:http';
 import {readFileSync,writeFileSync,renameSync,unlinkSync,lstatSync} from 'node:fs';
 import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 const NODE=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,VM=/^[1-9][0-9]{0,8}$/,ID=/^[a-f0-9]{32}$/,TOKEN=/^[a-f0-9]{64}$/;
 const POLICIES=new Set(['manual','automatic','disabled']);
@@ -51,7 +52,9 @@ function validatedConfig(d,vmid){
     ids.add(a.id);return a;
   });
 }
-export function createGuestAgents({path,endpoint,writer,clock=()=>Date.now()}){
+export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.now()}){
+  if(!Buffer.isBuffer(bundle)||bundle.length<1||bundle.length>256*1024)fail('agent-bundle-invalid',503);
+  const bundleSha256=hash(bundle);
   let rows=readState(path),adminBusy=false;
   const runtime=new Map();
   const find=(node,vmid)=>rows.find(r=>r.node===node&&r.vmid===vmid);
@@ -78,6 +81,7 @@ export function createGuestAgents({path,endpoint,writer,clock=()=>Date.now()}){
   function current(a){const b=find(a.node,a.vmid);if(!b||b.token_hash!==a.token_hash)fail('unauthorized',401);return b;}
   return {
     endpoint,
+    download(header){auth(header);return bundle;},
     async admin(m){
       if(!obj(m)||!target(m.node,m.vmid)||!['inspect','enroll','rotate','revoke','set-policy'].includes(m.action))fail('invalid-agent-admin');
       if(!exact(m,m.action==='set-policy'?['action','node','vmid','attachment_id','settings']:['action','node','vmid']))fail('invalid-agent-admin');
@@ -87,13 +91,13 @@ export function createGuestAgents({path,endpoint,writer,clock=()=>Date.now()}){
         const old=find(m.node,m.vmid);
         if(m.action==='revoke'){if(old)replace(old,null);return {ok:true,enrolled:false,endpoint};}
         const items=await snapshot(m.node,m.vmid);
-        if(m.action==='inspect')return {ok:true,enrolled:!!old,endpoint,settings:old?.policies??{},status:status(old),attachments:items};
+        if(m.action==='inspect')return {ok:true,enrolled:!!old,endpoint,bundle_sha256:bundleSha256,settings:old?.policies??{},status:status(old),attachments:items};
         if(m.action==='enroll'||m.action==='rotate'){
           if(m.action==='enroll'&&old)fail('agent-already-enrolled',409);
           if(m.action==='rotate'&&!old)fail('agent-not-enrolled',409);
           const token=randomBytes(32).toString('hex');
           replace(old,{node:m.node,vmid:m.vmid,token_hash:hash(token),policies:old?.policies??{}});
-          return {ok:true,enrolled:true,endpoint,token};
+          return {ok:true,enrolled:true,endpoint,bundle_sha256:bundleSha256,token};
         }
         if(!old||!ID.test(m.attachment_id??'')||!items.some(a=>a.id===m.attachment_id)||!policy(m.settings))fail('invalid-agent-policy');
         // Drop policies for removed catalog records; bounded persistent store.
@@ -138,12 +142,16 @@ export function createAgentServer(agents){
   let active=0;
   const server=http.createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     const send=(status,data)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
-    if(!['/api/v1/agent/config','/api/v1/agent/status'].includes(req.url)){send(404,{error:'not-found'});return;}
+    if(!['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url)){send(404,{error:'not-found'});return;}
     if(req.headers.origin||req.headers.cookie){send(403,{error:'agent-request-required'});return;}
     if(active>=4){send(429,{error:'busy'});return;}
     active++;
     try{
-      if(req.url.endsWith('/config')&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0)
+      if(req.url==='/api/v1/agent/install.tar.gz'&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0){
+        const bundle=agents.download(req.headers.authorization);
+        res.writeHead(200,{'Content-Type':'application/gzip','Content-Length':bundle.length,'Content-Disposition':'attachment; filename="pveshare-guest-agent.tar.gz"','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+        res.end(bundle);
+      }else if(req.url.endsWith('/config')&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0)
         send(200,await agents.configuration(req.headers.authorization));
       else if(req.url.endsWith('/status')&&req.method==='POST')
         send(200,agents.submit(req.headers.authorization,await boundedBody(req,16384)));
@@ -159,5 +167,8 @@ export function loadGuestAgents(writer,configDir='/etc/pveshare-web',stateDir='/
   if(!exact(c,['enabled','endpoint'])||c.enabled!==true||!writer)fail('agent-config-invalid',503);
   const u=new URL(c.endpoint);
   if(u.protocol!=='https:'||u.username||u.password||u.origin!==c.endpoint)fail('agent-endpoint-invalid',503);
-  return createGuestAgents({path:resolve(stateDir,'guest-agents.json'),endpoint:u.origin,writer});
+  const bundlePath=fileURLToPath(new URL('./guest-agent.tar.gz',import.meta.url));
+  const st=lstatSync(bundlePath);
+  if(!st.isFile()||st.uid!==0||st.mode&0o022||st.size<1||st.size>256*1024)fail('agent-bundle-invalid',503);
+  return createGuestAgents({path:resolve(stateDir,'guest-agents.json'),endpoint:u.origin,writer,bundle:readFileSync(bundlePath)});
 }

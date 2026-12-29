@@ -12,7 +12,18 @@ First enable the separate guest API using the [deployment guide](../deploy/READM
 Use the Guest agent button on a VM's attachment to enroll the VM and copy its
 bearer token. The token is persistent, shown once, and can be rotated/revoked.
 Set each required attachment's agent policy to Automatic; default is Manual.
-Inside the VM, from a reviewed checkout:
+Copy the generated **Install command** from the enrollment dialog and run it
+inside the VM. No repository checkout is required. It downloads the installer,
+agent, service, timer and uninstall script from the configured HTTPS agent
+endpoint using the token entered interactively (no token in command arguments),
+verifies the SHA-256 supplied by the management UI, extracts into
+a private temporary directory, installs and enables the systemd units, then
+removes the temporary files. This path requires curl, tar, sha256sum, sudo
+(or run the inner command as root), Python 3 and systemd. Do not bypass TLS or
+checksum checks. Append the optional mount root and local desktop username
+to the generated command if needed.
+
+Alternatively, from a reviewed repository checkout inside the VM:
 
 ```bash
 sudo bash guest-agent/install.sh https://agent.example.internal 102

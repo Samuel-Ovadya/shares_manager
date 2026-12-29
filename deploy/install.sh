@@ -160,6 +160,8 @@ pct exec "$ct" -- mkdir -m 0755 /opt/pveshare-web/dashboard/public
 for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs guest-agents.mjs public/index.html public/app.js public/style.css; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
+bash deploy/build-guest-agent-bundle.sh "$tmp/guest-agent.tar.gz"
+pct push "$ct" "$tmp/guest-agent.tar.gz" /opt/pveshare-web/dashboard/guest-agent.tar.gz --perms 0644
 pct push "$ct" webapp/pveshare-web.openrc /etc/init.d/pveshare-web --perms 0755
 printf 'PVESHARE_WEB_BIND=0.0.0.0\nPVESHARE_WEB_PORT=8080\n' > "$tmp/web.conf"
 pct push "$ct" "$tmp/web.conf" /etc/conf.d/pveshare-web --perms 0644
