@@ -8,6 +8,7 @@ import {resolve} from 'node:path';
 import {DemandCollector,requestNode,requestNodeHttp,validateConfig} from './node-client.mjs';
 import {loadWriter} from './write-client.mjs';
 import {loadRegistry} from './node-registry.mjs';
+import {loadGuestAgents,createAgentServer,boundedBody} from './guest-agents.mjs';
 
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const str=(x,max=4096)=>typeof x==='string'&&x.length<=max?x:null;
@@ -67,7 +68,7 @@ export function loadCollector(configDir='/etc/pveshare-web') {
     cert:readFileSync(resolve(configDir,'tls/backend.crt')),key:readFileSync(resolve(configDir,'tls/backend.key'))};
   return new DemandCollector(config,(e,k)=>requestNode(e,k,tls));
 }
-export function createApp({collector=null,writer=null,registry=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
+export function createApp({collector=null,writer=null,registry=null,agents=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
   const staticFiles=new Map([...assets].map(([url,[name,type]])=>[url,{bytes:readFileSync(resolve(publicDir,name)),type}]));
   let active=0,writing=false;
   const configured=()=>collector!==null&&(collector.isConfigured?.()??true);
@@ -97,6 +98,16 @@ export function createApp({collector=null,writer=null,registry=null,publicDir=fi
         try{message=JSON.parse(Buffer.concat(chunks));}catch{send(400,{error:'invalid-json'});return;}
         send(200,await registry.register(req.socket.remoteAddress,message));
       }catch(e){send([400,403,409,429].includes(e.status)?e.status:503,{error:e.status?e.code:'registration-unavailable'});}
+      return;
+    }
+    if(req.url==='/api/v1/agent/admin'){
+      if(!agents||!writer){send(404,{error:'guest-agent-disabled'});return;}
+      if(req.method!=='POST'||!writer.allowsOrigin(req.headers.origin)||req.headers['x-pveshare-ui']!=='1'||
+         (req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')){
+        send(403,{error:'request-not-allowed'});return;
+      }
+      try{send(200,await agents.admin(await boundedBody(req,4096)));}
+      catch(e){send([400,409,429,503].includes(e.status)?e.status:503,{error:e.status?e.message:'agent-unavailable'});}
       return;
     }
     if(req.url==='/api/v1/ops'){
@@ -129,7 +140,7 @@ export function createApp({collector=null,writer=null,registry=null,publicDir=fi
     }
     const url=req.url;
     if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
-    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{ }),...(writer.clusterEffects?{cluster_effects_enabled:true}:{})}:{})});return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(agents?{guest_agent_enabled:true}:{}),...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{ }),...(writer.clusterEffects?{cluster_effects_enabled:true}:{})}:{})});return;}
     if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
       send(404,{error:'not-found'});return;
     }
@@ -158,7 +169,14 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     if(!isIP(host)||!Number.isInteger(port)||port<1024||port>65535)throw Error('invalid-listen-config');
     const registry=loadRegistry();
     const collector=registry??loadCollector();
-    const server=createApp({collector,registry,writer:loadWriter(undefined,registry?.getConfig)});
+    const writer=loadWriter(undefined,registry?.getConfig);
+    const agents=loadGuestAgents(writer);
+    const server=createApp({collector,registry,writer,agents});
+    if(agents){
+      const agentServer=createAgentServer(agents);
+      agentServer.on('error',()=>{console.error('Guest agent listener failed');server.close();process.exitCode=1;});
+      agentServer.listen(8081,host,()=>console.log('Guest agent API ready on separate listener'));
+    }
     server.on('error',()=>{console.error('WebApp listener failed');process.exitCode=1;});
     server.listen(port,host,()=>console.log('PVE Share Manager ready; node source '+(collector?'configured':'not configured')));
   }catch(e){console.error('WebApp startup failed: check runtime and source configuration');process.exitCode=1;}
