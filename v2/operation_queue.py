@@ -56,6 +56,9 @@ SHARE_CODES = {
 ATTACH_CODES = {
     "attachment-register": {"succeeded": {"attachment-registered","attachment-already-registered"}},
     "attachment-attach": {"succeeded": {"attachment-attached","attachment-already-attached"}},
+    "attachment-restart-attach": {"succeeded": {"attachment-attached-and-started"}},
+    "attachment-stage": {"succeeded": {"attachment-staged"}},
+    "attachment-cancel-pending": {"succeeded": {"attachment-pending-cancelled"}},
     "attachment-detach": {"succeeded": {"attachment-detached","attachment-already-detached"}},
     "attachment-remove": {"succeeded": {"attachment-removed"}},
     "attachment-enable-startup": {"succeeded": {"attachment-startup-enabled","attachment-startup-already-enabled"}},
@@ -259,7 +262,7 @@ def validate_state(state, req):
                          and type(result["changed"]) is bool
                          and result["changed"] == (code in {"share-registered", "share-mounted", "share-unmounted", "share-removed",
                                                            "attachment-registered","attachment-attached","attachment-detached","attachment-removed",
-                                                           "attachment-startup-enabled","attachment-startup-disabled"}),
+                                                           "attachment-startup-enabled","attachment-startup-disabled","attachment-attached-and-started","attachment-staged","attachment-pending-cancelled"}),
                          "invalid-share-action-result")
                 else:
                     need(result is None, "unexpected-worker-result")
