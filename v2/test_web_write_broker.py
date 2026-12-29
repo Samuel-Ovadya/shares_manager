@@ -13,6 +13,28 @@ import web_write_broker as w
 SID = "a" * 32
 NODE = "testnode"
 
+class GuestAgentConfigTest(unittest.TestCase):
+    def test_owner_and_current_mapping_only(self):
+        from test_attachment_manager import definition
+        from test_watcher import desired, NODE, AID
+        item=definition(desired_attached=True)
+        share=desired()
+        tag="sm"+AID[:12]
+        native=Mock(side_effect=[{"virtiofs0":"dirid="+tag+",cache=auto"},
+            {"map":[{"node":NODE,"path":share["mount_point"]}]}])
+        with patch.object(w.share_teardown,"mount_safe"):
+            result=w.guest_agent_config(NODE,"102",lambda:[item],lambda:[share],lambda:{"102":(NODE,"vm")},native)
+        self.assertEqual(result["attachments"][0]["device_state"],"ready")
+        self.assertNotIn("server",result["attachments"][0])
+        with self.assertRaises(cm.ConfigError):
+            w.guest_agent_config(NODE,"103",lambda:[item],lambda:[share],lambda:{"102":(NODE,"vm")},native)
+    def test_pending_or_absent_device_is_waiting(self):
+        from test_attachment_manager import definition
+        from test_watcher import desired, NODE
+        item=definition(desired_attached=True)
+        result=w.guest_agent_config(NODE,"102",lambda:[item],lambda:[desired()],lambda:{"102":(NODE,"vm")},Mock(return_value={}))
+        self.assertEqual(result["attachments"][0]["device_state"],"waiting")
+
 
 class BrokerTest(unittest.TestCase):
     def setUp(self):
