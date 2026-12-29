@@ -10,6 +10,9 @@ from contextlib import ExitStack
 import os
 import pwd
 import socket
+import subprocess
+import re
+from pathlib import Path
 import time
 
 import config_manager as cm
@@ -36,6 +39,7 @@ COMMANDS = {
     "resolve-guest": {"vmid"},
     "attachment-power-state": {"attachment_id", "expected_revision"},
     "guest-catalog": set(),
+    "guest-agent-config": {"vmid"},
     "set-attachment-nodes": {"attachment_id", "expected_revision", "nodes"},
     "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
@@ -121,6 +125,61 @@ def resolve_guest(message, roster, eligible):
     if "guest_type" in message:
         need(message["guest_type"]==item[1],"guest-type-mismatch")
     return {"vmid":message["vmid"],"node":item[0],"type":item[1]}
+
+
+def agent_native_json(args):
+    # Fixed native API endpoints, no shell, bounded response.
+    result=subprocess.run(["/usr/bin/pvesh","get",*args,"--output-format","json"],
+        env=share_apply.ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=5,check=True)
+    return cm.strict_json(result.stdout,cm.MAX_DOCUMENT)
+
+
+def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json):
+    """Standalone owner-scoped metadata; never call full inventory or guest agent."""
+    roster=owners()
+    need(roster.get(vmid)==(node,"vm"),"agent-guest-unverified")
+    records=attachments()
+    shares=catalog()
+    selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm"]
+    need(len(selected)<=64,"agent-attachment-limit")
+    # Native current config is distinct from the merged pending configuration.
+    config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
+    need(isinstance(config,dict),"agent-native-config-unverified")
+    tags=[str(v).split(",",1)[0].removeprefix("dirid=")
+          for k,v in config.items() if re.fullmatch(r"virtiofs[0-9]",k)]
+    by_share={r["id"]:r for r in shares}
+    result=[]
+    for item in selected:
+        am.validate(item)
+        tag="sm"+item["id"][:12]
+        share=by_share.get(item["share_id"])
+        state="waiting"
+        if not item["desired_attached"]:
+            state="detached"
+        elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,{node}) is not None and tags.count(tag)==1:
+            try:
+                mapping=native(["/cluster/mapping/dir/"+tag])
+                maps=mapping["map"]
+                need(isinstance(maps,list) and len(maps)==1,"agent-mapping-unverified")
+                row=maps[0]
+                if isinstance(row,str):
+                    row=dict(part.split("=",1) for part in row.split(","))
+                need(row["node"]==node and row["path"]==str(Path(share["mount_point"])/item["subdir"]),
+                     "agent-mapping-unverified")
+                # A native device pointing at an unmounted host directory is not
+                # eligible even if the directory still exists.
+                share_teardown.mount_safe(share,True)
+                state="ready"
+            except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+                state="waiting"
+        result.append({"id":item["id"],"name":share["name"] if share else "share",
+            "tag":tag,"guest_path":item["guest_path"] or "/mnt/share-"+item["id"],
+            "device_state":state,"revision":item["revision"]})
+    need(roster==owners() and records==attachments() and shares==catalog(),
+         "agent-catalog-changed")
+    return {"vmid":vmid,"attachments":result}
+
 
 
 def attachment_record(message, node, roster, eligible):
@@ -321,6 +380,8 @@ def dispatch(message, *, check_node=cm.check_standalone,
         return delete_share_standalone(message,node,open_store)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
+    if cmd == "guest-agent-config":
+        return guest_agent_config(node,message["vmid"],attachments,catalog,owners)
     if cmd == "attachment-power-state":
         item=current(attachments(),message["attachment_id"],message["expected_revision"])
         need(am.owner(item,owners())==node,"guest-owner-not-local")
@@ -425,7 +486,7 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
-    if cmd == "attachment-power-state":
+    if cmd in ("attachment-power-state","guest-agent-config"):
         raise cm.ConfigError("guest-power-operation-unsupported")
     if cmd == "resolve-guest":
         return {"guest":resolve_guest(message,owners(),scope.members)}
@@ -566,7 +627,7 @@ def handle(conn, uid, run=production_dispatch):
         result = {"ok": False, "schema_version": 1, "error": code if isinstance(message,dict)
                   and message.get("command")=="delete-share" and code in deletion_reasons
                   else "request-rejected-or-conflict"}
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError, subprocess.SubprocessError):
         result = {"ok": False, "schema_version": 1, "error": "write-broker-unavailable"}
     try:
         conn.settimeout(5)
