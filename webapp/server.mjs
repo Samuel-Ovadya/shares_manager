@@ -27,7 +27,7 @@ function attachmentRows(e){
     return {id:str(id,128),share_id:str(def?.share_id??a?.share_id,128),type:str(def?.type??a?.type,8),
       vmid:str(def?.vmid??a?.vmid,16)??num(a?.vmid),owner_node:str(view?view.owner_node:a?.owner_node,63),
       ownership:str(view?(view.owner_node===e.node?'local':view.owner_node?'remote':'unknown'):a?.ownership,64),
-      guest_path:str(def?.guest_path??a?.guest_path), configured:bool(a?.configured),runtime:str(a?.runtime,64),
+      guest_path:str(def?.guest_path??a?.guest_path), configured:bool(a?.configured),pending:bool(a?.pending),mapping_matches:bool(a?.mapping_matches),dirid:str(a?.dirid,128),runtime:str(a?.runtime,64),
       service_enabled:bool(a?.service_enabled), desired_revision:num(def?.revision),
       allowed_nodes:Array.isArray(def?.allowed_nodes)?def.allowed_nodes.filter(n=>str(n,63)!==null):null,
       desired_attached:bool(def?.desired_attached),startup_enabled:bool(def?.startup_enabled),
