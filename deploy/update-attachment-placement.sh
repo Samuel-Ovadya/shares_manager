@@ -21,12 +21,12 @@ python3 -B -c 'import sys; sys.path.insert(0,"/opt/pveshare-api"); import config
 host=/opt/pveshare-api
 dashboard=/opt/pveshare-web/dashboard
 host_files=(pve_share_manager.sh config_manager.py cluster_transaction.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py attachment_manager.py attachment_apply.py attachment_startup.py operation_queue.py)
-ct_files=(server.mjs write-client.mjs public/index.html public/app.js public/style.css)
+ct_files=(server.mjs write-client.mjs guest-agents.mjs public/index.html public/app.js public/style.css)
 [[ -d "$host" && ! -L "$host" && $(stat -c %u "$host") == 0 ]]
 for f in "${host_files[@]}"; do
   [[ -f "$host/$f" && ! -L "$host/$f" && $(stat -c %u "$host/$f") == 0 ]]
 done
-pct exec "$ct" -- sh -ec 'for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public; do test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0; done; for f in "$@"; do test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done' sh "${ct_files[@]/#/$dashboard/}"
+pct exec "$ct" -- sh -ec 'for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public; do test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0; done; for f in "$@"; do if [ "$f" = /opt/pveshare-web/dashboard/guest-agents.mjs ] && [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi; test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done' sh "${ct_files[@]/#/$dashboard/}"
 pct exec "$ct" -- rc-service pveshare-web status
 echo 'Update attachment placement, guarded guest lifecycle API, CLI, queue worker and WebApp.'
 echo 'No reinstall, guest changes, credential changes or origin changes. New automatic registrations can be queued after restart.'
@@ -37,7 +37,7 @@ read -rp 'No concurrent operator changes; type UPDATE to proceed: ' confirm
 backup=$(mktemp -d /root/pveshare-attachment-placement.XXXXXX)
 mkdir -p "$backup/host" "$backup/ct/public"
 for f in "${host_files[@]}"; do cp -p "$host/$f" "$backup/host/$f"; done
-for f in "${ct_files[@]}"; do pct pull "$ct" "$dashboard/$f" "$backup/ct/$f"; done
+for f in "${ct_files[@]}"; do if pct exec "$ct" -- test -f "$dashboard/$f"; then pct pull "$ct" "$dashboard/$f" "$backup/ct/$f"; elif [[ $f != guest-agents.mjs ]]; then exit 1; fi; done
 echo "Backup: $backup"
 trap 'echo "Update interrupted; original files retained at $backup. Inspect service before retrying." >&2' ERR
 # Accept only known worker implementations. The automatic worker requires
