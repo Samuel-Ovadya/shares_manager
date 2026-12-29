@@ -1,6 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
+let guestAgentEnabled=false,agentTarget=null,agentBusy=false;
 let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
@@ -80,7 +81,7 @@ function render(data){
   const shareNodes=nodes.filter(n=>!el('share-node-filter').value||n.node===el('share-node-filter').value);
   const attachmentNodes=nodes.filter(n=>!el('attachment-node-filter').value||n.node===el('attachment-node-filter').value);
   rows('share-rows',shareNodes.flatMap(n=>(n.shares??[]).map(s=>[s.name??s.id,n.node,s.mount_point,state(s.mount_state,n.current),n.current?boolean(s.service_enabled,'Enabled','Disabled'):pill('Unverified','warn'),n.current?boolean(s.nas_reachable,'Reachable','Unreachable'):pill('Unverified','warn'),...(writeEnabled?[shareActions(n,s,data.mode)]:[])])),writeEnabled?7:6,'No reported shares; absence is not established for unavailable nodes.');
-  rows('attachment-rows',attachmentNodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[guestLabel(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?boolean(a.configured,'Yes','No'):pill('Unverified','warn'),state(a.runtime,n.current),n.current?boolean(a.desired_attached,'Attached','Detached'):pill('Unverified','warn'),n.current?label(a.service_enabled===null?'Unknown':a.service_enabled?'Enabled':'Disabled')+' / desired '+label(a.startup_enabled===null?'Unknown':a.startup_enabled?'Enabled':'Disabled'):'Unverified',...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?9:8,'No reported owner-local attachments.');
+  rows('attachment-rows',attachmentNodes.flatMap(n=>(n.attachments??[]).filter(a=>a.ownership!=='remote').map(a=>[guestLabel(a.vmid),a.owner_node??n.node,a.share_id,a.guest_path,n.current?(a.pending===true?pill('Pending restart','warn'):boolean(a.configured,'Yes','No')):pill('Unverified','warn'),state(a.runtime,n.current),n.current?boolean(a.desired_attached,'Attached','Detached'):pill('Unverified','warn'),n.current?label(a.service_enabled===null?'Unknown':a.service_enabled?'Enabled':'Disabled')+' / desired '+label(a.startup_enabled===null?'Unknown':a.startup_enabled?'Enabled':'Disabled'):'Unverified',...(writeEnabled?[attachmentActions(n,a,data.mode)]:[])])),writeEnabled?9:8,'No reported owner-local attachments.');
   set('notice',complete?'Current node inventory.': 'Partial or unverified inventory. Missing evidence is not absence.');
   el('notice').className='notice '+(complete?'ok':'warn');
 }
@@ -115,7 +116,7 @@ async function operation(message){
 }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function awaitOperation(node,id){
-  for(let i=0;i<45&&!document.hidden;i++){
+  for(let i=0;i<150&&!document.hidden;i++){
     const {operation:rec}=await operation({command:'get-operation',node,operation_id:id});
     const state=rec.state;
     set('write-result',id+' · '+state.status+(state.result_code?' · '+state.result_code:''));
@@ -541,6 +542,120 @@ async function ensureAttachmentMount(n,a){
   await executeAction({node:n.node,share_id:share.id,expected_revision:share.desired_revision},'prepare-action','share-mount');
   return true;
 }
+// Shell snippets are displayed as text only and never run by the application.
+function shellQuote(value){return "'"+String(value).replaceAll("'","'\\''")+"'";}
+function guestSetupCommands(a,share){
+  const tag=a.dirid;
+  if(a.type!=='vm'||a.mapping_matches!==true||!a.configured||!(/^[a-f0-9]{32}$/.test(a.id??''))||
+     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag??''))return null;
+  const path=a.guest_path||'/mnt/share-'+a.id;
+  if(!path.startsWith('/')||path==='/'||/[\x00-\x1f\x7f]/.test(path)||
+     path.split('/').some(p=>p==='..'||p==='.')||path.startsWith('/proc/')||
+     path.startsWith('/sys/')||path.startsWith('/dev/'))return null;
+  const qpath=shellQuote(path),qtag=shellQuote(tag);
+  const shortcut=shellQuote((share?.name??'share').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,80)+'-'+a.id.slice(0,8));
+  // mountpoint prevents stacking a new filesystem on an existing mount.
+  const manual='sudo mkdir -p -- '+qpath+' && if ! mountpoint -q -- '+qpath+
+    '; then if contents=$(sudo find '+qpath+' -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$contents" ]; then sudo mount -t virtiofs -- '+qtag+' '+qpath+'; else echo "Mount directory is not empty; refusing to cover files."; fi; else findmnt --mountpoint '+qpath+'; fi';
+  const fstab=/[#"']/.test(path)?'Mount path contains characters requiring manual fstab review.':tag+' '+path.replaceAll('\\','\\134').replaceAll(' ','\\040').replaceAll('\t','\\011')+
+    ' virtiofs nofail,x-systemd.automount,x-systemd.mount-timeout=10s 0 0';
+  const desktop='desktop="$(xdg-user-dir DESKTOP)" && test -n "$desktop" && test -d "$desktop" && ln -sT -- '+qpath+' "$desktop"/'+shortcut;
+  return {manual,fstab,desktop};
+}
+function showGuestSetup(a,share){
+  const commands=guestSetupCommands(a,share);
+  if(!commands)return;
+  set('guest-setup-target',guestLabel(a.vmid)+' · '+(share?.name??a.share_id)+(a.pending?' · after next power cycle':''));
+  for(const key of ['manual','fstab','desktop'])el('guest-setup-'+key).value=commands[key];
+  el('guest-setup-dialog').showModal();
+}
+el('guest-setup-close').addEventListener('click',()=>el('guest-setup-dialog').close());
+for(const key of ['manual','fstab','desktop']){
+  el('guest-setup-copy-'+key).addEventListener('click',async()=>{
+    const field=el('guest-setup-'+key);
+    try{await navigator.clipboard.writeText(field.value);set('guest-setup-note','Copied.');}
+    catch{field.select();set('guest-setup-note','Select and copy the command manually.');}
+  });
+}
+async function agentAdmin(message){
+  const r=await fetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
+}
+function guestAgentInstallCommand(endpoint,vmid,digest){
+  if(!/^[a-f0-9]{64}$/.test(digest??''))throw Error('Agent installer unavailable; update the WebApp.');
+  const script=[
+    'set -euo pipefail',
+    'umask 077',
+    'read -rsp "Paste the guest enrollment token (shown once): " token; echo',
+    '[[ $token =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid token" >&2; exit 1; }',
+    'tmp=$(mktemp -d)',
+    "trap 'rm -rf -- \"$tmp\"' EXIT",
+    'cd "$tmp"',
+    'printf "Authorization: Bearer %s\\n" "$token" | curl -q --header @- --fail --silent --show-error --proto =https --connect-timeout 10 --max-time 60 --max-filesize 262144 --output agent.tar.gz '+shellQuote(endpoint+'/api/v1/agent/install.tar.gz'),
+    'printf "%s  agent.tar.gz\\n" '+shellQuote(digest)+' | sha256sum -c -',
+    'tar -xzf agent.tar.gz --no-same-owner',
+    'printf "%s\\n" "$token" | bash ./install.sh "$@"',
+    'unset token'
+  ].join('\n');
+  return 'sudo bash -c '+shellQuote(script)+' -- '+shellQuote(endpoint)+' '+shellQuote(vmid);
+}
+async function refreshAgentDialog(){
+  if(!agentTarget)return;
+  const target=agentTarget;
+  const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
+  if(agentTarget!==target)return;
+  const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
+  el('agent-policy').value=settings.policy;
+  el('agent-read-only').checked=settings.read_only;
+  el('agent-shortcut').checked=settings.shortcut;
+  el('agent-enroll').disabled=d.enrolled;
+  el('agent-rotate').disabled=!d.enrolled;
+  el('agent-revoke').disabled=!d.enrolled;
+  el('agent-save').disabled=!d.enrolled;
+  const seen=d.status?.last_seen;
+  set('agent-state',!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
+  const reported=d.status?.attachments?.find(a=>a.id===target.id);
+  set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
+  el('agent-install-command').value=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
+}
+async function openAgentDialog(n,a){
+  if(agentBusy)return;
+  agentTarget={node:n.node,vmid:String(a.vmid),id:a.id};
+  set('agent-target',guestLabel(a.vmid)+' · '+(n.shares?.find(s=>s.id===a.share_id)?.name??a.share_id));
+  set('agent-note','');el('agent-install-command').value='';el('agent-token').value='';el('agent-token-row').hidden=true;
+  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save'])el(id).disabled=true;
+  el('agent-settings-dialog').showModal();
+  try{await refreshAgentDialog();}catch(e){set('agent-note',e.message);}
+}
+async function agentChange(action){
+  if(agentBusy||!agentTarget)return;
+  const target=agentTarget;
+  if(action==='rotate'||action==='revoke'){
+    if(!window.confirm(action==='rotate'?'Rotate this VM token? The old agent must be re-enrolled.':'Revoke this VM token? Existing guest mounts are preserved.'))return;
+  }
+  agentBusy=true;
+  try{
+    const message={action,node:target.node,vmid:target.vmid};
+    if(action==='set-policy'){
+      message.attachment_id=target.id;
+      message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
+    }
+    const d=await agentAdmin(message);
+    if(agentTarget!==target)return;
+    if(d.token){el('agent-token').value=d.token;el('agent-token-row').hidden=false;}
+    else if(action==='revoke'){el('agent-token').value='';el('agent-token-row').hidden=true;}
+    set('agent-note',action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.');
+    await refreshAgentDialog();
+  }catch(e){set('agent-note',e.message);}
+  finally{agentBusy=false;}
+}
+for(const [id,action] of [['agent-enroll','enroll'],['agent-rotate','rotate'],['agent-revoke','revoke'],['agent-save','set-policy']])
+  el(id).addEventListener('click',()=>agentChange(action));
+el('agent-refresh').addEventListener('click',()=>refreshAgentDialog().catch(e=>set('agent-note',e.message)));
+el('agent-close').addEventListener('click',()=>el('agent-settings-dialog').close());
+el('agent-settings-dialog').addEventListener('close',()=>{agentTarget=null;el('agent-token').value='';el('agent-token-row').hidden=true;});
+for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-install','agent-install-command']])
+  el(button).addEventListener('click',async()=>{try{await navigator.clipboard.writeText(el(field).value);set('agent-note','Copied.');}catch{el(field).select();set('agent-note','Select and copy manually.');}});
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
@@ -561,25 +676,48 @@ function attachmentActions(n,a,mode){
       b.addEventListener('click',()=>writeFlow(()=>inspectRegistration(base,'prepare-attachment-action','attachment-register')));wrap.append(b);
     }
   }
+  const share=n.shares?.find(s=>s.id===a.share_id);
+  if(guestAgentEnabled&&mode==='standalone'&&a.type==='vm'){
+    const b=document.createElement('button');b.className='secondary';b.textContent='Guest agent';
+    b.disabled=writeBusy;b.addEventListener('click',()=>openAgentDialog(n,a));wrap.append(b);
+  }
+  if(verified&&guestSetupCommands(a,share)){
+    const b=document.createElement('button');b.className='secondary';b.textContent='Guest setup';
+    b.addEventListener('click',()=>showGuestSetup(a,share));wrap.append(b);
+  }
   const policy=async(desired_attached,startup_enabled)=>{
     const r=await operation({...base,command:'set-attachment-policy',desired_attached,startup_enabled});
     return {...base,expected_revision:r.attachment.revision};
   };
   liveSwitch(wrap,'Attach',verified&&typeof a.configured==='boolean'?a.configured:null,effects&&verified&&(permitted||a.configured===true),async enabled=>{
-    if(!window.confirm((enabled?'Attach':'Detach')+' share for '+a.type+' '+a.vmid+'? Guest must be stopped.'+
-       (enabled?' If the required share is unmounted and uses Auto/Always, it will be mounted first.':'')))return;
+    let action=enabled?'attachment-attach':a.pending===true?'attachment-cancel-pending':'attachment-detach';
+    if(enabled&&mode==='standalone'){
+      const {power_state}=await operation({...base,command:'attachment-power-state'});
+      if(power_state==='running'){
+        if(window.confirm('Guest '+a.vmid+' is running. Approve graceful shutdown, attach, and start? Cancel to consider attaching later.')){
+          action='attachment-restart-attach';
+        }else{
+          if(!window.confirm(a.type==='vm'?'Prepare attachment for the next full stop/start without shutting down the VM now?':'Save desired attachment without shutting down the container? Native deferred LXC staging is not yet validated; attach manually when stopped.'))return;
+          if(a.type==='vm')action='attachment-stage';
+          else {await policy(true,false);set('write-result','Desired attachment saved; attach when the container is stopped.');return;}
+        }
+      }else if(power_state==='stopped'){
+        if(!window.confirm('Attach share to stopped guest '+a.vmid+'? It will remain stopped.'))return;
+      }else throw Error('Guest power state is unverified or locked; no changes made');
+    }else if(!window.confirm((enabled?'Attach':a.pending?'Cancel pending attachment for':'Detach')+' share for '+a.type+' '+a.vmid+'?'+
+       (a.pending&&!enabled?' No shutdown will be requested.':' Guest must be stopped.')))return;
     const mountedFirst=enabled?await ensureAttachmentMount(n,a):false;
     try{
       const next=await policy(enabled,enabled&&a.startup_enabled===true);
       if(!enabled&&a.service_enabled===true)await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
-      await executeAction(next,'prepare-attachment-action',enabled?'attachment-attach':'attachment-detach');
+      await executeAction(next,'prepare-attachment-action',action);
     }catch(e){
       if(mountedFirst)throw Error('Required share mounted; attachment not confirmed: '+e.message);
       throw e;
     }
   });
   liveSwitch(wrap,'Startup',verified&&typeof a.service_enabled==='boolean'?a.service_enabled:null,
-    effects&&verified&&(a.service_enabled===true||permitted&&a.configured===true),async enabled=>{
+    effects&&verified&&(a.service_enabled===true||permitted&&a.configured===true&&a.pending!==true),async enabled=>{
       if(!window.confirm((enabled?'Enable':'Disable')+' attachment startup?'))return;
       const next=await policy(enabled||a.desired_attached===true,enabled);
       await executeAction(next,'prepare-attachment-action',enabled?'attachment-enable-startup':'attachment-disable-startup');
@@ -592,7 +730,7 @@ function attachmentActions(n,a,mode){
       const next=a.desired_attached||a.startup_enabled?await policy(false,false):base;
       if(verified){
         await executeAction(next,'prepare-attachment-action','attachment-disable-startup');
-        if(a.configured===true)await executeAction(next,'prepare-attachment-action','attachment-detach');
+        if(a.configured===true)await executeAction(next,'prepare-attachment-action',a.pending===true?'attachment-cancel-pending':'attachment-detach');
       }
       await executeAction(next,'prepare-attachment-action','attachment-remove');
       set('write-result','Attachment removed');
@@ -644,7 +782,7 @@ el('create-share').addEventListener('submit',async e=>{
 });
 async function initialize(){
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
-    writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
+    guestAgentEnabled=h.guest_agent_enabled===true;writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;
     set('sidebar-mode',writeEnabled?'Share management':'Read-only dashboard');set('footer-mode',writeEnabled?'Live observations · Queued operations':'Live discovery only');
   }catch{}

@@ -20,7 +20,7 @@ import operation_queue as q
 import watcher
 import share_teardown
 
-EFFECTS = q.MUTATING_ACTIONS | {"reconcile-apply"}
+EFFECTS = (q.MUTATING_ACTIONS - q.attachment_apply.NEW_ACTIONS) | {"reconcile-apply"}
 MAX = 65536
 HELPER = "/opt/pveshare-api/cluster_lock.pl"
 

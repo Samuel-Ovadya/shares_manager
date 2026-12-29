@@ -21,12 +21,12 @@ test('explicit attach mounts Auto/Always first, respects Manual, and reports par
   const node={node:'node-a',current:true,shares:[share]};
   const attachment={id:aid,share_id:sid,vmid:'111',type:'lxc',owner_node:'node-a',registration:'present',
     desired_revision:7,configured:false,service_enabled:false,desired_attached:true,startup_enabled:false,allowed_nodes:['node-a']};
-  let failMount=false,failAttach=false;
-  const context={document,window:{confirm:()=>true},recordAction:async(base,command,action)=>{
+  let failMount=false,failAttach=false,powerState="stopped",answers=[];
+  const context={document,window:{confirm:()=>answers.length?answers.shift():true},recordAction:async(base,command,action)=>{
     calls.push({action,...base});
     if(action==='share-mount'&&failMount)throw Error('share-mount failed · access-denied');
     if(action==='attachment-attach'&&failAttach)throw Error('attachment-attach blocked · attachment-preconditions-failed');
-  },recordPolicy:async message=>{calls.push({action:message.command,...message});return message.command==='delete-share'?{deleted_share_id:sid}:{attachment:{revision:8}};}};
+  },recordPolicy:async message=>{if(message.command==="attachment-power-state")return {power_state:powerState};calls.push({action:message.command,...message});return message.command==='delete-share'?{deleted_share_id:sid}:{attachment:{revision:8}};}};
   const src=readFileSync(new URL('./public/app.js',import.meta.url),'utf8');
   runInNewContext(src.replace(/initialize\(\);\s*$/,''),context);
   runInNewContext('executeAction=recordAction;operation=recordPolicy;',context);
@@ -81,6 +81,23 @@ test('explicit attach mounts Auto/Always first, respects Manual, and reports par
   node.attachments=[];share.registration='absent';calls.length=0;
   await deleteShare().emit('click');
   assert.deepEqual(calls.map(x=>x.action),['delete-share']);
+  // Approval is explicit; declining the shutdown can never enqueue the restart action.
+  share.mount_state='matching';share.registration='present';attachment.type='vm';attachment.configured=false;attachment.desired_attached=false;
+  powerState='running';calls.length=0;answers=[true];
+  await attach().emit('click');
+  assert.deepEqual(calls.map(x=>x.action),['set-attachment-policy','attachment-restart-attach']);
+  calls.length=0;answers=[false,true];
+  await attach().emit('click');
+  assert.deepEqual(calls.map(x=>x.action),['set-attachment-policy','attachment-stage']);
+  calls.length=0;answers=[false,false];
+  await attach().emit('click');assert.deepEqual(calls,[]);
+  calls.length=0;powerState='unknown';answers=[true];
+  await attach().emit('click');assert.deepEqual(calls,[]);
+  const commands=context.guestSetupCommands({...attachment,configured:true,mapping_matches:true,dirid:'sm'+aid.slice(0,12),guest_path:"/mnt/test's share"},share);
+  assert.match(commands.manual,/mount -t virtiofs/);
+  assert.ok(commands.manual.includes("test'\\''s share"));
+  assert.ok(commands.desktop.includes('ln -sT --'));
+  assert.equal(context.guestSetupCommands({...attachment,configured:true,mapping_matches:false},share),null);
   // Rendering after a manual unmount cannot trigger any mount.
   calls.length=0;attach();assert.equal(calls.length,0);
 });

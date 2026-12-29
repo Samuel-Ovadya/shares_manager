@@ -15,9 +15,10 @@ from test_watcher import NODE,SID,AID,NOW,desired,attachment,inventory,compare
 
 
 def observation(state):
-    rows=[] if state=="unregistered" else [attachment(configured=state=="attached",
-        recorded_attached=state=="attached",attached=state=="attached",
-        mapping_matches=True if state=="attached" else None,
+    configured=state in ("attached","pending")
+    rows=[] if state=="unregistered" else [attachment(configured=configured,
+        recorded_attached=configured,attached=configured,
+        mapping_matches=True if configured else None,pending=state=="pending",
         runtime="unknown", observed_guest_paths=None)]
     return compare(obs=inventory(attachments=rows))
 
@@ -30,7 +31,7 @@ class Executor(unittest.TestCase):
         finally: self.locks.pop()
 
     def run_action(self,action,states,**kw):
-        attached=action=="attachment-attach"
+        attached=action in ("attachment-attach","attachment-stage","attachment-restart-attach")
         record=definition(desired_attached=attached)
         self.locks=[]
         self.call=Mock()
@@ -97,6 +98,37 @@ class Executor(unittest.TestCase):
         check=Mock(side_effect=cm.ConfigError("orphan"))
         self.assertEqual(self.run_action("attachment-detach",["detached"],check_no_device=check)[0],"blocked")
         self.call.assert_not_called()
+
+    def test_staging_never_calls_power(self):
+        power=Mock()
+        result=self.run_action("attachment-stage",["detached","pending"],
+            read_state=Mock(return_value="running"),run_power=power)
+        self.assertEqual(result[1],"attachment-staged")
+        power.assert_not_called()
+
+    def test_restart_uses_graceful_shutdown_and_start(self):
+        power=Mock()
+        with patch.object(a.share_teardown,"read_config",return_value="name: test"):
+            result=self.run_action("attachment-restart-attach",["detached","attached"],
+                read_state=Mock(side_effect=["running","running","stopped","running"]),run_power=power)
+        self.assertEqual(result[1],"attachment-attached-and-started")
+        self.assertEqual([c.args[1] for c in power.call_args_list],["shutdown","start"])
+
+    def test_restart_refuses_unknown_or_stopped_guest(self):
+        for state in ("unknown","stopped","locked"):
+            power=Mock()
+            result=self.run_action("attachment-restart-attach",["detached"],
+                read_state=Mock(return_value=state),run_power=power)
+            self.assertEqual(result[0],"blocked")
+            power.assert_not_called()
+            self.call.assert_not_called()
+
+    def test_cancel_pending_never_calls_power(self):
+        power=Mock()
+        result=self.run_action("attachment-cancel-pending",["pending","detached"],
+            read_state=Mock(return_value="running"),run_power=power)
+        self.assertEqual(result[1],"attachment-pending-cancelled")
+        power.assert_not_called()
 
 
 class Queue(unittest.TestCase):

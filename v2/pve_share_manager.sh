@@ -390,7 +390,7 @@ def guest_config(ct,vmid):
             if not lines: raise ValueError()
         return "\n".join(lines)
     except (OSError,UnicodeError,ValueError):
-        return probe("pct" if ct else "qm","config",vmid)
+        return probe("pct" if ct else "qm","config",vmid,"--current","1")
 
 def decode_mapping_row(row):
     if isinstance(row,str):
@@ -464,7 +464,7 @@ def guest(a):
     share=shares.get(a["share_id"])
     path=posixpath.normpath(posixpath.join(share["mount_point"],a["subdir"])) if share else None
     tag=a["dirid"] or "sm"+a["id"][:12]
-    a.update(configured=None, runtime="unknown", observed_slot=None, mapping_matches=None,
+    a.update(configured=None, pending=None, runtime="unknown", observed_slot=None, mapping_matches=None,
              observed_guest_paths=None, slot_conflict=None, attached=None,
              service_enabled=None, unit_file_state=None, service_active=None)
     owner=owners.get(vmid)
@@ -488,6 +488,19 @@ def guest(a):
                 exact=parts[0].removeprefix("dirid=")==tag
             if exact: matches.append(index)
             elif index==a["recorded_slot"] or (ct and "mp="+a["guest_path"] in parts):
+                conflict=True
+        a["pending"]=False
+        if not ct and not matches and not conflict and a["recorded_attached"]:
+            merged=probe("qm","config",vmid)
+            if merged is None:
+                a["pending"]=None
+                return
+            pending_matches=[index for index,value in re.findall(r"^virtiofs(\d+):\s*([^\n]+)",merged,re.M)
+                             if value.split(",")[0].removeprefix("dirid=")==tag]
+            if pending_matches==[a["recorded_slot"]]:
+                matches=pending_matches
+                a["pending"]=True
+            elif pending_matches:
                 conflict=True
         a["configured"]=len(matches)==1
         if len(matches)==1:
@@ -1101,6 +1114,7 @@ get_free_guest_slot() {
         done
     else
         config="$(qm config "$vmid" 2>/dev/null)" || return 1
+        config+=$'\n'"$(qm config "$vmid" --current 1 2>/dev/null)" || return 1
         for slot in $(seq 0 9); do
             grep -qE "^virtiofs${slot}:" <<< "$config" || { printf '%s' "$slot"; return 0; }
         done
@@ -1317,6 +1331,9 @@ attach_configured_attachment() (
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
     if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
+    if [[ ${2:-} == --defer ]]; then
+        [[ $TYPE == vm && $(qm status "$VMID") == "status: running" ]] || return 1
+    fi
     report_resource attachment "$id" || return 1
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
     load_share_config "$saved_share_id" || return 1
@@ -1413,6 +1430,13 @@ detach_configured_attachment() (
     load_attachment "$id" || return $?
     require_local_guest "$TYPE" "$VMID" || return 1
     if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
+    if [[ ${2:-} == --cancel-pending ]]; then
+        [[ $TYPE == vm && "$ATTACHED" == 1 && $SLOT =~ ^[0-9]$ && -n $DIRID ]] || return 1
+        current="$(qm config "$VMID" --current 1)" || return 1
+        if grep -qE "^virtiofs${SLOT}:" <<< "$current" || grep -Fq -- "$DIRID" <<< "$current"; then
+            err "Device is already active; normal stopped-guest detach required."; return 1
+        fi
+    fi
     report_resource attachment "$id" || return 1
     if [[ ${ATTACHED:-0} != 1 ]]; then
         if [[ $TYPE == lxc ]]; then
@@ -1456,6 +1480,12 @@ detach_configured_attachment() (
             if grep -q "^virtiofs$saved_slot:" <<< "$guest_config" ||
                grep -E '^virtiofs[0-9]+:' <<< "$guest_config" | grep -F -- "$saved_dirid" >/dev/null; then
                 err "VM device still present. Mapping retained."; return 1
+            fi
+            if [[ ${2:-} == --cancel-pending ]]; then
+                current="$(qm config "$saved_vmid" --current 1)" || return 1
+                if grep -Fq -- "$saved_dirid" <<< "$current"; then
+                    err "Device activated concurrently. Mapping retained."; return 1
+                fi
             fi
             verify_local_mapping "$saved_dirid" "$saved_host" || { err "Mapping changed or unavailable."; return 1; }
             pvesh delete "/cluster/mapping/dir/$saved_dirid" || {
@@ -1774,8 +1804,8 @@ dispatch() {
     case "$command" in
         add|shares) add_share "$@" ;;
         attachment|configure-attachment) configure_attachment "$@" ;;
-        attach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID [--require-stopped]"; return 2; }; attach_configured_attachment "$@" ;;
-        detach) [[ $# == 1 || ( $# == 2 && $2 == --require-stopped ) ]] || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID [--require-stopped]"; return 2; }; detach_configured_attachment "$@" ;;
+        attach) [[ $# == 1 || ( $# == 2 && ( $2 == --require-stopped || $2 == --defer ) ) ]] || { err "Usage: $SCRIPT_PATH attach ATTACHMENT_ID [--require-stopped]"; return 2; }; attach_configured_attachment "$@" ;;
+        detach) [[ $# == 1 || ( $# == 2 && ( $2 == --require-stopped || $2 == --cancel-pending ) ) ]] || { err "Usage: $SCRIPT_PATH detach ATTACHMENT_ID [--require-stopped]"; return 2; }; detach_configured_attachment "$@" ;;
         enable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH enable-attachment ATTACHMENT_ID"; return 2; }; enable_attachment_startup "$1" ;;
         disable-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH disable-attachment ATTACHMENT_ID"; return 2; }; disable_attachment_startup "$1" ;;
         remove-attachment) (($# == 1)) || { err "Usage: $SCRIPT_PATH remove-attachment ATTACHMENT_ID"; return 2; }; remove_configured_attachment "$1" ;;

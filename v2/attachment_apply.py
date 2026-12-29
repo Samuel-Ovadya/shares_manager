@@ -14,7 +14,8 @@ import startup_apply
 import startup_guard as units
 import watcher
 
-ACTIONS = {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"} | policy.ACTIONS
+NEW_ACTIONS = {"attachment-restart-attach", "attachment-stage", "attachment-cancel-pending"}
+ACTIONS = NEW_ACTIONS | {"attachment-register", "attachment-attach", "attachment-detach", "attachment-remove"} | policy.ACTIONS
 need = cm.require
 BLOCK_REASONS = {"guest-not-stopped", "guest-owner-changed", "guest-owner-not-allowed",
     "guest-path-still-referenced", "vm-device-still-referenced", "vm-mapping-still-referenced",
@@ -22,9 +23,54 @@ BLOCK_REASONS = {"guest-not-stopped", "guest-owner-changed", "guest-owner-not-al
     "attachment-unit-state-unverified", "attachment-unit-absence-unverified",
     "attachment-startup-not-inactive", "attachment-still-attached", "attachment-runtime-still-present", "attachment-inventory-unverified",
     "attachment-identity-unverified", "attachment-not-desired", "attachment-detach-not-desired",
-    "share-not-mounted", "share-not-registered"}
+    "share-not-mounted", "share-not-registered", "guest-power-state-unverified",
+    "guest-not-running", "guest-power-operation-unsupported", "guest-locked-or-ha",
+    "guest-pending-changes", "attachment-not-pending"}
 ENV = share_apply.ENV
 LEGACY = cm.PVE_ROOT / "share-manager" / "attachments"
+
+
+def _guest_state(record, node):
+    """Fixed owner-local native status; never use a guest agent or accept argv."""
+    typ = "lxc" if record["type"] == "lxc" else "qemu"
+    path = cm.PVE_ROOT / "nodes" / node / ("lxc" if typ == "lxc" else "qemu-server") / (record["vmid"] + ".conf")
+    raw = share_teardown.read_config(path)
+    current = raw.split("\n[", 1)[0]
+    ha = cm.PVE_ROOT / "ha" / "resources.cfg"
+    # Refuse any HA-managed guest. Neither the power sequence nor pending
+    # staging participates in the HA resource manager.
+    import re
+    if re.search(r"(?m)^lock:", current) or (ha.exists() and
+        re.search(r"(?m)^(?:vm|ct):\s*" + re.escape(record["vmid"]) + r"\s*$",
+                  share_teardown.read_config(ha))):
+        return "locked"
+    reply = subprocess.run(["/usr/bin/pvesh", "get",
+        "/nodes/"+node+"/"+typ+"/"+record["vmid"]+"/status/current", "--output-format", "json"],
+        env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=8, check=True)
+    status = cm.strict_json(reply.stdout, 65536)
+    if status.get("status") == "stopped":
+        return "stopped"
+    if status.get("status") == "running" and (typ == "lxc" or status.get("qmpstatus") == "running"):
+        return "running"
+    return "unknown"
+
+
+def guest_state(record,node):
+    try:
+        return _guest_state(record,node)
+    except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+        return "unknown"
+
+
+def power(record, verb):
+    need(verb in ("shutdown", "start"), "guest-power-operation-unsupported")
+    binary = "/usr/sbin/pct" if record["type"] == "lxc" else "/usr/sbin/qm"
+    args = [binary, verb, record["vmid"]]
+    if verb == "shutdown":
+        args += ["--timeout", "60", "--forceStop", "0"]
+    subprocess.run(args, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=80, check=True)
 
 
 def stopped(record):
@@ -94,7 +140,12 @@ def invoke(cli, action, record):
         if record["guest_path"]:
             args.extend(["--guest-path",record["guest_path"]])
     else:
-        args=["attach" if action=="attachment-attach" else "detach",sid,"--require-stopped"]
+        if action == "attachment-stage":
+            args=["attach",sid,"--defer"]
+        elif action == "attachment-cancel-pending":
+            args=["detach",sid,"--cancel-pending"]
+        else:
+            args=["attach" if action in ("attachment-attach","attachment-restart-attach") else "detach",sid,"--require-stopped"]
     p=subprocess.Popen([str(cli),"--json",*args], env=ENV, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -131,12 +182,18 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
             definitions=am.list_definitions,shares=None,owners=am.guest_owners,
             check_stopped=stopped,check_no_device=no_device,check_no_unit=no_unit,
             call=invoke,delete=erase,inspect_policy=policy.inspect_unit,
-            change_policy=policy.change,check_dependency=policy.dependency, *, mode="standalone", check_node=None):
+            change_policy=policy.change,check_dependency=policy.dependency, *, mode="standalone", check_node=None, read_state=guest_state, run_power=power):
     attempted=False
+    shutdown_done=False
+    device_attempted=False
+    device_call_succeeded=False
+    start_attempted=False
+    record=None
     check_node = cm.check_standalone if check_node is None else check_node
     try:
         need(action in ACTIONS and os.geteuid()==0 and check_node()==node
              and (mode=="standalone" or action!="attachment-remove" or delete is not erase),"invalid-action")
+        need(mode=="standalone" or action not in NEW_ACTIONS,"guest-power-operation-unsupported")
         with ExitStack() as outer:
             outer.enter_context(lock(cm.LOCK_FILE))
             # Registration CLI acquires registration itself. Attach/detach only
@@ -168,6 +225,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                     need(record["startup_enabled"] is enable and row is not None,
                          "attachment-startup-not-desired")
                     if enable:
+                        need(not row.get("pending"),"attachment-not-pending")
                         check_dependency(record,share,node,obs,row,cli)
                     current=inspect_policy(record,row)
                     target="enabled" if enable else "absent"
@@ -190,7 +248,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                         check_dependency(record,share,node,post,after,cli)
                     return "succeeded",("attachment-startup-enabled" if enable else
                                         "attachment-startup-disabled"),{**result,"changed":True}
-                if action in ("attachment-register","attachment-attach"):
+                if action in ("attachment-register","attachment-attach","attachment-stage","attachment-restart-attach"):
                     host=share_apply.checked_row(share,node,observe,obs,mode=mode)
                     need(host["registration"]=="present","share-not-registered")
                 if action=="attachment-register":
@@ -198,20 +256,36 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                         return "succeeded","attachment-already-registered",result
                     check_no_unit(record)
                     check_no_device(record,share,node)
-                elif action=="attachment-attach":
+                elif action in ("attachment-attach","attachment-stage","attachment-restart-attach"):
                     need(record["desired_attached"] and row is not None,"attachment-not-desired")
                     need(host["observed"]["mount_state"]=="matching","share-not-mounted")
                     if row["configured"]:
+                        need(action=="attachment-attach" and not row.get("pending"),"attachment-identity-unverified")
                         return "succeeded","attachment-already-attached",result
                     inactive(row)
-                    check_stopped(record)
+                    if action=="attachment-attach":
+                        check_stopped(record)
+                    else:
+                        need(action!="attachment-stage" or record["type"]=="vm","guest-power-operation-unsupported")
+                        state=read_state(record,node)
+                        need(state=="running","guest-not-running")
+                        if action=="attachment-restart-attach":
+                            cfg=share_teardown.read_config(cm.PVE_ROOT/"nodes"/node/
+                                ("lxc" if record["type"]=="lxc" else "qemu-server")/(record["vmid"]+".conf"))
+                            need("[PENDING]" not in cfg.upper(),"guest-pending-changes")
                     check_no_device(record,share,node)
+                elif action=="attachment-cancel-pending":
+                    need(not record["desired_attached"] and not record["startup_enabled"],"attachment-detach-not-desired")
+                    need(record["type"]=="vm" and row is not None and row.get("pending") is True,"attachment-not-pending")
+                    need(read_state(record,node) in ("running","stopped"),"guest-locked-or-ha")
+                    inactive(row)
                 else:
                     need(not record["desired_attached"] and not record["startup_enabled"],
                          "attachment-detach-not-desired")
                     if row is not None:
                         inactive(row)
                     if action=="attachment-detach":
+                        need(row is None or not row.get("pending"),"attachment-not-pending")
                         check_stopped(record)
                         need(row is not None,"attachment-not-registered")
                         if not row["configured"]:
@@ -238,8 +312,20 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 check_owner()
                 check_request()
             # Existing CLI obtains its own locks. No retry on partial failure.
+            if action=="attachment-restart-attach":
+                check_owner()
+                check_request()
+                need(read_state(record,node)=="running","guest-not-running")
+                attempted=True
+                run_power(record,"shutdown")
+                check_stopped(record)
+                shutdown_done=True
+                check_owner()
+                check_request()
             attempted=True
+            device_attempted=True
             call(cli,action,record)
+            device_call_succeeded=True
             with ExitStack() as post:
                 if action=="attachment-register":
                     post.enter_context(lock(startup_apply.LOCKS[1]))
@@ -247,20 +333,50 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
                 check_owner()
                 post_observation=observe()
                 after=legacy_row(record,node,post_observation,mode=mode)
-                if action in ("attachment-register","attachment-attach"):
+                if action in ("attachment-register","attachment-attach","attachment-stage"):
                     host=share_apply.checked_row(share,node,observe,post_observation,mode=mode)
-                    need(host["registration"]=="present" and (action!="attachment-attach"
+                    need(host["registration"]=="present" and (action=="attachment-register"
                          or host["observed"]["mount_state"]=="matching"),"share-postcondition")
-                need(after is not None and after["configured"]==(action=="attachment-attach"),
+                need(after is not None and after["configured"]==(action in ("attachment-attach","attachment-stage","attachment-restart-attach")),
                      "attachment-postcondition")
-                if action!="attachment-attach":
+                if action not in ("attachment-attach","attachment-stage","attachment-restart-attach"):
                     check_no_device(record,share,node)
-                if action!="attachment-register":
+                if action in ("attachment-attach","attachment-detach","attachment-restart-attach"):
                     check_stopped(record)
+                    need(not after.get("pending"),"attachment-postcondition")
+                if action=="attachment-stage":
+                    need(after.get("pending") is True or read_state(record,node)=="stopped","attachment-stage-unverified")
+                if action=="attachment-restart-attach":
+                    # Restore the original power state, even if the share
+                    # becomes unavailable after the verified device change.
+                    check_owner()
+                    need(read_state(record,node)=="stopped","guest-power-state-unverified")
+                    start_attempted=True
+                    run_power(record,"start")
+                    need(read_state(record,node)=="running","guest-power-state-unverified")
                 return "succeeded",{"attachment-register":"attachment-registered",
                                     "attachment-attach":"attachment-attached",
+                                    "attachment-stage":"attachment-staged",
+                                    "attachment-cancel-pending":"attachment-pending-cancelled",
+                                    "attachment-restart-attach":"attachment-attached-and-started",
                                     "attachment-detach":"attachment-detached"}[action],{**result,"changed":True}
     except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+        if shutdown_done and not start_attempted:
+            # Restore when there is verified absence of any device mutation.
+            # A successful CLI invocation already validates device and mapping;
+            # otherwise require verified absence before restoring power.
+            try:
+                with ExitStack() as restore:
+                    restore.enter_context(lock(cm.LOCK_FILE))
+                    restore.enter_context(lock(startup_apply.LOCKS[1]))
+                    restore.enter_context(lock(startup_apply.LOCKS[2]))
+                    check_owner()
+                    if read_state(record,node)=="stopped":
+                        if device_attempted and not device_call_succeeded:
+                            check_no_device(record,share,node)
+                        run_power(record,"start")
+            except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+                pass
         if attempted:
             return "uncertain","attachment-outcome-uncertain",None
         code=str(exc) if isinstance(exc,cm.ConfigError) and str(exc) in BLOCK_REASONS else "attachment-preconditions-failed"
