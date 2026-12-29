@@ -157,7 +157,7 @@ if [[ $node_only == 0 ]]; then
 # traversable by the dedicated unprivileged WebApp account.
 pct exec "$ct" -- mkdir -m 0755 /opt/pveshare-web/dashboard
 pct exec "$ct" -- mkdir -m 0755 /opt/pveshare-web/dashboard/public
-for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs public/index.html public/app.js public/style.css; do
+for f in server.mjs node-client.mjs node-registry.mjs write-client.mjs guest-agents.mjs public/index.html public/app.js public/style.css; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
 pct push "$ct" webapp/pveshare-web.openrc /etc/init.d/pveshare-web --perms 0755
