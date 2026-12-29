@@ -162,6 +162,7 @@ backup=$(mktemp -d /root/pveshare-web-origins.XXXXXX)
 pct pull "$ct" /etc/pveshare-web/nodes.json "$backup/nodes.json"
 pct pull "$ct" /opt/pveshare-web/dashboard/server.mjs "$backup/server.mjs"
 pct pull "$ct" /opt/pveshare-web/dashboard/write-client.mjs "$backup/write-client.mjs"
+if pct exec "$ct" -- test -f /opt/pveshare-web/dashboard/guest-agents.mjs; then pct pull "$ct" /opt/pveshare-web/dashboard/guest-agents.mjs "$backup/guest-agents.mjs"; fi
 chmod 600 "$backup/"*
 python3 - "$backup/nodes.json" "$backup/new-nodes.json" "$@" <<'PY'
 import json, sys, urllib.parse
@@ -181,9 +182,9 @@ PY
 echo "Original WebApp files/config backed up in $backup"
 trap 'echo "Update interrupted; backups retained at $backup. Inspect CT service before retrying." >&2' ERR
 pct exec "$ct" -- rc-service pveshare-web stop
-for f in server.mjs write-client.mjs; do
+for f in server.mjs write-client.mjs guest-agents.mjs; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
 pct push "$ct" "$backup/new-nodes.json" /etc/pveshare-web/nodes.json --perms 0640
-pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/write-client.mjs; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-service pveshare-web start'
+pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/write-client.mjs /opt/pveshare-web/dashboard/guest-agents.mjs; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-service pveshare-web start'
 echo "WebApp restarted; allowed origins: $*"
