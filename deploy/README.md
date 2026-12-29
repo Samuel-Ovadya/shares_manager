@@ -153,3 +153,51 @@ When the operator switches Attach on, the WebApp checks the share's current owne
 - **Delete share** removes the desired catalog definition, not NAS data. First remove every attachment that references it, switch off the mount and disable startup (Manual or Auto). The action removes verified local registration and credentials if present, then deletes the desired JSON under the catalog/queue locks. Pending/uncertain work and unverified local remnants block deletion. Absent shares with provisioned credentials must finish registration/decommission or undergo local administrator review first. Operation history and the empty mount directory are not deleted.
 - For selected-node cluster shares, decommission and deassign every other node first, then delete from the final assigned node. Deletion of all-eligible-node cluster shares is not enabled. Live multi-node testing remains outstanding.
 - Existing standalone installations can apply this update using `bash deploy/update-attachment-placement.sh CTID`. The updater backs up files and checks queue idleness before restarting services.
+
+
+## Guest attach workflow and manual validation (standalone)
+
+Update an already installed standalone WebApp from a reviewed branch checkout:
+
+```bash
+bash deploy/update-attachment-placement.sh CTID
+```
+
+The updater verifies the release manifest, requires an idle queue and explicit UPDATE,
+backs up host and CT files, and updates the installed CLI plus API/worker/WebApp.
+It does not start/shut down any guest other than restarting the WebApp service.
+Do not install on a clustered node for this feature slice.
+
+Use an expendable VM (not a production VM or the manager CT), an existing registered
+share with a verified host mount, and a known empty guest mount path. Do not use
+concurrent Proxmox administration, backup, migration, or power actions while testing.
+
+1. Create a definition; wait for automatic registration. With VM stopped click
+   Attach. Confirm native device present and VM remains stopped.
+2. On a running disposable VM, choose Attach, decline shutdown, then decline
+   deferred staging. Confirm no power/config change.
+3. Repeat, decline shutdown, approve staging. Confirm the VM remains running,
+   WebApp reports Pending restart, and `qm config VMID` shows the new device while
+   `qm config VMID --current 1` does not. Test cancellation before full power cycle.
+4. Stage again; stop/start manually through Proxmox. Refresh and verify pending
+   disappears, current config includes the device, and the guest remains running.
+   A guest-internal reboot is not guaranteed to apply pending VirtIO-FS hardware.
+5. On another running disposable VM approve graceful shutdown/attach/start;
+   inspect the operation history and verify it returns to running. A graceful
+   shutdown timeout is uncertain; no forced stop, blind retry or automatic
+   recovery from partially changed devices. If no device mutation happened,
+   the worker attempts to restore the prior running state when verified safe.
+6. In the Linux VM, open Guest setup, copy the manual mount command, inspect
+   `findmnt -t virtiofs`, and verify the desktop symlink. Review optional
+   fstab entry before adding it once. A verified host device does not prove
+   that data is mounted in the guest. No guest agent write or SMB credentials.
+7. For a disposable LXC, approve graceful restart, verify its bind mount.
+   Declining shutdown retains desired intent only; native deferred LXC
+   configuration may hotplug, so it is intentionally not implemented here.
+
+The manager never installs a pre-start veto or hook and will not force-stop a
+guest. Native Proxmox may itself fail to start a guest if a configured mapping
+or bind path becomes unavailable; a later NAS outage can also expose an
+unmounted host directory if it exists. Pending staging does not reserve
+NAS availability. Avoid using a staged attachment across node migration
+until verified. No live PVE validation has been performed by the developer.
