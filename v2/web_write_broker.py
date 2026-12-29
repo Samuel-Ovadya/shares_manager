@@ -72,6 +72,7 @@ def validate(message):
          "invalid-command")
     cmd = message["command"]
     need(cmd in COMMANDS and (set(message) == {"command", "node"} | COMMANDS[cmd]
+         or (cmd == "prepare-action" and set(message) == {"command", "node", "file_mode"} | COMMANDS[cmd])
          or (cmd == "create-share" and set(message) == {"command", "node", "nodes"} | COMMANDS[cmd])
          or (cmd == "create-attachment" and set(message)-{"guest_type","nodes"} == {"command", "node"} | (COMMANDS[cmd]-{"guest_type"}))),
          "invalid-command-fields")
@@ -102,6 +103,9 @@ def validate(message):
     if cmd == "prepare-action":
         need(isinstance(message["action"], str) and message["action"] in SHARE_ACTIONS,
              "invalid-share-action")
+        if "file_mode" in message:
+            need(message["action"] == "share-mount" and isinstance(message["file_mode"], str)
+                 and message["file_mode"] in share_apply.FILE_MODES, "invalid-file-mode")
     if cmd == "prepare-attachment-action":
         need(isinstance(message["action"], str) and message["action"] in attachment_apply.ACTIONS,
              "invalid-attachment-action")
@@ -455,7 +459,7 @@ def dispatch(message, *, check_node=cm.check_standalone,
         record = current(records, message["share_id"], message["expected_revision"])
         need(cm.effective_policy(record, node, {node}) is not None, "share-not-assigned")
         if cmd == "prepare-action":
-            req = q.prepare_action(records, node, message["action"], record["id"])
+            req = q.prepare_action(records, node, message["action"], record["id"], file_mode=message.get("file_mode"))
         elif cmd == "prepare-preview":
             req = q.prepare(records, node, record["id"])
         else:
@@ -544,7 +548,7 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
                 result=transaction({"command":"queue-prepare-apply","node":scope.node,
                                     "preview_id":message["preview_id"],"snapshot":snapshot})
                 return {"request":result["request"],"approval_digest":result["approval_digest"]}
-            req=q.prepare_action(records,scope.node,message["action"],record["id"])
+            req=q.prepare_action(records,scope.node,message["action"],record["id"],file_mode=message.get("file_mode"))
         return {"request":req,"approval_digest":q.digest(req)}
     if cmd=="prepare-preview":
         records=catalog()

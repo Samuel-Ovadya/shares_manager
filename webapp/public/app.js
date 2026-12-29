@@ -339,9 +339,16 @@ function shareActions(n,s,mode){
   }
   const verified=s.registration==='present'&&s.identity_matches===true;
   const mount=verified?(s.mount_state==='matching'?true:s.mount_state==='absent'?false:null):null;
+  const fileMode=document.createElement('select');
+  fileMode.setAttribute('aria-label','File mode for next mount');
+  options(fileMode,[['','File mode: keep saved'],['0666','0666 — Read/write'],['0766','0766 — Owner execute'],['0777','0777 — All execute']]);
+  fileMode.disabled=writeBusy;
+  if(effects&&verified&&mount===false)wrap.append(fileMode);
   liveSwitch(wrap,'Mount',mount,effects&&verified,async enabled=>{
-    if(!window.confirm((enabled?'Mount ':'Unmount ')+(s.name??s.id)+' on '+n.node+'?'))return;
-    await executeAction(base,'prepare-action',enabled?'share-mount':'share-unmount');
+    const selected=enabled?fileMode.value:'';
+    const detail=selected?'\nSave file mode '+selected+' on this node for future mounts?'+(selected==='0777'?' All users able to access the share can execute its files.':''):'';
+    if(!window.confirm((enabled?'Mount ':'Unmount ')+(s.name??s.id)+' on '+n.node+'?'+detail))return;
+    await executeAction(selected?{...base,file_mode:selected}:base,'prepare-action',enabled?'share-mount':'share-unmount');
   });
   const policy=document.createElement('select');
   policy.setAttribute('aria-label','Mount policy');

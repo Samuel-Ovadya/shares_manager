@@ -173,7 +173,8 @@ def consume_once(open_store, worker_id, boot_id, observe=watcher.observe, probe_
                                                      req["scope"]["attachment_id"], check_approval)
         else:
             status, code, result = apply_share(req["operation_type"], req["target_node"],
-                                               req["scope"]["share_id"], check_approval)
+                                               req["scope"]["share_id"], check_approval,
+                                               **({"file_mode": req["file_mode"]} if "file_mode" in req else {}))
         # After an effect, report the verified outcome even if the request
         # expires or desired state changes during final persistence.
         with open_store() as store:

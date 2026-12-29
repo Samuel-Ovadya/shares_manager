@@ -146,7 +146,7 @@ read_record() {
     local -A seen=()
     [[ -f $file && ! -L $file ]] || return 1
     if [[ $kind == share ]]; then
-        unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
+        unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME FILE_MODE
     else
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG
     fi
@@ -156,7 +156,7 @@ read_record() {
         key=${line%%=*}
         raw=${line#*=}
         case "$kind:$key" in
-            share:DSM_IP|share:MOUNT_POINT|share:USERNAME|share:SHARE_ID|share:SHARE_NAME|\
+            share:DSM_IP|share:MOUNT_POINT|share:USERNAME|share:SHARE_ID|share:SHARE_NAME|share:FILE_MODE|\
             attachment:ATTACHMENT_ID|attachment:TYPE|attachment:VMID|attachment:SHARE_NAME|\
             attachment:SHARE_ID|attachment:SUBDIR|attachment:GUEST_PATH|attachment:HOST_PATH|\
             attachment:ATTACHED|attachment:SLOT|attachment:DIRID|attachment:TAG) ;;
@@ -182,6 +182,8 @@ read_record() {
     if [[ $kind == share ]]; then
         local base=${file##*/}
         SHARE_ID=${SHARE_ID:-${base%.conf}}
+        FILE_MODE=${FILE_MODE-0666}
+        valid_file_mode "$FILE_MODE" || return 1
         [[ $base == "$SHARE_ID.conf" && -n $USERNAME && $SHARE_ID != --* ]] &&
             valid_share_name "$SHARE_ID" && valid_share_name "$SHARE_NAME" &&
             validate_host "$DSM_IP" && validate_mount_point "$MOUNT_POINT"
@@ -243,7 +245,7 @@ list_shares_text() {
         unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
         read_record "$cfg" share || { err "Invalid share record $cfg"; return 1; }
         id="${SHARE_ID:-$(basename "$cfg" .conf)}"
-        printf '%s | id=%s | dsm=%s | mount=%s\n' "${SHARE_NAME:-unknown}" "$id" "${DSM_IP:-unknown}" "${MOUNT_POINT:-unknown}"
+        printf '%s | id=%s | dsm=%s | mount=%s | file_mode=%s\n' "${SHARE_NAME:-unknown}" "$id" "${DSM_IP:-unknown}" "${MOUNT_POINT:-unknown}" "$FILE_MODE"
     done
     shopt -u nullglob
     ((found)) || log "No configured shares."
@@ -564,10 +566,29 @@ PY
 # Mount and unmount
 # ------------------------------------------------------------
 
+valid_file_mode() {
+    [[ ${1:-} == 0666 || ${1:-} == 0766 || ${1:-} == 0777 ]]
+}
+
+# Caller holds attachments.lock; preserve the registration and publish atomically.
+save_file_mode() {
+    local config tmp
+    valid_file_mode "$1" || return 1
+    config="$(share_config_path "$SHARE_ID")"
+    [[ -f $config && ! -L $config && $(stat -c %u "$config") == 0 ]] || return 1
+    tmp="$(mktemp "$CONFIG_DIR/.file-mode.XXXXXX")" || return 1
+    if ! { sed '/^FILE_MODE=/d' "$config" && printf '\nFILE_MODE=%s\n' "$1"; } > "$tmp" ||
+       ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$config"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
 mount_share_core() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
-    local name="$1" cred_file
+    local name="$1" requested_mode="${2:-}" cred_file
+    [[ -z $requested_mode ]] || valid_file_mode "$requested_mode" || { err "Invalid file mode."; return 2; }
     install_dependencies || return 1
     load_share_config "$name" || return 1
     report_resource share "$SHARE_ID" || return 1
@@ -586,14 +607,20 @@ mount_share_core() (
     ((mount_rc == 0 || mount_rc == 32)) || { err "Mount inspection failed."; return 1; }
     if ((mount_rc == 0)); then
         verify_share_mount || return 1
+        [[ -z $requested_mode ]] || { err "Share is already mounted; unmount before changing file mode."; return 1; }
         log "Already mounted and verified: $MOUNT_POINT"
         return 0
+    fi
+    if [[ -n $requested_mode ]]; then
+        save_file_mode "$requested_mode" || { err "Could not save file mode."; return 1; }
+        FILE_MODE="$requested_mode"
+        log "Saved file mode: $FILE_MODE"
     fi
     log "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
     # Shared RW presentation for all attached guest UIDs; NAS authorization
     # still uses the provisioned SMB credential. Never chmod NAS contents.
     local mount_diagnostic mount_failure=mount-failed
-    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=0666,dir_mode=0777,iocharset=utf8,vers=3.0" 2>&1)"; then
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=$FILE_MODE,dir_mode=0777,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1
@@ -962,6 +989,12 @@ add_share() (
             fi
         done
         [[ -d $mount_point ]] || install -d -m 755 "$mount_point" || return 1
+        local config_lock_fd saved_mode=0666
+        acquire_attachment_lock config_lock_fd || return 1
+        if ((existing)); then
+            read_record "$config_file" share || return 1
+            saved_mode="$FILE_MODE"
+        fi
         cred_file="$(share_credentials_path "$share_id")"
         tmp_config="$(mktemp "$CONFIG_DIR/.share.XXXXXX")" || { unset password; return 1; }
         tmp_cred="$(mktemp "$CREDENTIALS_DIR/.cred.XXXXXX")" || { rm -f "$tmp_config"; unset password; return 1; }
@@ -980,6 +1013,7 @@ add_share() (
             printf 'SHARE_NAME=%q\n' "$name"
             printf 'MOUNT_POINT=%q\n' "$mount_point"
             printf 'USERNAME=%q\n' "$username"
+            printf 'FILE_MODE=%s\n' "$saved_mode"
         } > "$tmp_config" || return 1
         {
             printf 'username=%s\n' "$username"
@@ -1025,6 +1059,7 @@ add_share() (
             return 1
         fi
         rm -f -- "$backup_config" "$backup_cred" "$backup_unit"
+        exec {config_lock_fd}>&-
         report_resource share "$share_id" || return 1
         log "Share '$name' configured (id=$share_id)."
     fi
@@ -1724,10 +1759,14 @@ attachment_action_interactive() {
 }
 
 mount_share_interactive() {
-    local name=""
+    local name="" mode=""
     list_shares_text
     prompt_value "Enter share name or UUID to mount: " name || return 2
-    validate_share_name "$name" && mount_share_core "$name"
+    validate_share_name "$name" || return 2
+    prompt_value "File mode (keep / 0666 / 0766 / 0777)" mode keep || return 2
+    if [[ $mode == keep ]]; then mount_share_core "$name"
+    elif valid_file_mode "$mode"; then mount_share_core "$name" "$mode"
+    else err "Invalid file mode."; return 2; fi
 }
 
 unmount_share_interactive() {
@@ -1753,7 +1792,7 @@ Usage:
   $0 shares --name NAME [options]     Configure a share and optionally change its state
   $0 add [options]                    Alias for shares
   $0 remove [SHARE] [--yes] [--lazy]  Remove a share
-  $0 mount [NAME_OR_UUID]             Mount one share or all configured shares
+  $0 mount [NAME_OR_UUID] [--file-mode 0666|0766|0777]  Mount; explicit mode saved for one unmounted share
   $0 unmount NAME_OR_UUID [--lazy]    Unmount one share
 
 Attachment lifecycle (same configure / attach / enable convention as shares):
@@ -1826,13 +1865,19 @@ dispatch() {
             else live_inventory "$command" "$check_connectivity" "$probe_vms"; fi ;;
         remove) remove_share "$@" ;;
         mount)
+            local file_mode=""
             while (($#)); do
                 case "$1" in
+                    --file-mode)
+                        (($# >= 2)) && [[ -z $file_mode ]] && valid_file_mode "$2" || { err "--file-mode requires one of 0666, 0766, 0777."; return 2; }
+                        file_mode="$2"; shift 2 ;;
                     --*) err "Unknown mount option: $1"; return 2 ;;
                     *) [[ -z "$name" ]] || { err "Only one share name may be supplied."; return 2; }; name="$1"; shift ;;
                 esac
             done
-            if [[ -n "$name" ]]; then validate_share_name "$name" && mount_share_core "$name"; else install_dependencies && mount_all_shares; fi
+            if [[ -n "$name" ]]; then validate_share_name "$name" && mount_share_core "$name" "$file_mode"
+            elif [[ -n $file_mode ]]; then err "--file-mode requires a single share."; return 2
+            else install_dependencies && mount_all_shares; fi
             ;;
         unmount)
             while (($#)); do
@@ -1884,7 +1929,10 @@ main() {
         dispatch "${args[@]}" >"$tmp" 2>&1
         status=$?
         local single_mount=0
-        [[ ${#args[@]} == 2 && ${args[0]} == mount ]] && single_mount=1
+        if [[ ${args[0]:-} == mount ]] && { [[ ${#args[@]} == 2 ]] ||
+            [[ ${#args[@]} == 4 && ( ${args[1]} == --file-mode || ${args[2]} == --file-mode ) ]]; }; then
+            single_mount=1
+        fi
         python3 - "$status" "$tmp" "$MUTATION_META" "$single_mount" <<'PY'
 import json,sys
 status=int(sys.argv[1])

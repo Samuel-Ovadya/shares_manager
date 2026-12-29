@@ -81,7 +81,8 @@ def consume(node, worker, boot, transaction=ct.transact, observe=watcher.observe
                 check_dependency=partial(attachment_startup.dependency,mode="clustered"))
         else:
             status,code,result=apply_share(action,node,req["scope"]["share_id"],approval,
-                mode="clustered",check_node=check_node)
+                mode="clustered",check_node=check_node,
+                **({"file_mode": req["file_mode"]} if "file_mode" in req else {}))
         # A failed scope recheck leaves the reservation intact. Any later
         # worker marks it uncertain; no replay or migration to a new owner.
         finished=call("queue-finish-effect",operation_id=oid,claim=claim,status=status,code=code,result=result)

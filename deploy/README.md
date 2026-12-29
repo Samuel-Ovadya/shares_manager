@@ -307,3 +307,46 @@ normal unmount fails, stop and investigate. Verify the correct CIFS mount and
 presented mode before restarting consumers so they reference the new filesystem,
 not a stale old mount. Repeat for each relevant node/share. This is a manual
 maintenance procedure; no guest startup veto or automatic remount is added.
+
+## Select and persist SMB file modes
+
+Select a file mode next to the Mount control for a registered, unmounted share
+in the WebApp, or use the root CLI:
+
+```bash
+pveshare mount SHARE --file-mode 0777
+pveshare mount SHARE --file-mode 0766
+pveshare mount SHARE --file-mode 0666
+```
+
+These are alternatives, not consecutive commands. Only these three modes are
+accepted. The existing directory mode remains 0777; ownership remains root.
+0666 is the backward-compatible default, 0766 gives execution to the owner
+(root) only, and 0777 gives every local identity with access to the share
+execute permission. NAS authorization remains unchanged. This is a share-wide
+CIFS presentation, not individual persistent chmod support.
+
+The choice is saved atomically as FILE_MODE in the node's root-owned existing
+share registration before attempting a new mount. It remains selected even if
+the NAS mount fails. Mount without an explicit option (including the WebApp's
+"keep saved" choice, systemd startup, mount-all and on-demand mounts) uses the
+saved mode, or 0666 if absent. The CLI textual list shows the saved mode.
+Removing the local registration also removes its stored mode. In a cluster,
+each node's registration is independent; configure each assigned node and
+upgrade all involved nodes before using the feature. The in-place updater
+below is supported only for standalone deployments.
+
+Changing an active mount is refused; no live remount, guest power action or
+startup veto is introduced. The WebApp continues to block guarded unmounts
+with attachment dependencies. To change a currently attached share, schedule
+consumer downtime and follow the normal-unmount maintenance procedure above.
+Use the desired `--file-mode` on the subsequent mount. Full VM stop/start may
+be needed to ensure VirtIO-FS references the new mount.
+
+Deploy from the reviewed checkout using `bash deploy/update-attachment-placement.sh CTID`.
+This updates the CLI, guard, queue, API and WebApp without changing existing
+mounts. Retain the updater backups. If rolling back to a CLI that predates
+FILE_MODE support, first back up and remove only the FILE_MODE assignment
+from affected local share registration files during a maintenance window,
+because the old CLI rejects unknown fields. Existing mounted permissions
+remain unchanged until the next normal mount.
