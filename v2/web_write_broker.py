@@ -34,6 +34,7 @@ COMMANDS = {
     "catalog": set(),
     "attachment-catalog": set(),
     "resolve-guest": {"vmid"},
+    "attachment-power-state": {"attachment_id", "expected_revision"},
     "guest-catalog": set(),
     "set-attachment-nodes": {"attachment_id", "expected_revision", "nodes"},
     "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
@@ -320,6 +321,10 @@ def dispatch(message, *, check_node=cm.check_standalone,
         return delete_share_standalone(message,node,open_store)
     if cmd == "catalog":
         return {"shares": [public_record(r) for r in catalog()]}
+    if cmd == "attachment-power-state":
+        item=current(attachments(),message["attachment_id"],message["expected_revision"])
+        need(am.owner(item,owners())==node,"guest-owner-not-local")
+        return {"power_state":attachment_apply.guest_state(item,node)}
     if cmd == "resolve-guest":
         return {"guest":resolve_guest(message,owners(),{node})}
     if cmd == "guest-catalog":
@@ -420,6 +425,8 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
+    if cmd == "attachment-power-state":
+        raise cm.ConfigError("guest-power-operation-unsupported")
     if cmd == "resolve-guest":
         return {"guest":resolve_guest(message,owners(),scope.members)}
     if cmd == "guest-catalog":
