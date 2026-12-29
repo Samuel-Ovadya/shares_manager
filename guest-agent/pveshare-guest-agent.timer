@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically synchronize PVE Share Manager guest mounts
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=60s
+RandomizedDelaySec=10s
+Unit=pveshare-guest-agent.service
+
+[Install]
+WantedBy=timers.target
