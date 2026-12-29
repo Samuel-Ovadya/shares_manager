@@ -20,7 +20,7 @@ FIELDS = {"schema_version", "revision", "id", "share_id", "type", "vmid",
           "subdir", "guest_path", "desired_attached", "startup_enabled"}
 IDENTITY = ("id", "share_id", "type", "vmid", "subdir", "guest_path")
 need = cm.require
-CLEANUP_ACTIONS = {"attachment-detach", "attachment-disable-startup", "attachment-remove"}
+CLEANUP_ACTIONS = {"attachment-detach", "attachment-disable-startup", "attachment-remove", "attachment-cancel-pending"}
 
 
 def valid_subdir(value):
