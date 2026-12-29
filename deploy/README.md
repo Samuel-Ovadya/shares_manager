@@ -348,5 +348,10 @@ This updates the CLI, guard, queue, API and WebApp without changing existing
 mounts. Retain the updater backups. If rolling back to a CLI that predates
 FILE_MODE support, first back up and remove only the FILE_MODE assignment
 from affected local share registration files during a maintenance window,
-because the old CLI rejects unknown fields. Existing mounted permissions
-remain unchanged until the next normal mount.
+because the old CLI rejects unknown fields. The old queue validator also
+rejects operation history containing the new file_mode request field. Do not
+blindly restore older worker or queue code after using this feature: review
+and back up the queue, ensure no operations are pending, and plan a compatible
+queue-history migration or retain the updated parser. No automated downgrade
+is provided. Existing mounted permissions remain unchanged until the next
+normal mount.
