@@ -37,3 +37,6 @@
 #create-attachment>label{min-width:min(130px,100%)}
 #create-attachment>label input,#create-attachment>label select{min-width:0;width:100%}
 @media(max-width:420px){#create-attachment .guest-picker{grid-template-columns:minmax(0,1fr)}#create-attachment .guest-picker button{justify-self:start}}
+
+#guest-setup-dialog textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;font-family:monospace;margin:.5rem 0;}
+#guest-setup-dialog label{display:block;margin-top:1rem;}
