@@ -20,22 +20,31 @@ verifies the SHA-256 supplied by the management UI, extracts into
 a private temporary directory, installs and enables the systemd units, then
 removes the temporary files. This path requires curl, tar, sha256sum, sudo
 (or run the inner command as root), Python 3 and systemd. Do not bypass TLS or
-checksum checks. Append the optional mount root and local desktop username
-to the generated command if needed.
+checksum checks. The installer asks once for comma-separated existing local
+non-root desktop users, suggesting the sudo caller, or `none` for a headless
+VM. The choice is local, not supplied by the WebApp. Alternatively append
+the mount root and explicit user list (e.g. `/mnt alice,bob` or `/mnt none`).
+Without a controlling terminal, supply the user list explicitly.
 
 Alternatively, from a reviewed repository checkout inside the VM:
 
 ```bash
 sudo bash guest-agent/install.sh https://agent.example.internal 102
-# Optional explicit local mount root and existing desktop user:
-sudo bash guest-agent/install.sh https://agent.example.internal 102 /mnt myuser
+# Optional explicit local mount root and existing desktop users:
+sudo bash guest-agent/install.sh https://agent.example.internal 102 /mnt alice,bob
 ```
 
 Paste the token at the interactive prompt; never put it in a command argument
 or URL. The HTTPS certificate must be trusted by the VM. Do not disable
 certificate validation. Linux with Python 3, systemd and VirtIO-FS support is
 required. The service creates only root-owned empty directories beneath the
-locally allowed /mnt subtree (default /mnt), refuses symlinks, writable parents,
+locally allowed /mnt subtree (default /mnt), with mode 0711 (traversal but
+not listing for other users), despite the private service umask. Existing
+directories are never chmodded automatically; if an old installed agent
+created a restrictive parent, inspect with `namei -l` and correct just that
+local, unmounted parent as an administrator (e.g. `sudo chmod 0711 /mnt/nas`
+if that is the intended policy). Never chmod a mounted NAS tree to fix
+traversal. The agent refuses symlinks, writable parents,
 overlapping targets, existing foreign mounts and nested mounts. Configured guest
 paths outside that tree require manual setup. Empty paths use /mnt/share-ID.
 
@@ -46,9 +55,11 @@ The agent uses fixed mount/umount argv, not the shell. If a matching mount alrea
 exists but was not created by the agent, it is reported without taking ownership.
 A changed read-only setting on a mounted device reports conflict rather than
 remounting behind the user's back; it is a guest-side preference, not a
-security boundary against guest root. Desktop shortcut creation runs as the
-locally specified desktop user, never as root inside that user's home, and does
-not replace or remove existing shortcuts. If xdg-user-dir is absent or the
+security boundary against guest root. Desktop shortcut creation runs as each
+locally specified desktop user, never as root inside that user's home, and
+does not replace or remove existing shortcuts. Legacy single-user config is
+accepted by the new agent; newly installed config stores a list in
+`desktop_users`. Missing/deleted users are skipped without blocking sync. If xdg-user-dir is absent or the
 desktop path is unsuitable, the shortcut is skipped.
 
 ## Operations
@@ -56,7 +67,7 @@ desktop path is unsuitable, the shortcut is skipped.
 ```bash
 systemctl status pveshare-guest-agent.timer
 sudo systemctl start pveshare-guest-agent.service
-sudo pveshare-guest-agent status
+sudo /usr/local/sbin/pveshare-guest-agent status
 sudo journalctl -u pveshare-guest-agent.service -n 50 --no-pager
 findmnt -t virtiofs
 ```

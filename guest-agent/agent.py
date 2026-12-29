@@ -65,7 +65,12 @@ def atomic(path,value):
 
 def config():
     c=strict_json(private_read(CONFIG))
-    require(set(c)=={"endpoint","vmid","mount_root","desktop_user"})
+    base={"endpoint","vmid","mount_root"}
+    require(isinstance(c,dict) and set(c) in (base|{"desktop_user"},base|{"desktop_users"}))
+    if "desktop_user" in c:
+        legacy=c.pop("desktop_user")
+        require(isinstance(legacy,str))
+        c["desktop_users"]=[legacy] if legacy else []
     u=urllib.parse.urlsplit(c["endpoint"])
     require(u.scheme=="https" and bool(u.hostname) and not u.username and not u.password
             and not u.path and not u.query and not u.fragment and not any(ch.isspace() for ch in c["endpoint"]))
@@ -73,9 +78,10 @@ def config():
     root=Path(c["mount_root"])
     require(root==Path("/mnt") or Path("/mnt") in root.parents)
     require(str(root)==c["mount_root"] and ".." not in root.parts)
-    require(isinstance(c["desktop_user"],str))
-    if c["desktop_user"]:
-        require(pwd.getpwnam(c["desktop_user"]).pw_uid!=0)
+    users=c["desktop_users"]
+    require(isinstance(users,list) and len(users)<=16 and all(
+        isinstance(user,str) and 0<len(user)<=128 and not any(ord(ch)<32 or ord(ch)==127 for ch in user)
+        for user in users) and len(set(users))==len(users))
     return c
 
 
@@ -122,6 +128,17 @@ def path_for(raw,root):
     return p
 
 
+def mkdir_traversable(p):
+    # The service umask remains private (077) for credentials/state. Only a
+    # newly created, empty mount directory grants traversal, not listing.
+    # Never chmod pre-existing paths or an attached filesystem.
+    previous=os.umask(0o066)
+    try:
+        p.mkdir(mode=0o711)
+    finally:
+        os.umask(previous)
+
+
 def prepare_path(p,root,table):
     # Only root-owned, non-writable, non-symlink directories. Never traverse
     # an existing mount (including other managed filesystems) or hide files.
@@ -130,10 +147,10 @@ def prepare_path(p,root,table):
         require(str(parent) not in table)
         if not parent.exists():
             require(parent==root or root in parent.parents)
-            parent.mkdir(mode=0o755)
+            mkdir_traversable(parent)
         st=parent.lstat()
         require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022)
-    try:p.mkdir(mode=0o755)
+    try:mkdir_traversable(p)
     except FileExistsError:pass
     st=p.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022)
@@ -168,20 +185,22 @@ def run(args,timeout=12):
 
 
 def shortcut(c,a,p):
-    if not a["shortcut"] or not c["desktop_user"]:return
-    user=pwd.getpwnam(c["desktop_user"])
-    # No root writes into user-controlled home directories. Both commands run
-    # with the explicitly selected desktop user's privileges, never a shell.
-    env=[ "env", "HOME="+user.pw_dir, "PATH=/usr/bin:/bin", "LANG=C" ]
-    prefix=["/usr/sbin/runuser","-u",user.pw_name,"--",*env]
-    try:
-        r=subprocess.run([*prefix,"xdg-user-dir","DESKTOP"],env=ENV,stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=3)
-        desktop=Path(r.stdout.decode().strip())
-        if not desktop.is_absolute() or Path(user.pw_dir) not in desktop.parents:return
-        name=re.sub(r"[^A-Za-z0-9._-]","_",a["name"])[:80]+"-"+a["id"][:8]
-        run([*prefix,"ln","-sT","--",str(p),str(desktop/name)],3)
-    except (OSError,ValueError,subprocess.SubprocessError):pass
+    if not a["shortcut"]:return
+    for username in c["desktop_users"]:
+        try:
+            user=pwd.getpwnam(username)
+            if user.pw_uid==0:continue
+            # No root writes into user-controlled home directories. Both
+            # commands run with the selected desktop user's privileges.
+            env=["env","HOME="+user.pw_dir,"PATH=/usr/bin:/bin","LANG=C"]
+            prefix=["/usr/sbin/runuser","-u",user.pw_name,"--",*env]
+            r=subprocess.run([*prefix,"xdg-user-dir","DESKTOP"],env=ENV,stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=3)
+            desktop=Path(r.stdout.decode().strip())
+            if not desktop.is_absolute() or Path(user.pw_dir) not in desktop.parents:continue
+            name=re.sub(r"[^A-Za-z0-9._-]","_",a["name"])[:80]+"-"+a["id"][:8]
+            run([*prefix,"ln","-sT","--",str(p),str(desktop/name)],3)
+        except (KeyError,OSError,ValueError,subprocess.SubprocessError):pass
 
 
 def reconcile(c,items,owned,boot,*,table=mount_table,invoke=run,prepare=prepare_path,
