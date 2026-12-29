@@ -104,7 +104,14 @@ def public_attachment(row, node):
         need(row["runtime"] == "unknown" and all(row[k] is None for k in
              ("configured", "mapping_matches", "slot_conflict", "attached", "observed_guest_paths",
               "service_enabled", "unit_file_state", "service_active")), "nonlocal-observation")
-    return {key: row[key] for key in fields}
+    pending=row.get("pending")
+    need(nullable_bool(pending) and (pending is not True or
+         (row["type"]=="vm" and row["configured"] is True
+          and row["recorded_attached"] is True and relation=="local")), "invalid-pending-attachment")
+    tag=row.get("dirid")
+    need(tag is None or (isinstance(tag,str) and (tag=="" or
+         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",tag))),"invalid-attachment-tag")
+    return {**{key: row[key] for key in fields}, **({"pending":pending} if "pending" in row else {}), **({"dirid":tag} if "dirid" in row else {})}
 
 
 def validate_inventory(data, node, now):
