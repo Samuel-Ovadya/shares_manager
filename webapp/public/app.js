@@ -1,6 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const label=x=>x==null?'Unknown':String(x);
+let guestAgentEnabled=false,agentTarget=null,agentBusy=false;
 let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
 function pill(text,kind='neutral'){const s=document.createElement('span');s.className='pill '+kind;s.textContent=text;return s;}
@@ -576,6 +577,67 @@ for(const key of ['manual','fstab','desktop']){
     catch{field.select();set('guest-setup-note','Select and copy the command manually.');}
   });
 }
+async function agentAdmin(message){
+  const r=await fetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
+}
+async function refreshAgentDialog(){
+  if(!agentTarget)return;
+  const target=agentTarget;
+  const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
+  if(agentTarget!==target)return;
+  const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
+  el('agent-policy').value=settings.policy;
+  el('agent-read-only').checked=settings.read_only;
+  el('agent-shortcut').checked=settings.shortcut;
+  el('agent-enroll').disabled=d.enrolled;
+  el('agent-rotate').disabled=!d.enrolled;
+  el('agent-revoke').disabled=!d.enrolled;
+  el('agent-save').disabled=!d.enrolled;
+  const seen=d.status?.last_seen;
+  set('agent-state',!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
+  const reported=d.status?.attachments?.find(a=>a.id===target.id);
+  set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
+  el('agent-install-command').value='sudo bash guest-agent/install.sh '+shellQuote(d.endpoint)+' '+shellQuote(target.vmid);
+}
+async function openAgentDialog(n,a){
+  if(agentBusy)return;
+  agentTarget={node:n.node,vmid:String(a.vmid),id:a.id};
+  set('agent-target',guestLabel(a.vmid)+' · '+(n.shares?.find(s=>s.id===a.share_id)?.name??a.share_id));
+  set('agent-note','');el('agent-token').value='';el('agent-token-row').hidden=true;
+  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save'])el(id).disabled=true;
+  el('agent-settings-dialog').showModal();
+  try{await refreshAgentDialog();}catch(e){set('agent-note',e.message);}
+}
+async function agentChange(action){
+  if(agentBusy||!agentTarget)return;
+  const target=agentTarget;
+  if(action==='rotate'||action==='revoke'){
+    if(!window.confirm(action==='rotate'?'Rotate this VM token? The old agent must be re-enrolled.':'Revoke this VM token? Existing guest mounts are preserved.'))return;
+  }
+  agentBusy=true;
+  try{
+    const message={action,node:target.node,vmid:target.vmid};
+    if(action==='set-policy'){
+      message.attachment_id=target.id;
+      message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
+    }
+    const d=await agentAdmin(message);
+    if(agentTarget!==target)return;
+    if(d.token){el('agent-token').value=d.token;el('agent-token-row').hidden=false;}
+    else if(action==='revoke'){el('agent-token').value='';el('agent-token-row').hidden=true;}
+    set('agent-note',action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.');
+    await refreshAgentDialog();
+  }catch(e){set('agent-note',e.message);}
+  finally{agentBusy=false;}
+}
+for(const [id,action] of [['agent-enroll','enroll'],['agent-rotate','rotate'],['agent-revoke','revoke'],['agent-save','set-policy']])
+  el(id).addEventListener('click',()=>agentChange(action));
+el('agent-refresh').addEventListener('click',()=>refreshAgentDialog().catch(e=>set('agent-note',e.message)));
+el('agent-close').addEventListener('click',()=>el('agent-settings-dialog').close());
+el('agent-settings-dialog').addEventListener('close',()=>{agentTarget=null;el('agent-token').value='';el('agent-token-row').hidden=true;});
+for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-install','agent-install-command']])
+  el(button).addEventListener('click',async()=>{try{await navigator.clipboard.writeText(el(field).value);set('agent-note','Copied.');}catch{el(field).select();set('agent-note','Select and copy manually.');}});
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
@@ -597,6 +659,10 @@ function attachmentActions(n,a,mode){
     }
   }
   const share=n.shares?.find(s=>s.id===a.share_id);
+  if(guestAgentEnabled&&mode==='standalone'&&a.type==='vm'){
+    const b=document.createElement('button');b.className='secondary';b.textContent='Guest agent';
+    b.disabled=writeBusy;b.addEventListener('click',()=>openAgentDialog(n,a));wrap.append(b);
+  }
   if(verified&&guestSetupCommands(a,share)){
     const b=document.createElement('button');b.className='secondary';b.textContent='Guest setup';
     b.addEventListener('click',()=>showGuestSetup(a,share));wrap.append(b);
@@ -698,7 +764,7 @@ el('create-share').addEventListener('submit',async e=>{
 });
 async function initialize(){
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
-    writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
+    guestAgentEnabled=h.guest_agent_enabled===true;writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;
     set('sidebar-mode',writeEnabled?'Share management':'Read-only dashboard');set('footer-mode',writeEnabled?'Live observations · Queued operations':'Live discovery only');
   }catch{}
