@@ -37,4 +37,20 @@
 <div class="actions"><button id="credential-cancel" type="button" class="secondary">Cancel</button><button id="credential-submit" type="submit">Provision credentials</button></div>
 </form>
 </dialog>
-<footer id="footer-mode">Live discovery only</footer></main></body></html>
+<footer id="footer-mode">Live discovery only</footer></main><dialog id="guest-setup-dialog">
+  <h2>Linux guest setup</h2>
+  <p id="guest-setup-target"></p>
+  <p>Run commands inside the VM, after a full stop/start if pending. Choose an empty directory; review existing mounts and fstab entries before making changes.</p>
+  <label for="guest-setup-manual">Manual mount</label>
+  <textarea id="guest-setup-manual" readonly rows="5"></textarea>
+  <button type="button" id="guest-setup-copy-manual">Copy mount command</button>
+  <label for="guest-setup-fstab">Optional systemd fstab entry (create the mount directory first)</label>
+  <textarea id="guest-setup-fstab" readonly rows="3"></textarea>
+  <button type="button" id="guest-setup-copy-fstab">Copy fstab entry</button>
+  <label for="guest-setup-desktop">Desktop shortcut (run as desktop user)</label>
+  <textarea id="guest-setup-desktop" readonly rows="4"></textarea>
+  <button type="button" id="guest-setup-copy-desktop">Copy shortcut command</button>
+  <p id="guest-setup-note" role="status"></p>
+  <button type="button" id="guest-setup-close">Close</button>
+</dialog>
+</body></html>
