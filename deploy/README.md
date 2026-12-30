@@ -34,9 +34,9 @@ Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it cr
 
 ### Convert standalone to the first node of a new cluster (experimental)
 
-Use the two-phase in-place migration only when creating a **new Proxmox cluster on the original standalone node**, not joining an existing cluster. The installed runtime must match this checkout. Keep the original node name, management IP, WebApp CT and its IP. Take independent Proxmox guest/configuration backups too.
+Use the two-phase in-place migration only when creating a **new Proxmox cluster on the original standalone node**, not joining an existing cluster. The installed runtime must match this checkout. Keep the original node name, effective management IP, WebApp CT and its IP. Take independent Proxmox guest/configuration backups too. Paired HTTPS with the existing administrator password gate is supported. Legacy anonymous HTTP remains a separate compatibility path; never downgrade a paired installation.
 
-1. Before creating the cluster, restrict browser ingress (including direct access) for the entire maintenance window. Keep the host-to-CT test route available. Do not make concurrent guest, CLI, mount or catalog changes. Run:
+1. Before creating the cluster, restrict browser **and machine** ingress (including direct access and port 8081) for the entire maintenance window. Keep the host-to-CT test route available. Do not make concurrent guest, CLI, mount or catalog changes. Run:
 
    ```bash
    bash deploy/migrate-to-cluster.sh --prepare CTID
@@ -52,9 +52,9 @@ Use the two-phase in-place migration only when creating a **new Proxmox cluster 
    bash deploy/migrate-to-cluster.sh --apply CTID
    ```
 
-   Enter `MIGRATE`. The script verifies the same catalogs, queue and local configuration fingerprints and the native lock. It enables cluster broker and WebApp flags, switches the worker to the native cluster queue, tests the existing HTTP WebApp and origin gate, then starts the cluster worker. No new WebApp, credential replication, share recreation or data deletion. Reopen browser access only after successful validation.
+   Enter `MIGRATE`. The script verifies the same catalogs, queue and local configuration fingerprints and the native lock. It enables cluster broker and WebApp flags, switches the worker to the native cluster queue, validates the existing transport and cluster catalog, then starts the cluster worker. For paired HTTPS it checks effective trust and read-only inventory/catalog using the existing pinned node API while the WebApp is stopped, then verifies the live WebApp's readiness and enabled password gate without logging in or sending a password over HTTP. The legacy unauthenticated HTTP WebApp retains its original compatibility smoke. No new WebApp, credential replication, share recreation or data deletion. Reopen browser access only after successful validation.
 
-4. Once additional clean nodes have joined the cluster, install their services with `bash deploy/install.sh --clustered-node`. Add each management IP to the existing WebApp registration allowlist or use manual enrollment, as described above. Existing selected-node shares stay assigned to the original node; explicitly add assignments and provision credentials on additional nodes.
+4. Once additional clean nodes have joined the cluster, install their services with `bash deploy/install.sh --clustered-node`. For paired HTTPS, choose manual in the node-only installer, prepare and activate a new paired identity on that node, then use the HTTPS WebUI invitation workflow with the existing allowed CIDRs. Do not enable legacy registration or deploy a second WebApp. For the legacy HTTP flow use its registration allowlist or manual enrollment. Existing selected-node shares stay assigned to the original node; explicitly add assignments and provision credentials on additional nodes.
 
 To abort **before forming the cluster**, run `bash deploy/migrate-to-cluster.sh --cancel CTID` and enter `CANCEL`. It verifies unchanged original standalone state before re-enabling services. Backups are retained; before another prepare, review and move the previous backup directory out of the fixed path.
 
@@ -359,8 +359,7 @@ Optional online invitations and signed endpoint refresh are described below.
 Pending: automatic network-event triggering, node UUID lifecycle management,
 coordinated cluster migration support. Supervised certificate/token rotation is described below.
 Manual configuration changes to node endpoint addresses require operator
-review and WebApp restart. Do not use the standalone-to-cluster migration
-utility with paired transport until compatibility is implemented and validated.
+review and WebApp restart. Paired standalone-to-new-cluster migration uses the guarded two-phase procedure above; live validation is still outstanding.
 
 
 ## Optional WebApp administrator password (no username)
@@ -444,9 +443,7 @@ Not enrolled. Root-configured nodes (including the anchor) cannot be revoked
 through online enrollment; coordinated offline recovery is required. Supervised
 rotation of their identity is supported.
 A standalone installation can display its paired identity but cannot invite a
-new member until a verified quorate cluster exists. Do not run the current
-standalone-to-cluster migration utility with paired transport; that compatibility
-work remains outstanding.
+new member until a verified quorate cluster exists. Use the guarded standalone-to-new-cluster migration procedure above for an existing paired installation. Live validation remains outstanding.
 
 For a new host already in the verified cluster, install the node-only runtime
 using the existing `bash deploy/install.sh --clustered-node` command and choose
@@ -491,7 +488,7 @@ it does not cancel in-flight operations, remove catalog assignments, stop guests
 or unmount shares. A revoked node still in the roster may be invited again only
 by an administrator, with a new private key and token. Follow the local node
 retirement procedure below to disable the API itself. Fixed-node revocation and
-standalone-to-cluster conversion require coordinated offline work.
+standalone-to-cluster conversion requires the guarded migration procedure above.
 Existing configured names cannot be re-enrolled through invitations, but may
 refresh their addresses using their existing certificate key as documented below.
 
@@ -572,7 +569,7 @@ backup if one existed), and may lose newer address registrations:
 pause ingress and inspect rather than downgrade silently. The update is
 node-initiated and on demand; no automatic interface-event hook is installed.
 It is suitable for an explicit network change workflow without re-enrollment.
-Standalone-to-cluster migration compatibility is separate upcoming work. No live security tests have been performed.
+Standalone-to-new-cluster migration compatibility is implemented in the guarded migration procedure above. No live security tests have been performed.
 
 
 ## Supervised paired node certificate and token rotation
@@ -699,3 +696,49 @@ registry to bypass the rejection; use supervised maintenance if needed.
 The root-paired anchor is not remotely revocable; its offline replacement and
 compromise recovery are separate from this feature. No live validation has been
 performed.
+
+
+### Security-preserving paired migration details
+
+The same two-phase `deploy/migrate-to-cluster.sh` command now accepts
+`paired-https` with the password gate enabled. The effective registry must have
+exactly the original anchor, no dynamic nodes and no staged rotation. The node
+name, effective IP and CT IP must still match; migrations and endpoint changes
+must not be combined. A previously rotated key or signed address override is
+permitted if it matches the current local node identity and API binding. The
+existing paired systemd override is verified byte-for-byte; unknown overrides
+are rejected. This does not create the Proxmox cluster or edit Corosync.
+
+Preparation records the local identity digest and fingerprints of the paired
+trust, enrollment network policy, effective registry (including retirement
+history), password verifier, guest-agent configuration and registry, and guest
+bundle. Private copies of existing WebApp security files are placed in
+`/root/pveshare-cluster-migration/web-security` using numbered names in the
+same order as SECURITY_FILES in the migration source; original paths, modes,
+ownership and SHA-256 fingerprints are recorded in state.json. The node
+identity and paired systemd override are in original.tar. Protect the entire
+directory as secret-bearing. Do not restore obsolete trust or password
+verifiers blindly. Only the two cluster flags in nodes.json change on the
+WebApp. The node API continues to use paired HTTPS; browser HTTP/Traefik HTTPS,
+machine origin, authentication settings and CIDRs are unchanged. In-memory
+sessions and unredeemed invitations are invalidated by the WebApp restart.
+
+The script serializes each phase with the local credential rotation lock and
+refuses mismatched fingerprints or pending transactions. Between phases, no
+concurrent administrative changes are allowed. During apply the existing
+native cluster lock and queue checks must pass. Before starting the queue
+worker, the script validates the current certificate and token (including
+effective rotation overrides) and a pinned read-only node catalog request,
+with the WebApp stopped to avoid a second Node runtime on the 64 MB CT.
+It then starts the WebApp and checks readiness and the enabled password gate;
+it does not request an administrator password or transmit one via direct HTTP.
+After successful apply, manually sign in through the existing HTTPS URL,
+refresh the inventory and confirm one verified clustered node. Keep guest
+startup and NAS mounts unchanged. Reopen normal ingress only after review.
+The paired migration has been statically reviewed, not executed or live-tested.
+
+This preserves original singleton-to-new-cluster limitations. Joining an
+existing cluster, changing anchor, moving the WebApp CT or recovering a
+compromised identity requires a separate coordinated procedure. Do not run
+migration on a working standalone host unless you actually intend to create a
+cluster. No automated downgrade or data restore is provided.

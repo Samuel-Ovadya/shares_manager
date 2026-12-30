@@ -7,8 +7,13 @@ import argparse
 import contextlib
 import hashlib
 import ipaddress
+import http.client
 import importlib.util
 import secrets
+import shlex
+import ssl
+import time
+import re
 import json
 import os
 from pathlib import Path
@@ -40,6 +45,21 @@ SERVICES = (API, *SOCKETS, WORKER)
 TEMPLATES = ("pveshare-api-broker@.service", BROKER)
 WEB = "/etc/pveshare-web/nodes.json"
 REG = "/var/lib/pveshare-web/registered-nodes.json"
+PAIRED_STATE = "/var/lib/pveshare-web/paired-registered-nodes.json"
+PAIRED_DIR = Path("/etc/pveshare-api/paired")
+SECURITY_FILES = (
+    "/etc/pveshare-web/node-trust.json", "/etc/pveshare-web/node-enrollment.json",
+    "/etc/pveshare-web/admin-auth.enabled", "/var/lib/pveshare-web/admin-password.json",
+    PAIRED_STATE, "/etc/pveshare-web/guest-agent.json",
+    "/var/lib/pveshare-web/guest-agents.json", "/opt/pveshare-web/dashboard/guest-agent.tar.gz",
+)
+PAIRED_DROP = b"""[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -E -s -B /opt/pveshare-api/node_api_http.py --bind ${PVESHARE_API_BIND} --node ${PVESHARE_API_NODE} --port ${PVESHARE_API_PORT} --identity-dir ${CREDENTIALS_DIRECTORY} --enable-writes
+LoadCredential=node.crt:/etc/pveshare-api/paired/node.crt
+LoadCredential=node.key:/etc/pveshare-api/paired/node.key
+LoadCredential=token.sha256:/etc/pveshare-api/paired/token.sha256
+"""
 CATALOG = cm.PVE_ROOT / "share-manager"
 LOCAL = Path("/etc/share_manager")
 API_CONF = Path("/etc/pveshare-api/api.conf")
@@ -161,9 +181,10 @@ def snapshot(scope):
 
 def cluster_config(raw):
     cfg = cm.strict_json(raw, 65536)
-    need(isinstance(cfg,dict) and cfg.get("transport")=="http" and cfg.get("enable_writes") is True
+    need(isinstance(cfg,dict) and cfg.get("transport") in ("http","paired-https") and cfg.get("enable_writes") is True
          and cfg.get("enable_cluster_catalog",False) is False
          and cfg.get("enable_cluster_effects",False) is False, "not-standalone-webapp-config")
+    need(cfg.get("transport")!="paired-https" or cfg.get("registration",{}).get("enabled") is not True, "legacy-registration-enabled")
     cfg.update(enable_cluster_catalog=True, enable_cluster_effects=True)
     return (json.dumps(cfg,sort_keys=True)+"\n").encode()
 
@@ -185,6 +206,18 @@ def validate_ct(ctid, node):
     host, client = (str(ipaddress.IPv4Address(api[k])) for k in ("PVESHARE_API_BIND","PVESHARE_API_CLIENT"))
     need(any(l.strip().startswith("inet "+client+"/") for l in pct(ctid,"ip","-4","addr","show").decode().splitlines()),
          "wrong-ct-ip")
+    raw=pct(ctid,"sh","-ec",'test -f "$1" && test ! -L "$1" && test "$(stat -c %u "$1")" = 0 && cat "$1"','sh',WEB)
+    decoded=cm.strict_json(raw,65536)
+    if decoded.get("transport")=="paired-https":
+        # Avoid a second Node process while the tiny WebApp CT is live.
+        need(decoded.get("anchor")==node and isinstance(decoded.get("nodes"),list)
+             and len(decoded["nodes"])==1 and decoded["nodes"][0].get("node")==node
+             and decoded.get("registration",{}).get("enabled") is not True,
+             "paired-webapp-not-original-single-node")
+        return raw
+    need(decoded.get("transport")=="http", "unsupported-migration-transport")
+    # Legacy anonymous smoke is valid only for HTTP without admin auth.
+    pct(ctid,"sh","-ec",'test ! -e /etc/pveshare-web/admin-auth.enabled && test ! -L /etc/pveshare-web/admin-auth.enabled && test ! -e /var/lib/pveshare-web/admin-password.json && test ! -L /var/lib/pveshare-web/admin-password.json && test ! -e /etc/pveshare-web/node-enrollment.json && test ! -L /etc/pveshare-web/node-enrollment.json && test ! -e /var/lib/pveshare-web/paired-registered-nodes.json && test ! -L /var/lib/pveshare-web/paired-registered-nodes.json')
     # Use existing Node registry/config validators, without opening a listener.
     js = """import {loadRegistry} from '/opt/pveshare-web/dashboard/node-registry.mjs';
 import {validateConfig} from '/opt/pveshare-web/dashboard/node-client.mjs';
@@ -197,12 +230,123 @@ console.log(JSON.stringify(cfg));"""
     cfg=json.loads(pct(ctid,"node","--input-type=module","-e",js))
     need(cfg=={"anchor":node,"nodes":[{"node":node,"host":host,"port":9080}]},
          "webapp-not-original-single-node")
-    return pct(ctid,"cat",WEB)
+    return raw
+
+
+def paired_mode(raw):
+    return json.loads(raw).get("transport")=="paired-https"
+
+
+def security_snapshot(ctid, paired):
+    if not paired:
+        return {}
+    need(PAIRED_DIR.is_dir() and not PAIRED_DIR.is_symlink()
+         and PAIRED_DIR.stat().st_uid==0 and stat.S_IMODE(PAIRED_DIR.stat().st_mode)==0o700,
+         "unsafe-paired-identity-directory")
+    need(not os.path.lexists(PAIRED_DIR.parent/"rotation"), "local-rotation-pending")
+    need({p.name for p in PAIRED_DIR.iterdir()}=={"node.crt","node.key","token.sha256"},
+         "unexpected-paired-identity-files")
+    for p in PAIRED_DIR.iterdir():
+        st=p.lstat()
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1,
+             "unsafe-paired-identity-file")
+    files=pct(ctid,"sh","-ec",'''
+uid=$(id -u pveshare-web)
+test -d /etc/pveshare-web && test ! -L /etc/pveshare-web && test "$(stat -c %u /etc/pveshare-web)" = 0
+test -d /var/lib/pveshare-web && test ! -L /var/lib/pveshare-web && test "$(stat -c '%u:%a' /var/lib/pveshare-web)" = "$uid:700"
+for p in "$@"; do
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "$p absent"; continue; fi
+    test -f "$p" && test ! -L "$p" && test "$(stat -c %h "$p")" = 1
+    mode=$(stat -c %a "$p")
+    test "$(stat -c %s "$p")" -le 1048576
+    case "$p" in
+        /var/lib/pveshare-web/*) test "$(stat -c %u "$p")" = "$uid"; test $((0$mode & 077)) -eq 0 ;;
+        *) test "$(stat -c %u "$p")" = 0; test $((0$mode & 022)) -eq 0 ;;
+    esac
+    printf '%s %s ' "$p" "$(stat -c '%u:%g:%a' "$p")"
+    sum=$(sha256sum "$p")
+    echo "${sum%% *}"
+done
+''',"sh",*SECURITY_FILES).decode().splitlines()
+    entries=dict(line.split(" ",1) for line in files)
+    need(set(entries)==set(SECURITY_FILES) and all(entries[p]!="absent" for p in
+         (SECURITY_FILES[0],SECURITY_FILES[2],SECURITY_FILES[3])), "paired-admin-security-files-missing")
+    need(entries[PAIRED_STATE]=="absent" or entries[SECURITY_FILES[1]]!="absent",
+         "paired-registry-config-missing")
+    return {"files":entries,"local_identity":tree_hash(PAIRED_DIR),
+            "paired_drop":digest(private_read(UNIT/(API+".d")/"paired.conf"))}
+
+
+def backup_security(ctid, security):
+    if not security:
+        return
+    dest=STATE/"web-security"
+    dest.mkdir(mode=0o700)
+    for index, path in enumerate(SECURITY_FILES):
+        entry=security["files"][path]
+        if entry=="absent":
+            continue
+        out=dest/str(index)
+        run("pct","pull",ctid,path,str(out))
+        out.chmod(0o600)
+        need(digest(private_read(out))==entry.split()[-1],"security-file-changed-during-backup")
+
+
+def validate_paired_ct(ctid,node,connect=False):
+    # Run in the stopped WebApp CT as the normal service account.
+    # No browser password or secret in argv/output.
+    api=dict(l.split("=",1) for l in private_read(API_CONF).decode().splitlines() if l)
+    host=str(ipaddress.IPv4Address(api["PVESHARE_API_BIND"]))
+    js="""import {readFileSync,existsSync} from 'node:fs';
+import {createHash,X509Certificate} from 'node:crypto';
+import {loadAdminAuth} from '/opt/pveshare-web/dashboard/server.mjs';
+import {validateConfig,loadPairedTrust,requestPairedNode,DemandCollector} from '/opt/pveshare-web/dashboard/node-client.mjs';
+import {loadWriter} from '/opt/pveshare-web/dashboard/write-client.mjs';
+import {loadGuestAgents} from '/opt/pveshare-web/dashboard/guest-agents.mjs';
+const [node,host,connect]=process.argv.slice(1);
+const raw=JSON.parse(readFileSync('/etc/pveshare-web/nodes.json','utf8'));
+if(raw.transport!=='paired-https'||raw.registration?.enabled===true||!loadAdminAuth())throw Error('paired-admin-required');
+const path='/var/lib/pveshare-web/paired-registered-nodes.json';
+if(existsSync(path)){
+ const state=JSON.parse(readFileSync(path,'utf8'));
+ if(!Array.isArray(state.nodes)||state.nodes.length||state.pending!=null)throw Error('non-singleton-or-pending-registry');
+}
+let registry=null,config,id;
+if(existsSync('/etc/pveshare-web/node-enrollment.json')){
+ const {loadPairedRegistry}=await import('/opt/pveshare-web/dashboard/paired-registry.mjs');
+ registry=loadPairedRegistry();config=registry.getConfig();id=registry.getIdentity(node);
+ if(registry.status(node).rotation_pending)throw Error('rotation-pending');
+}else{
+ if(existsSync(path))throw Error('registry-config-missing');
+ config=validateConfig(raw);id=loadPairedTrust('/etc/pveshare-web',config.nodes).get(node);
+}
+if(config.anchor!==node||config.nodes.length!==1||config.nodes[0].node!==node||
+ config.nodes[0].host!==host||config.nodes[0].port!==9080||!id)throw Error('incorrect-effective-endpoint');
+const writer=loadWriter('/etc/pveshare-web',registry?.getConfig,registry?.getIdentity);
+if(!writer)throw Error('writer-disabled');
+loadGuestAgents(writer);
+if(connect==='yes'){
+ if(!writer.clusterCatalog||!writer.clusterEffects)throw Error('cluster-writer-gates-disabled');
+ const collector=registry??new DemandCollector(config,(e,k)=>requestPairedNode(e,k,id,{timeoutMs:15000}));
+ const d=await collector.collect('base');
+ if(d.mode!=='clustered'||!d.roster_verified||d.expected_node_count!==1||d.current_node_count!==1)
+   throw Error('cluster-inventory-unverified');
+ const r=await writer.request({node,command:'catalog'});
+ if(r.status!==200||r.data.ok!==true||!Array.isArray(r.data.shares))throw Error('cluster-catalog-unverified');
+}
+const hash=x=>createHash('sha256').update(x).digest('hex');
+console.log(JSON.stringify({certificate:hash(new X509Certificate(id.ca).raw),token:hash(id.token)}));"""
+    cmd="node --input-type=module -e "+shlex.quote(js)+" -- "+shlex.quote(node)+" "+shlex.quote(host)+" "+("yes" if connect else "no")
+    actual=json.loads(pct(ctid,"su","-s","/bin/sh","-c",cmd,"pveshare-web"))
+    cert=ssl.PEM_cert_to_DER_cert(private_read(PAIRED_DIR/"node.crt").decode())
+    token=private_read(PAIRED_DIR/"token.sha256").decode().strip()
+    need(re.fullmatch(r"[a-f0-9]{64}",token) and actual=={"certificate":digest(cert),"token":token},
+         "effective-paired-identity-mismatch")
 
 
 def registry(ctid):
     # Manual enrollment has no registry file.
-    return pct(ctid,"sh","-ec",f'if test -e {REG}; then test -f {REG}; cat {REG}; fi')
+    return pct(ctid,"sh","-ec",f'test ! -L {REG}; if test -e {REG}; then test -f {REG}; cat {REG}; fi')
 
 
 def verify_payload(ctid):
@@ -215,20 +359,31 @@ def verify_payload(ctid):
             need(digest(private_read(path))==expected, "installed-version-mismatch: "+rel)
         elif rel.startswith("webapp/") and rel not in ("webapp/install-webapp-lxc.sh","webapp/pveshare-web.openrc"):
             path="/opt/pveshare-web/dashboard/"+rel.removeprefix("webapp/")
+            if rel=="webapp/paired-registry.mjs" and pct(ctid,"sh","-ec",'if test ! -e /etc/pveshare-web/node-enrollment.json && test ! -L /etc/pveshare-web/node-enrollment.json && test ! -e "$1" && test ! -L "$1"; then echo absent; fi',"sh",path).strip()==b"absent":
+                continue
             actual=pct(ctid,"sha256sum",path).decode().split()[0]
             need(actual==expected, "installed-version-mismatch: "+rel)
     need(pct(ctid,"sha256sum","/etc/init.d/pveshare-web").decode().split()[0]
          ==digest((ROOT/"webapp/pveshare-web.openrc").read_bytes()), "unexpected-webapp-service")
 
 
-def unit_preflight():
+def unit_preflight(paired=False):
     for name in (*SERVICES,*TEMPLATES):
         private_read(UNIT/name)
         need(system("show",name,"-p","FragmentPath","--value")==str(UNIT/name)
              if "@." not in name else True, "unexpected-unit-fragment")
-        need(not os.path.lexists(UNIT/(name+".d")), "existing-unit-override")
-        if "@." not in name:
-            need(not system("show",name,"-p","DropInPaths","--value"), "existing-unit-override")
+        if paired and name==API:
+            directory=UNIT/(API+".d")
+            need(directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid==0
+                 and not directory.stat().st_mode&0o022 and {p.name for p in directory.iterdir()}=={"paired.conf"},
+                 "unexpected-paired-override-directory")
+            path=directory/"paired.conf"
+            need(private_read(path)==PAIRED_DROP and system("show",name,"-p","DropInPaths","--value")==str(path),
+                 "unexpected-paired-override")
+        else:
+            need(not os.path.lexists(UNIT/(name+".d")), "existing-unit-override")
+            if "@." not in name:
+                need(not system("show",name,"-p","DropInPaths","--value"), "existing-unit-override")
     need(not os.path.lexists(DROP), "existing-cluster-override")
     expected=(ROOT/"v2/systemd"/API).read_bytes().replace(b"/opt/pveshare-watcher/node_api.py ",b"/opt/pveshare-api/node_api_http.py ").replace(b"--port ${PVESHARE_API_PORT}",b"--port ${PVESHARE_API_PORT} --client-ip ${PVESHARE_API_CLIENT} --enable-writes").replace(b"Requires=pveshare-api-broker.socket",b"Requires=pveshare-api-broker.socket pveshare-write-broker.socket").replace(b"authenticated node read API",b"private HTTP node API")
     need(private_read(UNIT/API)==expected,"unexpected-api-unit")
@@ -267,9 +422,11 @@ def prepare(ctid):
     scope = single_scope("standalone")
     need(not os.path.lexists(STATE), "migration-backup-already-exists")
     verify_payload(ctid)
-    worker=unit_preflight()
     raw=validate_ct(ctid,scope.node)
+    paired=paired_mode(raw)
+    worker=unit_preflight(paired)
     cluster_config(raw)
+    security_snapshot(ctid,paired)
     for name in SERVICES:
         need(system("is-active",name)=="active" and system("is-enabled",name)=="enabled",
              "service-not-active-enabled: "+name)
@@ -277,7 +434,7 @@ def prepare(ctid):
     # Preflight before outage, then recheck after quiescence.
     with cm.local_writer_lock(q.LOCK):
         snapshot(scope)
-    print("Restrict browser ingress for the full maintenance window; no other Share Manager or PVE admin changes.")
+    print("Restrict browser and machine ingress, including direct access, for the full maintenance window; no other Share Manager or PVE admin changes.")
     need(input("Type PREPARE to pause Share Manager before creating the cluster: ")=="PREPARE", "cancelled")
     STATE.mkdir(mode=0o700)
     try:
@@ -297,15 +454,19 @@ def prepare(ctid):
             saved=snapshot(scope)
             need(validate_ct(ctid,scope.node)==raw, "webapp-config-changed")
             reg=registry(ctid)
+            security=security_snapshot(ctid,paired)
+            if paired:
+                validate_paired_ct(ctid,scope.node)
+            backup_security(ctid,security)
             atomic(STATE/"nodes.json",raw)
             atomic(STATE/"registered-nodes.json",reg)
             atomic(STATE/"worker.service",worker)
             with tarfile.open(STATE/"original.tar","x") as archive:
-                for path in (CATALOG,LOCAL,API_CONF,*(UNIT/name for name in (*SERVICES,*TEMPLATES))):
+                for path in (CATALOG,LOCAL,API_CONF,*(UNIT/name for name in (*SERVICES,*TEMPLATES)),*((PAIRED_DIR,UNIT/(API+".d")) if paired else ())):
                     archive.add(path,arcname=str(path).lstrip("/"))
-            need(saved==snapshot(scope), "state-changed-during-backup")
+            need(saved==snapshot(scope) and security_snapshot(ctid,paired)==security, "state-changed-during-backup")
             save_state({"phase":"prepared","ctid":ctid,"node":scope.node,"snapshot":saved,
-                        "web":digest(raw),"registry":digest(reg),"worker":digest(worker)})
+                        "web":digest(raw),"registry":digest(reg),"worker":digest(worker),"security":security})
     except Exception:
         # No cluster conversion or config change has occurred. Restore only if
         # still verified standalone; retain the private backup for inspection.
@@ -328,8 +489,12 @@ def verify_saved(ctid, record, mode):
     worker=private_read(STATE/"worker.service")
     need(digest(raw)==record["web"] and digest(reg)==record["registry"] and digest(worker)==record["worker"],
          "backup-changed")
-    need(validate_ct(ctid,scope.node)==raw and registry(ctid)==reg and unit_preflight()==worker,
+    paired=paired_mode(raw)
+    need(validate_ct(ctid,scope.node)==raw and registry(ctid)==reg and unit_preflight(paired)==worker,
          "installed-configuration-changed")
+    need(security_snapshot(ctid,paired)==record.get("security",{}),"security-configuration-changed")
+    if paired:
+        validate_paired_ct(ctid,scope.node)
     with contextlib.ExitStack() as stack:
         for lock in (qw.WORKER_LOCK,*cg.LOCKS,q.LOCK):
             stack.enter_context(cm.local_writer_lock(lock))
@@ -372,13 +537,36 @@ def verify_cluster_http(ctid, node, raw):
              "cluster-dashboard-not-verified")
 
 
+def verify_paired_web_ready(ctid,node,raw,security):
+    # Use only operational readiness and auth status. No browser password
+    # crosses direct HTTP and no unauthenticated inventory request is made.
+    spec=importlib.util.spec_from_file_location("migration_http",ROOT/"deploy/http-smoke-client.py")
+    client=importlib.util.module_from_spec(spec);spec.loader.exec_module(client)
+    c=client.Client(ctid,node,origins(raw)[0])
+    for _ in range(20):
+        try:
+            status,body=c.request("/api/v1/auth/status")
+            health=c.call("/api/v1/health")
+            auth=json.loads(body)
+            if (status==200 and auth=={"enabled":True,"authenticated":False}
+                and health.get("configured") is True and health.get("write_enabled") is True
+                and health.get("cluster_catalog_enabled") is True and health.get("cluster_effects_enabled") is True
+                and (health.get("node_enrollment_enabled") is True)==(security["files"][SECURITY_FILES[1]]!="absent")
+                and (health.get("guest_agent_enabled") is True)==(security["files"][SECURITY_FILES[5]]!="absent")):
+                return
+        except (OSError,http.client.HTTPException,ValueError,AssertionError):
+            pass
+        time.sleep(1)
+    need(False,"paired-webapp-readiness-unverified")
+
+
 def apply(ctid):
     record=read_state()
     scope,raw,worker=verify_saved(ctid,record,"clustered")
     check=ct.transact({"command":"check","node":scope.node})
     need(check.get("mode")=="clustered" and check.get("node")==scope.node,"native-lock-not-verified")
     clean_queue(ct.transact({"command":"queue-list","node":scope.node}))
-    print("Confirm browser ingress remains restricted and only the original node is present.")
+    print("Confirm browser and machine ingress remain restricted and only the original node is present.")
     need(input("Type MIGRATE to enable experimental cluster Share Manager: ")=="MIGRATE","cancelled")
     verify_saved(ctid,record,"clustered")
     clean_queue(ct.transact({"command":"queue-list","node":scope.node}))
@@ -393,11 +581,18 @@ def apply(ctid):
         put_web(ctid,cluster_config(raw))
         system("daemon-reload")
         system("enable","--now",*SOCKETS,API)
+        if paired_mode(raw):
+            # Verify pinned node inventory and broker while WebApp is stopped;
+            # no second Node runtime on the 64 MB CT.
+            validate_paired_ct(ctid,scope.node,connect=True)
         pct(ctid,"rc-service","pveshare-web","start")
-        verify_cluster_http(ctid,scope.node,raw)
+        if paired_mode(raw):
+            verify_paired_web_ready(ctid,scope.node,raw,record['security'])
+        else:
+            verify_cluster_http(ctid,scope.node,raw)
         single_scope("clustered",scope.node)
-        need(snapshot(scope)==record["snapshot"] and registry(ctid)==private_read(STATE/"registered-nodes.json"),
-             "state-changed-during-activation")
+        need(pct(ctid,"cat",WEB)==cluster_config(raw) and snapshot(scope)==record["snapshot"] and registry(ctid)==private_read(STATE/"registered-nodes.json")
+             and security_snapshot(ctid,paired_mode(raw))==record.get("security",{}), "state-changed-during-activation")
         # Point of no automatic rollback: the cluster worker can now execute.
         worker_started=True
         system("enable","--now",WORKER)
@@ -413,7 +608,8 @@ def apply(ctid):
                 need(not active_instances(),"broker-instances-active")
                 # Only restore config if no catalog/credential/queue changes
                 # occurred. Keep services paused; standalone cannot run on PVE cluster.
-                need(snapshot(scope)==record["snapshot"] and registry(ctid)==private_read(STATE/"registered-nodes.json"),"state-changed")
+                need(pct(ctid,"cat",WEB) in (raw,cluster_config(raw)) and snapshot(scope)==record["snapshot"] and registry(ctid)==private_read(STATE/"registered-nodes.json")
+                     and security_snapshot(ctid,paired_mode(raw))==record.get("security",{}),"state-changed")
                 put_web(ctid,raw)
                 atomic(UNIT/WORKER,worker,0o644)
                 (DROP/"cluster.conf").unlink(missing_ok=True)
@@ -450,7 +646,10 @@ def main():
     parser.add_argument("ctid")
     args=parser.parse_args()
     need(os.geteuid()==0 and sys.stdin.isatty() and am.VMID.fullmatch(args.ctid),"interactive-root-and-valid-ctid-required")
-    with cm.local_writer_lock(cm.LOCK_DIRECTORY/"cluster-migration.lock"):
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(cm.local_writer_lock(cm.LOCK_DIRECTORY/"cluster-migration.lock"))
+        if os.path.lexists(PAIRED_DIR):
+            stack.enter_context(cm.local_writer_lock(PAIRED_DIR.parent/".rotation.lock"))
         {"prepare":prepare,"apply":apply,"cancel":cancel}[args.phase](args.ctid)
 
 
