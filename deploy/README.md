@@ -439,9 +439,10 @@ new machine routes include POST /api/v1/nodes/enrollment/redeem and the
 signed address challenge/announcement endpoints below. Guest routes
 and credentials remain separate. No additional process or database.
 
-The WebUI Nodes table shows Paired, Enrolled, Invitation pending or Not
-enrolled. Manually paired nodes cannot be replaced or revoked through this
-feature (including the immutable anchor); use a supervised recovery procedure.
+The WebUI Nodes table shows Paired, Enrolled, Invitation pending, Revoked or
+Not enrolled. Root-configured nodes (including the anchor) cannot be revoked
+through online enrollment; coordinated offline recovery is required. Supervised
+rotation of their identity is supported.
 A standalone installation can display its paired identity but cannot invite a
 new member until a verified quorate cluster exists. Do not run the current
 standalone-to-cluster migration utility with paired transport; that compatibility
@@ -488,8 +489,9 @@ after enrollment or a registry change. No background polling is added. Revoking
 a dynamic node immediately removes its trust and routing for future requests;
 it does not cancel in-flight operations, remove catalog assignments, stop guests,
 or unmount shares. A revoked node still in the roster may be invited again only
-by an administrator. Revoke trust before decommissioning; fixed anchor revocation,
-standalone-to-cluster conversion remains separate work. Supervised credential rotation is described below.
+by an administrator, with a new private key and token. Follow the local node
+retirement procedure below to disable the API itself. Fixed-node revocation and
+standalone-to-cluster conversion require coordinated offline work.
 Existing configured names cannot be re-enrolled through invitations, but may
 refresh their addresses using their existing certificate key as documented below.
 
@@ -600,8 +602,9 @@ The WebApp verifies the new pin, bearer and membership evidence at the
 already-registered address before committing the replacement. No plaintext
 fallback, guest restart, mount change, or queue cancellation occurs.
 
-Only one staged rotation is allowed globally; address changes, enrollment and
-revocation are blocked while staged. An unredeemed invite may be cancelled or
+Only one staged rotation is allowed globally; address changes and enrollment
+are blocked while staged. Emergency revocation of a dynamic node remains allowed,
+including a staged target (both old and proposed identities are then retired). An unredeemed invite may be cancelled or
 replaced. Once staged, it is deliberately not cancellable from the UI: cancellation
 could race the node cutover. It does not expire mid-cutover. If interrupted,
 leave the root-only /etc/pveshare-api/rotation directory intact and run:
@@ -621,9 +624,9 @@ interruption during cleanup may leave a root-only .rotation-complete.* directory
 that can be removed after verification. Existing queued operations are not
 cancelled; refresh the dashboard before resuming management.
 
-Registry schema 3 retains effective credential overrides, a staged candidate
-and a bounded per-node commit receipt (invitation digest) in the existing
-0600 state file. Schema 1 and 2 continue to load. Fixed root configuration
+Registry schema 4 retains effective credential overrides, a staged candidate,
+a bounded per-node commit receipt (invitation digest), and retired identity digests
+in the existing 0600 state file. Schemas 1–3 continue to load. Fixed root configuration
 remains immutable but the effective trust for rotated nodes comes solely from
 the registry; preserve and protect that file and its backups. Old root-pairing
 exports and prior backups may contain obsolete credentials; keep private.
@@ -633,3 +636,66 @@ the old private key; this is planned rotation, not compromise recovery or
 expired-certificate recovery. No periodic task or automatic rotation is added.
 This workflow is statically reviewed only; deployment and live verification
 remain operator-supervised.
+
+
+## Node trust revocation and local API retirement
+
+WebApp trust and the node's own listener are separate security boundaries.
+Revoking a dynamic node removes its routing/trust and deletes pending
+invitations, address challenges and rotation state for that node. In-flight
+network requests and previously submitted jobs cannot be recalled; stop concurrent
+management activity first. A registry replacement prevents older inventory
+collectors from initiating new dials or returning stale snapshots. If another
+registry operation is in progress, retry revocation after the busy response.
+
+Update the WebApp with `bash deploy/update-node-enrollment.sh CTID`.
+In Nodes → Manage enrollment, copy the local retirement command before
+clicking **Revoke node**. Revocation does not need the target node online.
+On the selected Proxmox host, from the updated repository, run:
+```bash
+bash deploy/retire-paired-node.sh EXPECTED_NODE
+```
+The root-only helper verifies the local node name and paired API service,
+takes the rotation lock and requests RETIRE confirmation. It stops and disables
+only pveshare-api.service, then moves the root-only active identity and any local
+rotation transaction into a private archive under /etc/pveshare-api. This
+prevents ordinary API restarts with retired credential files. It does not
+uninstall the broker, cancel queue work, change the Proxmox cluster, alter
+NAS credentials, unmount shares or affect guest startup. Keep the archive
+private and do not restore retired credentials. If interrupted, rerun the helper
+after inspecting the stopped service and any printed private archives.
+
+For emergency isolation of a root-configured node (including the anchor), the
+same local helper stops the listener; online WebApp revocation is deliberately
+not available for those nodes. Taking the anchor offline may make all cluster
+inventory unavailable. Recover the root trust through a coordinated offline
+procedure; do not use the dynamic re-enrollment steps for it.
+
+For a revoked dynamic node that is still a verified online cluster member,
+return it to service with a new key, certificate and bearer:
+```bash
+bash deploy/paired-node-transport.sh prepare-node
+systemctl enable --now pveshare-api.service
+```
+The existing paired systemd override remains installed; do NOT rerun
+activate-node. Generate a fresh invitation from the HTTPS WebApp and run its
+enroll-paired-node.sh command using the new private pairing export. Do not
+reuse a retired export. Verify the new node becomes Enrolled after refreshing
+inventory. If no longer a Proxmox cluster member, it cannot be invited.
+
+Registry schema 4 records SHA-256 digests of retired certificate public keys
+(SPKI DER) and bearer tokens, without saving new raw retired secrets. Matching
+either digest prevents enrollment or rotation, even under a different node name.
+Successful rotations also retire the previous effective identity. Schema 3
+migration can recover the original root or dynamic identity when an override
+exists, but cannot reconstruct identities removed before this feature.
+Some obsolete credentials remain in immutable initial configuration, registry
+base rows and historical backups; they are not effective trust. Protect those
+files and securely manage backup retention. A bounded 1024-entry history reserves
+24 slots for emergency dynamic revocations; new enrollment and rotation are
+refused near the limit rather than silently evicting old digests. The home-lab
+history is expected to remain very small. Do not clear history or downgrade the
+registry to bypass the rejection; use supervised maintenance if needed.
+The root-paired anchor is not remotely revocable; its offline replacement and
+compromise recovery are separate from this feature. No live validation has been
+performed.

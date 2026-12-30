@@ -790,7 +790,7 @@ function nodeEnrollmentActions(n,data){
   const wrap=document.createElement('div');wrap.className='share-actions';
   const state=n.enrollment?.state??'unknown';
   if(n.enrollment?.rotation_pending)wrap.append(pill('Rotation staged','warn'));
-  wrap.append(pill(state==='paired'?'Paired':state==='enrolled'?'Enrolled':state==='pending'?'Invitation pending':'Not enrolled',['paired','enrolled'].includes(state)?'good':'warn'));
+  wrap.append(pill(state==='paired'?'Paired':state==='enrolled'?'Enrolled':state==='pending'?'Invitation pending':state==='revoked'?'Revoked':'Not enrolled',['paired','enrolled'].includes(state)?'good':'warn'));
   const b=document.createElement('button');b.type='button';b.className='secondary';
   b.textContent=['paired','enrolled'].includes(state)?'Manage enrollment':'Enroll';
   b.disabled=state==='unknown'||(!['paired','enrolled','pending'].includes(state)&&!(data.roster_verified&&data.mode==='clustered'&&n.member_online===true));
@@ -801,7 +801,7 @@ function openNodeEnrollment(n,data){
   nodeEnrollmentTarget={node:n.node};
   set('node-enrollment-target',n.node);
   const state=n.enrollment?.state;
-  set('node-enrollment-status',state==='paired'?'Manually paired. Rotation requires administrator approval and the existing node key.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':'Not enrolled.');
+  set('node-enrollment-status',state==='paired'?'Manually paired. Rotation requires administrator approval and the existing node key.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':state==='revoked'?'WebApp trust revoked. Re-enrollment requires a fresh certificate key and token.':'Not enrolled.');
   const known=['paired','enrolled'].includes(state)&&n.enrollment?.endpoint;
   if(n.enrollment?.rotation_pending)set('node-enrollment-status','Rotation staged. Resume the node rotation helper; do not manually revert identity.');
   el('node-enrollment-rotate').hidden=!known||n.enrollment?.rotation_pending===true;
@@ -815,7 +815,10 @@ function openNodeEnrollment(n,data){
   el('node-enrollment-invite').hidden=['paired','enrolled'].includes(state);
   el('node-enrollment-invite').disabled=location.protocol!=='https:'||!data.roster_verified||data.mode!=='clustered'||n.member_online!==true;
   el('node-enrollment-cancel').hidden=state!=='pending';
-  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true||n.enrollment?.rotation_pending===true;
+  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true;
+  el('node-retirement-row').hidden=!known;
+  el('node-retirement-command').value=known?'bash deploy/retire-paired-node.sh '+shellQuote(n.node):'';
+  set('node-retirement-note',n.enrollment?.managed?'Run the local retirement command after revoking WebApp trust.':'Root-paired node: local API shutdown only; changing fixed WebApp trust requires coordinated offline recovery.');
   el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
   el('node-enrollment-secret').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';
   set('node-enrollment-note',location.protocol!=='https:'?'Open the HTTPS WebApp URL to manage invitations.':'');
@@ -825,7 +828,7 @@ async function nodeEnrollmentChange(action){
   if(!nodeEnrollmentTarget||nodeEnrollmentBusy)return;
   const target=nodeEnrollmentTarget;
   if(action==='rotate'&&!window.confirm('Rotate certificate and token for '+target.node+'? Pause management activity; run the helper on that node.'))return;
-  if(action==='revoke'&&!window.confirm('Revoke WebApp trust for '+target.node+'? Existing guest mounts remain unchanged. Previously submitted operations are not cancelled.'))return;
+  if(action==='revoke'&&!window.confirm('Revoke WebApp trust for '+target.node+' (including any staged replacement)? This does not stop the node API. Run the local retirement helper to disable it. Existing mounts and queued operations remain unchanged.'))return;
   const message={action,node:target.node};
   if(action==='invite'){
     message.host=el('node-enrollment-ip').value.trim();
@@ -862,8 +865,9 @@ async function nodeEnrollmentChange(action){
 for(const action of ['invite','cancel','revoke','rotate','cancel-rotation'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
 el('node-enrollment-close').addEventListener('click',()=>el('node-enrollment-dialog').close());
 el('node-enrollment-dialog').addEventListener('close',()=>{
-  nodeEnrollmentTarget=null;el('node-address-command').value='';el('node-address-row').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+  nodeEnrollmentTarget=null;el('node-retirement-command').value='';el('node-retirement-row').hidden=true;el('node-address-command').value='';el('node-address-row').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
 });
+el('node-retirement-copy').addEventListener('click',async()=>{const field=el('node-retirement-command');try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied local retirement command.');}catch{field.select();}});
 el('node-address-copy').addEventListener('click',async()=>{const field=el('node-address-command');try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied. Replace NEW_LOCAL_IP with the node address.');}catch{field.select();}});
 for(const id of ['token','command'])el('node-enrollment-copy-'+id).addEventListener('click',async()=>{
   const field=el('node-enrollment-'+id);
