@@ -357,7 +357,7 @@ before reopening ingress. No automatic rollback.
 
 Optional online invitations and signed endpoint refresh are described below.
 Pending: automatic network-event triggering, node UUID lifecycle management,
-certificate/token rotation, and coordinated cluster migration support.
+coordinated cluster migration support. Supervised certificate/token rotation is described below.
 Manual configuration changes to node endpoint addresses require operator
 review and WebApp restart. Do not use the standalone-to-cluster migration
 utility with paired transport until compatibility is implemented and validated.
@@ -489,7 +489,7 @@ a dynamic node immediately removes its trust and routing for future requests;
 it does not cancel in-flight operations, remove catalog assignments, stop guests,
 or unmount shares. A revoked node still in the roster may be invited again only
 by an administrator. Revoke trust before decommissioning; fixed anchor revocation,
-credential rotation and standalone-to-cluster conversion remain separate work.
+standalone-to-cluster conversion remains separate work. Supervised credential rotation is described below.
 Existing configured names cannot be re-enrolled through invitations, but may
 refresh their addresses using their existing certificate key as documented below.
 
@@ -570,5 +570,66 @@ backup if one existed), and may lose newer address registrations:
 pause ingress and inspect rather than downgrade silently. The update is
 node-initiated and on demand; no automatic interface-event hook is installed.
 It is suitable for an explicit network change workflow without re-enrollment.
-Credential rotation and standalone-to-cluster migration compatibility are
-separate upcoming work. No live security tests have been performed.
+Standalone-to-cluster migration compatibility is separate upcoming work. No live security tests have been performed.
+
+
+## Supervised paired node certificate and token rotation
+
+Update the WebApp using `bash deploy/update-node-enrollment.sh CTID` (the
+existing network policy and machine origin are preserved). No additional
+listener, service, or network is required. The existing HTTPS machine router
+to port 8081 must also forward POST /api/v1/nodes/rotation/stage and
+/api/v1/nodes/rotation/commit. Do not route browser management through that port.
+
+Pause management operations and all concurrent topology changes. On the HTTPS
+WebApp, Nodes → Manage enrollment → Rotate node identity generates an
+administrator-authorized invitation valid for ten minutes before staging.
+On the selected paired Proxmox node, update the repository and run the
+displayed command:
+```bash
+bash deploy/rotate-paired-node.sh https://your-machine-origin
+```
+Type ROTATE and paste the invitation at the hidden prompt. The helper generates
+a fresh RSA private key, server certificate, and random bearer token locally.
+It signs the exact origin, node name, invitation, and replacement material
+digests with the existing node private key. No private key crosses the network.
+The WebApp verifies the signature and current pinned TLS/bearer identity before
+durably staging the candidate. Only then does the helper stop the node API,
+rename its credential directory and start the node API with the new identity.
+The WebApp verifies the new pin, bearer and membership evidence at the
+already-registered address before committing the replacement. No plaintext
+fallback, guest restart, mount change, or queue cancellation occurs.
+
+Only one staged rotation is allowed globally; address changes, enrollment and
+revocation are blocked while staged. An unredeemed invite may be cancelled or
+replaced. Once staged, it is deliberately not cancellable from the UI: cancellation
+could race the node cutover. It does not expire mid-cutover. If interrupted,
+leave the root-only /etc/pveshare-api/rotation directory intact and run:
+```bash
+bash deploy/rotate-paired-node.sh --resume
+```
+No new invitation is needed after a successful stage. If staging was rejected
+before the WebApp saved it (e.g. invitation expired), obtain a fresh invitation
+only after confirming no staged state exists. A root administrator must inspect
+and securely remove the abandoned local transaction before starting over.
+Never delete a staged transaction or restore the old node identity after a
+successful commit. If the transaction files were lost, or the old identity or
+new certificate is no longer usable, coordinated offline recovery of both
+sides is required; do not lower TLS protections or rerun initial pairing.
+A successfully confirmed commit removes the local transaction secrets; an
+interruption during cleanup may leave a root-only .rotation-complete.* directory
+that can be removed after verification. Existing queued operations are not
+cancelled; refresh the dashboard before resuming management.
+
+Registry schema 3 retains effective credential overrides, a staged candidate
+and a bounded per-node commit receipt (invitation digest) in the existing
+0600 state file. Schema 1 and 2 continue to load. Fixed root configuration
+remains immutable but the effective trust for rotated nodes comes solely from
+the registry; preserve and protect that file and its backups. Old root-pairing
+exports and prior backups may contain obsolete credentials; keep private.
+A WebApp downgrade without coordinated recovery can restore stale trust;
+never downgrade blindly. Rotation requires a reachable old certificate and
+the old private key; this is planned rotation, not compromise recovery or
+expired-certificate recovery. No periodic task or automatic rotation is added.
+This workflow is statically reviewed only; deployment and live verification
+remain operator-supervised.

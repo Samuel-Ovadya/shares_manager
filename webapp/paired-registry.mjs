@@ -1,7 +1,7 @@
 // Optional enrollment registry layered over immutable, root-paired anchor trust.
 // Only an authenticated browser operator can invite; only bearer invites can redeem.
-import {readFileSync,writeFileSync,renameSync,unlinkSync,openSync,closeSync,fstatSync,constants,lstatSync} from 'node:fs';
-import {resolve} from 'node:path';
+import {readFileSync,writeFileSync,renameSync,unlinkSync,openSync,closeSync,fstatSync,fsyncSync,constants,lstatSync} from 'node:fs';
+import {resolve,dirname} from 'node:path';
 import {isIP} from 'node:net';
 import {X509Certificate,randomBytes,createHash,verify} from 'node:crypto';
 import {DemandCollector,loadPairedTrust,requestPairedNode,validateConfig} from './node-client.mjs';
@@ -27,9 +27,9 @@ function protectedRead(path,uid,mask,max){
     return JSON.parse(readFileSync(fd,'utf8'));
   }finally{closeSync(fd);}
 }
-function save(path,rows,addresses){
+function save(path,rows,addresses,identities,pending){
   const tmp=path+'.'+randomBytes(16).toString('hex')+'.tmp';
-  try{writeFileSync(tmp,JSON.stringify({schema_version:2,nodes:rows,addresses})+'\n',{flag:'wx',mode:0o600,flush:true});renameSync(tmp,path);}
+  try{writeFileSync(tmp,JSON.stringify({schema_version:3,nodes:rows,addresses,identities,pending})+'\n',{flag:'wx',mode:0o600,flush:true});renameSync(tmp,path);const dir=openSync(dirname(path),constants.O_RDONLY|constants.O_DIRECTORY);try{fsyncSync(dir);}finally{closeSync(dir);}}
   finally{try{unlinkSync(tmp);}catch(e){if(e.code!=='ENOENT')throw e;}}
 }
 function identity(row){
@@ -60,25 +60,32 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
   const state=lstatSync(stateDir);
   if(!state.isDirectory()||state.uid!==process.getuid()||state.mode&0o077)fail('unsafe-node-enrollment-state');
   const path=resolve(stateDir,'paired-registered-nodes.json');
-  let rows=[],addresses=[];
+  let rows=[],addresses=[],identities=[],pending=null;
   try{
-    const d=protectedRead(path,process.getuid(),0o077,128*1024);
+    const d=protectedRead(path,process.getuid(),0o077,256*1024);
     if(!obj(d)||!Array.isArray(d.nodes)||d.nodes.length>8)fail('invalid-paired-registry');
     if(d.schema_version===1&&exact(d,'nodes,schema_version'))addresses=[];
     else if(d.schema_version===2&&exact(d,'addresses,nodes,schema_version')&&Array.isArray(d.addresses)&&d.addresses.length<=8)addresses=d.addresses;
+    else if(d.schema_version===3&&exact(d,'addresses,identities,nodes,pending,schema_version')&&Array.isArray(d.addresses)&&d.addresses.length<=8&&Array.isArray(d.identities)&&d.identities.length<=8){addresses=d.addresses;identities=d.identities;pending=d.pending;}
     else fail('invalid-paired-registry');
     rows=d.nodes;
   }catch(e){if(e.code!=='ENOENT')throw e;}
-  function build(candidate,overrides=addresses){
-    const trust=new Map(fixedTrust),pins=new Set([...trust.values()].map(x=>x.fingerprint)),tokens=new Set([...trust.values()].map(x=>x.token));
+  function build(candidate,overrides=addresses,replacements=identities){
+    const trust=new Map(fixedTrust);
     const endpoints=[...fixed.nodes];
     for(const row of candidate){
       if(!exact(row,'certificate,host,node,port,token')||typeof row.node!=='string'||!NODE.test(row.node)||row.port!==9080||!privateIP(ipv4(row.host))||trust.has(row.node))fail('invalid-paired-registry');
       const id=identity(row);
-      if(pins.has(id.fingerprint)||tokens.has(id.token))fail('duplicate-node-trust');
-      trust.set(row.node,id);pins.add(id.fingerprint);tokens.add(id.token);
+      trust.set(row.node,id);
       endpoints.push({node:row.node,host:row.host,port:row.port});
     }
+    const replaced=new Set();
+    for(const row of replacements){
+      if(!exact(row,'certificate,node,receipt,token')||!trust.has(row.node)||replaced.has(row.node)||typeof row.receipt!=='string'||!HEX.test(row.receipt))fail('invalid-rotation-state');
+      replaced.add(row.node);trust.set(row.node,identity(row));
+    }
+    const ids=[...trust.values()];
+    if(new Set(ids.map(x=>x.fingerprint)).size!==ids.length||new Set(ids.map(x=>x.token)).size!==ids.length)fail('duplicate-node-trust');
     const changed=new Map();
     for(const a of overrides){
       if(!exact(a,'host,node')||typeof a.node!=='string'||!trust.has(a.node)||changed.has(a.node)||!allowed(a.host))fail('invalid-address-override');
@@ -92,14 +99,27 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
   }
   let current=build(rows),busy=false,writeEvidence=new Map();
   const tickets=new Map(), challenges=new Map(), ttl=10*60*1000;
+  let rotationInvite=null;
+  function checkPending(p,c){
+    if(p===null)return;
+    if(!exact(p,'certificate,node,receipt,token')||!c.trust.has(p.node)||typeof p.receipt!=='string'||!HEX.test(p.receipt))fail('invalid-rotation-state');
+    const id=identity(p);
+    if([...c.trust.values()].some(x=>x.fingerprint===id.fingerprint||x.token===id.token))fail('duplicate-node-trust');
+    if(new X509Certificate(c.trust.get(p.node).ca).publicKey.equals(new X509Certificate(id.ca).publicKey))fail('rotation-requires-new-key');
+  }
+  checkPending(pending,current);
   const challengeTtl=60000;
   function sweepChallenges(){const now=Date.now();for(const [n,c] of challenges)if(c.until<=now)challenges.delete(n);}
   function sweep(){const now=Date.now();for(const [key,t] of tickets)if(t.until<=now)tickets.delete(key);}
   function revokeTickets(node){for(const [key,t] of tickets)if(t.node===node)tickets.delete(key);}
-  function replace(next,overrides=addresses){const candidate=build(next,overrides);save(path,next,overrides);rows=next;addresses=overrides;current=candidate;writeEvidence=new Map();}
+  function replace(next,overrides=addresses,replacements=identities,staged=pending){
+    const candidate=build(next,overrides,replacements);checkPending(staged,candidate);
+    save(path,next,overrides,replacements,staged);rows=next;addresses=overrides;identities=replacements;pending=staged;current=candidate;writeEvidence=new Map();
+  }
+  const rotationKey=header=>{if(typeof header!=='string'||!/^Bearer [0-9a-f]{64}$/.test(header))fail('invalid-rotation-invitation',401);return digest(header.slice(7));};
   async function anchorEvidence(node){
     let a;
-    try{a=await requestPairedNode(current.config.nodes.find(n=>n.node===fixed.anchor),'base',fixedTrust.get(fixed.anchor),{timeoutMs:12000});}
+    try{a=await requestPairedNode(current.config.nodes.find(n=>n.node===fixed.anchor),'base',current.trust.get(fixed.anchor),{timeoutMs:12000});}
     catch{fail('anchor-unavailable',503);}
     if(a.mode!=='clustered'||!a.membership.quorate||!Object.hasOwn(a.membership.nodes,node)||a.membership.nodes[node]!==true)fail('node-not-in-current-quorate-roster',409);
     return a;
@@ -126,20 +146,35 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
     status(node){
       sweep();
       return {state:fixedTrust.has(node)?'paired':current.trust.has(node)?'enrolled':[...tickets.values()].some(t=>t.node===node)?'pending':'not-enrolled',
-        managed:rows.some(r=>r.node===node),host:current.config.nodes.find(n=>n.node===node)?.host??null,
+        rotation_pending:pending?.node===node,rotation_invited:rotationInvite?.node===node&&rotationInvite.until>Date.now(),managed:rows.some(r=>r.node===node),host:current.config.nodes.find(n=>n.node===node)?.host??null,
         ...(current.trust.has(node)?{endpoint:setup.endpoint}:{})};
     },
     async admin(m){
-      if(!obj(m)||typeof m.node!=='string'||!NODE.test(m.node)||!['invite','cancel','revoke'].includes(m.action)||
+      if(!obj(m)||typeof m.node!=='string'||!NODE.test(m.node)||!['invite','cancel','revoke','rotate','cancel-rotation'].includes(m.action)||
         !exact(m,m.action==='invite'?'action,host,node':'action,node'))fail('invalid-node-enrollment-action');
       if(busy)fail('enrollment-busy',429);
       busy=true;
       try{
         sweep();
+        if(m.action==='rotate'){
+          if(!current.trust.has(m.node)||pending)fail('rotation-unavailable',409);
+          const token=randomBytes(32).toString('hex'),until=Date.now()+ttl;
+          rotationInvite={node:m.node,receipt:digest(token),until};
+          return {ok:true,token,endpoint:setup.endpoint,expires_at:new Date(until).toISOString()};
+        }
+        if(m.action==='cancel-rotation'){
+          // Staged transactions are intentionally not cancelled remotely:
+          // a concurrent node cutover could otherwise strand the node.
+          if(pending?.node===m.node)fail('staged-rotation-must-resume',409);
+          if(rotationInvite?.node===m.node)rotationInvite=null;
+          return {ok:true};
+        }
+        if(pending)fail('rotation-pending',409);
         if(m.action==='cancel'){revokeTickets(m.node);return {ok:true};}
         if(m.action==='revoke'){
+          if(pending?.node===m.node)fail('rotation-pending',409);
           if(!rows.some(r=>r.node===m.node))fail('not-managed-enrollment',409);
-          replace(rows.filter(r=>r.node!==m.node),addresses.filter(a=>a.node!==m.node));revokeTickets(m.node);challenges.delete(m.node);return {ok:true};
+          replace(rows.filter(r=>r.node!==m.node),addresses.filter(a=>a.node!==m.node),identities.filter(a=>a.node!==m.node));if(rotationInvite?.node===m.node)rotationInvite=null;revokeTickets(m.node);challenges.delete(m.node);return {ok:true};
         }
         if(current.trust.has(m.node)||current.config.nodes.length>=8||!allowed(m.host)||
            current.config.nodes.some(n=>n.host===m.host))fail('enrollment-target-not-allowed',409);
@@ -174,6 +209,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
       try{valid=verify('sha256',Buffer.from(signed,'utf8'),new X509Certificate(id.ca).publicKey,Buffer.from(m.signature,'hex'));}
       catch{}
       if(!valid)fail('invalid-address-proof',401);
+      if(pending)fail('rotation-pending',409);
       if(busy)fail('enrollment-busy',429);
       busy=true;challenges.delete(m.node); // consume verified proof before any network access
       try{
@@ -199,10 +235,60 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
         replace(rows,next);return {ok:true,node:m.node,host:m.host,changed:true};
       }finally{busy=false;}
     },
+    async stageRotation(header,m){
+      const receipt=rotationKey(header);
+      if(!exact(m,'certificate,node,signature,token')||typeof m.node!=='string'||!NODE.test(m.node)||
+         typeof m.signature!=='string'||!/^(?:[0-9a-f]{2}){64,1024}$/.test(m.signature))fail('invalid-rotation-proof');
+      if(busy)fail('enrollment-busy',429);
+      if(pending){
+        if(pending.node===m.node&&pending.receipt===receipt&&pending.certificate===identity(m).ca&&pending.token===m.token)return {ok:true,node:m.node,staged:true};
+        fail('rotation-pending',409);
+      }
+      if(!rotationInvite||rotationInvite.node!==m.node||rotationInvite.receipt!==receipt||rotationInvite.until<=Date.now())fail('invalid-rotation-invitation',401);
+      const old=current.trust.get(m.node),endpoint=current.config.nodes.find(n=>n.node===m.node);
+      if(!old||!endpoint)fail('invalid-rotation-invitation',401);
+      const id=identity(m);
+      const signed=['pveshare-node-rotation-v1',setup.endpoint,m.node,header.slice(7),digest(m.certificate),digest(m.token),''].join('\n');
+      let valid=false;
+      try{valid=verify('sha256',Buffer.from(signed,'utf8'),new X509Certificate(old.ca).publicKey,Buffer.from(m.signature,'hex'));}catch{}
+      if(!valid)fail('invalid-rotation-proof',401);
+      const staged={node:m.node,certificate:id.ca,token:id.token,receipt};
+      checkPending(staged,current);
+      busy=true;
+      try{
+        try{await requestPairedNode(endpoint,'base',old,{timeoutMs:12000});}catch{fail('old-node-identity-unverified',409);}
+        replace(rows,addresses,identities,staged);rotationInvite=null;challenges.delete(m.node);
+        return {ok:true,node:m.node,staged:true};
+      }finally{busy=false;}
+    },
+    async commitRotation(header,m){
+      const receipt=rotationKey(header);
+      if(!exact(m,'node')||typeof m.node!=='string'||!NODE.test(m.node))fail('invalid-rotation-request');
+      if(busy)fail('enrollment-busy',429);
+      if(identities.some(x=>x.node===m.node&&x.receipt===receipt))return {ok:true,node:m.node,rotated:true};
+      if(!pending||pending.node!==m.node||pending.receipt!==receipt)fail('invalid-rotation-invitation',401);
+      const next=[...identities.filter(x=>x.node!==m.node),pending],id=identity(pending),endpoint=current.config.nodes.find(n=>n.node===m.node);
+      build(rows,addresses,next);
+      busy=true;
+      try{
+        let candidate;
+        try{candidate=await requestPairedNode(endpoint,'base',id,{timeoutMs:12000});}catch{fail('replacement-node-identity-unverified',409);}
+        if(m.node===fixed.anchor){
+          if(!(candidate.mode==='standalone'&&current.config.nodes.length===1)&&
+             !(candidate.mode==='clustered'&&candidate.membership.quorate&&candidate.membership.nodes[m.node]===true))fail('anchor-membership-unverified',409);
+        }else{
+          const anchor=await anchorEvidence(m.node);
+          if(!sameRoster(anchor,candidate)||anchor.catalog_fingerprint!==candidate.catalog_fingerprint||
+             anchor.attachment_catalog.fingerprint!==candidate.attachment_catalog.fingerprint)fail('node-cluster-evidence-mismatch',409);
+        }
+        replace(rows,addresses,next,null);challenges.delete(m.node);return {ok:true,node:m.node,rotated:true};
+      }finally{busy=false;}
+    },
     async redeem(header,m){
       if(typeof header!=='string'||!/^Bearer [0-9a-f]{64}$/.test(header))fail('invalid-invitation',401);
       sweep();const key=digest(header.slice(7)),t=tickets.get(key);
       if(!t)fail('invalid-invitation',401);
+      if(pending)fail('rotation-pending',409);
       if(busy)fail('enrollment-busy',429);
       if(!exact(m,'certificate,host,node,port,token')||m.node!==t.node||m.host!==t.host||m.port!==9080)fail('invitation-target-mismatch',403);
       busy=true;tickets.delete(key); // consumed once, also on failure; issue a fresh invite to retry

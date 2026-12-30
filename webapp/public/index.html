@@ -72,10 +72,10 @@
 <h2 id="node-enrollment-title">Node enrollment</h2>
 <p id="node-enrollment-target"></p><p id="node-enrollment-status"></p>
 <div id="node-enrollment-ip-row" hidden><label>Node management IPv4<input id="node-enrollment-ip" maxlength="15" placeholder="192.168.x.x" autocomplete="off"></label></div>
-<div class="actions"><button type="button" id="node-enrollment-invite">Generate invitation</button><button type="button" id="node-enrollment-cancel" class="secondary" hidden>Cancel invitation</button><button type="button" id="node-enrollment-revoke" class="secondary" hidden>Revoke node</button></div>
+<div class="actions"><button type="button" id="node-enrollment-invite">Generate invitation</button><button type="button" id="node-enrollment-cancel" class="secondary" hidden>Cancel invitation</button><button type="button" id="node-enrollment-rotate" class="secondary" hidden>Rotate node identity</button><button type="button" id="node-enrollment-cancel-rotation" class="secondary" hidden>Cancel rotation invitation</button><button type="button" id="node-enrollment-revoke" class="secondary" hidden>Revoke node</button></div>
 <div id="node-enrollment-secret" hidden>
 <label>One-time invitation (shown once)<input id="node-enrollment-token" type="text" readonly autocomplete="off" spellcheck="false"></label><button id="node-enrollment-copy-token" type="button">Copy invitation</button>
-<label>Run on the new Proxmox node<textarea id="node-enrollment-command" readonly rows="3"></textarea></label><button id="node-enrollment-copy-command" type="button">Copy command</button>
+<label>Run on the selected Proxmox node<textarea id="node-enrollment-command" readonly rows="3"></textarea></label><button id="node-enrollment-copy-command" type="button">Copy command</button>
 </div>
 <div id="node-address-row" hidden><p id="node-current-address"></p><label>Update address from the Proxmox node<textarea id="node-address-command" readonly rows="3"></textarea></label><button type="button" id="node-address-copy" class="secondary">Copy address-update command</button></div>
 <p class="operation-note" id="node-enrollment-note" role="status"></p>

@@ -789,6 +789,7 @@ el('create-share').addEventListener('submit',async e=>{
 function nodeEnrollmentActions(n,data){
   const wrap=document.createElement('div');wrap.className='share-actions';
   const state=n.enrollment?.state??'unknown';
+  if(n.enrollment?.rotation_pending)wrap.append(pill('Rotation staged','warn'));
   wrap.append(pill(state==='paired'?'Paired':state==='enrolled'?'Enrolled':state==='pending'?'Invitation pending':'Not enrolled',['paired','enrolled'].includes(state)?'good':'warn'));
   const b=document.createElement('button');b.type='button';b.className='secondary';
   b.textContent=['paired','enrolled'].includes(state)?'Manage enrollment':'Enroll';
@@ -800,9 +801,13 @@ function openNodeEnrollment(n,data){
   nodeEnrollmentTarget={node:n.node};
   set('node-enrollment-target',n.node);
   const state=n.enrollment?.state;
-  set('node-enrollment-status',state==='paired'?'Manually paired. This existing identity is protected from online replacement.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':'Not enrolled.');
+  set('node-enrollment-status',state==='paired'?'Manually paired. Rotation requires administrator approval and the existing node key.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':'Not enrolled.');
   const known=['paired','enrolled'].includes(state)&&n.enrollment?.endpoint;
-  el('node-address-row').hidden=!known;
+  if(n.enrollment?.rotation_pending)set('node-enrollment-status','Rotation staged. Resume the node rotation helper; do not manually revert identity.');
+  el('node-enrollment-rotate').hidden=!known||n.enrollment?.rotation_pending===true;
+  el('node-enrollment-cancel-rotation').hidden=n.enrollment?.rotation_invited!==true;
+  el('node-enrollment-rotate').disabled=el('node-enrollment-cancel-rotation').disabled=location.protocol!=='https:';
+  el('node-address-row').hidden=!known||n.enrollment?.rotation_pending===true;
   set('node-current-address',known?'Current API address: '+n.enrollment.host:'');
   el('node-address-command').value=known?'bash deploy/announce-paired-node-address.sh '+shellQuote(n.enrollment.endpoint)+' NEW_LOCAL_IP':'';
   el('node-enrollment-ip-row').hidden=['paired','enrolled'].includes(state);
@@ -810,7 +815,7 @@ function openNodeEnrollment(n,data){
   el('node-enrollment-invite').hidden=['paired','enrolled'].includes(state);
   el('node-enrollment-invite').disabled=location.protocol!=='https:'||!data.roster_verified||data.mode!=='clustered'||n.member_online!==true;
   el('node-enrollment-cancel').hidden=state!=='pending';
-  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true;
+  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true||n.enrollment?.rotation_pending===true;
   el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
   el('node-enrollment-secret').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';
   set('node-enrollment-note',location.protocol!=='https:'?'Open the HTTPS WebApp URL to manage invitations.':'');
@@ -819,6 +824,7 @@ function openNodeEnrollment(n,data){
 async function nodeEnrollmentChange(action){
   if(!nodeEnrollmentTarget||nodeEnrollmentBusy)return;
   const target=nodeEnrollmentTarget;
+  if(action==='rotate'&&!window.confirm('Rotate certificate and token for '+target.node+'? Pause management activity; run the helper on that node.'))return;
   if(action==='revoke'&&!window.confirm('Revoke WebApp trust for '+target.node+'? Existing guest mounts remain unchanged. Previously submitted operations are not cancelled.'))return;
   const message={action,node:target.node};
   if(action==='invite'){
@@ -826,18 +832,18 @@ async function nodeEnrollmentChange(action){
     if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(message.host)){set('node-enrollment-note','Enter the node management IPv4 address.');return;}
   }
   nodeEnrollmentBusy=true;
-  for(const id of ['node-enrollment-invite','node-enrollment-cancel','node-enrollment-revoke'])el(id).disabled=true;
+  for(const id of ['node-enrollment-invite','node-enrollment-cancel','node-enrollment-revoke','node-enrollment-rotate','node-enrollment-cancel-rotation'])el(id).disabled=true;
   try{
     const response=await managementFetch('/api/v1/nodes/enrollment/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
     const d=await response.json();if(!response.ok||d.ok!==true)throw Error(d.error??'Enrollment unavailable');
     if(nodeEnrollmentTarget!==target)return;
-    if(action==='invite'){
+    if(action==='invite'||action==='rotate'){
       el('node-enrollment-token').value=d.token;
-      el('node-enrollment-command').value='bash deploy/enroll-paired-node.sh '+shellQuote(d.endpoint);
+      el('node-enrollment-command').value=(action==='rotate'?'bash deploy/rotate-paired-node.sh ':'bash deploy/enroll-paired-node.sh ')+shellQuote(d.endpoint);
       el('node-enrollment-secret').hidden=false;
-      el('node-enrollment-cancel').hidden=false;
+      el(action==='rotate'?'node-enrollment-cancel-rotation':'node-enrollment-cancel').hidden=false;
       set('node-enrollment-status','Invitation pending until '+time(d.expires_at)+'.');
-      set('node-enrollment-note','Prepare and activate paired HTTPS on the new node first, then run the command from its repository. Paste the invitation only at the hidden prompt.');
+      set('node-enrollment-note',action==='rotate'?'Run on the already paired node. Paste the invitation at the hidden prompt. If interrupted, resume using the helper with --resume.':'Prepare and activate paired HTTPS on the new node first, then run the command from its repository. Paste the invitation only at the hidden prompt.');
     }else{
       el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
       el('node-enrollment-dialog').close();
@@ -849,11 +855,11 @@ async function nodeEnrollmentChange(action){
     if(nodeEnrollmentTarget===target){
       const n=last?.nodes?.find(x=>x.node===target.node),state=n?.enrollment?.state;
       el('node-enrollment-invite').disabled=location.protocol!=='https:'||!last?.roster_verified||last.mode!=='clustered'||n?.member_online!==true||['paired','enrolled'].includes(state);
-      el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
+      el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=el('node-enrollment-rotate').disabled=el('node-enrollment-cancel-rotation').disabled=location.protocol!=='https:';
     }
   }
 }
-for(const action of ['invite','cancel','revoke'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
+for(const action of ['invite','cancel','revoke','rotate','cancel-rotation'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
 el('node-enrollment-close').addEventListener('click',()=>el('node-enrollment-dialog').close());
 el('node-enrollment-dialog').addEventListener('close',()=>{
   nodeEnrollmentTarget=null;el('node-address-command').value='';el('node-address-row').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;

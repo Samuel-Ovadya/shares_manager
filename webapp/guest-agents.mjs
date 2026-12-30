@@ -144,12 +144,17 @@ export function createAgentServer(agents,enrollment=null){
     const send=(status,data)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
     const nodeEnroll=req.url==='/api/v1/nodes/enrollment/redeem';
     const addressChallenge=req.url==='/api/v1/nodes/address/challenge', addressAnnounce=req.url==='/api/v1/nodes/address/announce';
-    if(!((nodeEnroll||addressChallenge||addressAnnounce)?enrollment:agents&&['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url))){send(404,{error:'not-found'});return;}
+    const rotationStage=req.url==='/api/v1/nodes/rotation/stage', rotationCommit=req.url==='/api/v1/nodes/rotation/commit';
+    if(!((nodeEnroll||addressChallenge||addressAnnounce||rotationStage||rotationCommit)?enrollment:agents&&['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url))){send(404,{error:'not-found'});return;}
     if(req.headers.origin||req.headers.cookie){send(403,{error:'agent-request-required'});return;}
     if(active>=4){send(429,{error:'busy'});return;}
     active++;
     try{
-      if(addressChallenge||addressAnnounce){
+      if(rotationStage||rotationCommit){
+        if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
+        const body=await boundedBody(req,rotationStage?16384:4096);
+        send(200,rotationStage?await enrollment.stageRotation(req.headers.authorization,body):await enrollment.commitRotation(req.headers.authorization,body));
+      }else if(addressChallenge||addressAnnounce){
         if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
         const body=await boundedBody(req,4096);
         send(200,addressChallenge?enrollment.addressChallenge(body):await enrollment.announceAddress(body));
