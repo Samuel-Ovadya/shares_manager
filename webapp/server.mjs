@@ -38,12 +38,13 @@ function attachmentRows(e){
       findings:findings([...(r?.findings??[]),...(view?.findings??[])])};
   });
 }
-function projection(d) {
+function projection(d,enrollment=null) {
   return {kind:d.kind,generated_at:str(d.generated_at),mode:str(d.mode),roster_verified:bool(d.roster_verified),
     expected_node_count:num(d.expected_node_count),current_node_count:num(d.current_node_count),
     nodes:d.nodes.map(n=>{
       const e=n.evidence;
       return {node:str(n.node,63),member_online:bool(n.member_online),current:n.current===true,
+        ...(enrollment?{enrollment:enrollment.status(n.node)}:{}),
         age_seconds:num(n.age_seconds),error:str(n.error,64),received_at:str(n.received_at),
         roster_matches:bool(n.roster_matches),catalog_matches:bool(n.catalog_matches),
         observed_at:str(e?.observed_at),warning_count:num(e?.warning_count),
@@ -189,7 +190,7 @@ export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/p
   };
 }
 
-export function createApp({collector=null,writer=null,registry=null,agents=null,adminAuth=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
+export function createApp({collector=null,writer=null,registry=null,agents=null,adminAuth=null,enrollment=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
   const staticFiles=new Map([...assets].map(([url,[name,type]])=>[url,{bytes:readFileSync(resolve(publicDir,name)),type}]));
   let active=0,writing=false;
   const configured=()=>collector!==null&&(collector.isConfigured?.()??true);
@@ -239,6 +240,16 @@ export function createApp({collector=null,writer=null,registry=null,agents=null,
       }catch(e){send([400,403,409,429].includes(e.status)?e.status:503,{error:e.status?e.code:'registration-unavailable'});}
       return;
     }
+    if(req.url==='/api/v1/nodes/enrollment/admin'){
+      if(!enrollment||!adminAuth||!writer){send(404,{error:'node-enrollment-disabled'});return;}
+      if(req.method!=='POST'||!writer.allowsOrigin(req.headers.origin)||!req.headers.origin?.startsWith('https://')||
+         req.headers['x-pveshare-ui']!=='1'||(req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')){
+        send(403,{error:'https-admin-origin-required'});return;
+      }
+      try{send(200,await enrollment.admin(await boundedBody(req,4096)));}
+      catch(e){send([400,401,403,409,429,503].includes(e.status)?e.status:503,{error:e.status?e.message:'node-enrollment-unavailable'});}
+      return;
+    }
     if(req.url==='/api/v1/agent/admin'){
       if(!agents||!writer){send(404,{error:'guest-agent-disabled'});return;}
       if(req.method!=='POST'||!writer.allowsOrigin(req.headers.origin)||req.headers['x-pveshare-ui']!=='1'||
@@ -279,7 +290,7 @@ export function createApp({collector=null,writer=null,registry=null,agents=null,
     }
     const url=req.url;
     if(staticFiles.has(url)){const f=staticFiles.get(url);send(200,f.bytes,f.type);return;}
-    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(agents?{guest_agent_enabled:true}:{}),...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{ }),...(writer.clusterEffects?{cluster_effects_enabled:true}:{})}:{})});return;}
+    if(url==='/api/v1/health'){send(200,{ok:true,configured:configured(),read_only:writer===null,...(agents?{guest_agent_enabled:true}:{}),...(enrollment?{node_enrollment_enabled:true}:{}),...(writer?{write_enabled:true,...(writer.clusterCatalog?{cluster_catalog_enabled:true}:{ }),...(writer.clusterEffects?{cluster_effects_enabled:true}:{})}:{})});return;}
     if(url!=='/api/v1/dashboard'&&url!=='/api/v1/dashboard?extended=true'){
       send(404,{error:'not-found'});return;
     }
@@ -292,7 +303,7 @@ export function createApp({collector=null,writer=null,registry=null,agents=null,
     active++;
     try{
       const result=await collector.collect(url.endsWith('?extended=true')?'extended':'base');
-      send(200,projection(result));
+      send(200,projection(result,enrollment));
     }catch(e){send(e.code==='busy'?429:503,{error:e.code==='busy'?'busy':'observation-unavailable'});}
     finally{active--;}
   });
@@ -306,16 +317,25 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     const host=process.env.PVESHARE_WEB_BIND||'127.0.0.1';
     const port=Number(process.env.PVESHARE_WEB_PORT||8080);
     if(!isIP(host)||!Number.isInteger(port)||port<1024||port>65535)throw Error('invalid-listen-config');
-    const registry=loadRegistry();
-    const collector=registry??loadCollector();
-    const writer=loadWriter(undefined,registry?.getConfig);
-    const agents=loadGuestAgents(writer);
     const adminAuth=loadAdminAuth();
-    const server=createApp({collector,registry,writer,agents,adminAuth});
-    if(agents){
-      const agentServer=createAgentServer(agents);
-      agentServer.on('error',()=>{console.error('Guest agent listener failed');server.close();process.exitCode=1;});
-      agentServer.listen(8081,host,()=>console.log('Guest agent API ready on separate listener'));
+    // Enrollment is opt-in; a missing module or removed config with persisted
+    // dynamic trust fails closed rather than reverting to the legacy registry.
+    const exists=path=>{try{lstatSync(path);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}};
+    let enrollment=null;
+    if(exists('/etc/pveshare-web/node-enrollment.json')){
+      if(!adminAuth)throw Error('node-enrollment-requires-admin-auth');
+      const {loadPairedRegistry}=await import('./paired-registry.mjs');
+      enrollment=loadPairedRegistry();
+    }else if(exists('/var/lib/pveshare-web/paired-registered-nodes.json'))throw Error('node-enrollment-config-missing');
+    const registry=enrollment?null:loadRegistry();
+    const collector=enrollment??registry??loadCollector();
+    const writer=loadWriter(undefined,enrollment?.getConfig??registry?.getConfig,enrollment?.getIdentity);
+    const agents=loadGuestAgents(writer);
+    const server=createApp({collector,registry,writer,agents,adminAuth,enrollment});
+    if(agents||enrollment){
+      const agentServer=createAgentServer(agents,enrollment);
+      agentServer.on('error',()=>{console.error('Machine listener failed');server.close();process.exitCode=1;});
+      agentServer.listen(8081,host,()=>console.log('Machine API ready on separate listener'));
     }
     server.on('error',()=>{console.error('WebApp listener failed');process.exitCode=1;});
     server.listen(port,host,()=>console.log('PVE Share Manager ready; node source '+(collector?'configured':'not configured')));

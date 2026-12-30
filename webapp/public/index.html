@@ -4,7 +4,7 @@
 <main id="overview" hidden><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="admin-change-open" class="secondary" hidden>Change password</button><button id="admin-logout" class="secondary" hidden>Sign out</button><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
 <div id="notice" class="notice" role="status" aria-live="polite">Loading configuration…</div>
 <section class="metrics"><article><span>Current nodes</span><strong id="node-count">—</strong><small id="node-detail">Membership unverified</small></article><article><span>Observed shares</span><strong id="share-count">—</strong><small>Per-node registrations</small></article><article><span>Matching mounts</span><strong id="mount-count">—</strong><small>Current evidence only</small></article><article><span>Local attachments</span><strong id="attachment-count">—</strong><small>Current owner-local records</small></article></section>
-<section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
+<section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th><th id="node-enrollment-heading" hidden>Enrollment</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
 <section id="write-panel" hidden><div class="section-heading"><h2>Manage shares</h2><small>Standalone node operations</small></div>
 <form id="create-share"><fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="create-nodes"></div></fieldset><label>SMB share name<input id="create-name" required maxlength="128" placeholder="media"></label><label>NAS server<input id="create-server" required maxlength="253" placeholder="nas.example.internal"></label><label>Mount policy<select id="create-policy"><option value="on-demand">Auto</option><option value="manual">Manual</option><option value="always">Always</option></select></label><button type="submit" disabled>Add share definition</button></form>
 <form id="create-attachment"><div class="guest-picker"><label>Guest<select id="attach-vmid" required><option value="">Select a guest</option></select></label><button type="button" class="secondary" id="refresh-guests">Refresh guests</button></div><fieldset class="node-checklist"><legend>Allowed nodes (current owner required)</legend><div id="attach-nodes"></div></fieldset><label>Share<select id="attach-share" required></select></label><p id="attach-note" class="operation-note"></p><label>Share subdirectory<input id="attach-subdir" placeholder="Optional"></label><label>Guest path<input id="attach-path" placeholder="/mnt/media"></label><button type="submit" id="attach-submit" disabled>Add attachment definition</button></form>
@@ -68,6 +68,17 @@
 <p>Manual preserves existing mounts. Disabled unmounts agent-owned mounts only. Changing read-only mode on a mounted device requires manual review.</p>
 <div class="actions"><button type="button" id="agent-save">Save policy</button><button id="agent-refresh" type="button" class="secondary">Refresh</button><button id="agent-close" type="button" class="secondary">Close</button></div>
 <p id="agent-note" role="status"></p>
+</dialog><dialog id="node-enrollment-dialog" aria-labelledby="node-enrollment-title">
+<h2 id="node-enrollment-title">Node enrollment</h2>
+<p id="node-enrollment-target"></p><p id="node-enrollment-status"></p>
+<div id="node-enrollment-ip-row" hidden><label>Node management IPv4<input id="node-enrollment-ip" maxlength="15" placeholder="192.168.x.x" autocomplete="off"></label></div>
+<div class="actions"><button type="button" id="node-enrollment-invite">Generate invitation</button><button type="button" id="node-enrollment-cancel" class="secondary" hidden>Cancel invitation</button><button type="button" id="node-enrollment-revoke" class="secondary" hidden>Revoke node</button></div>
+<div id="node-enrollment-secret" hidden>
+<label>One-time invitation (shown once)<input id="node-enrollment-token" type="text" readonly autocomplete="off" spellcheck="false"></label><button id="node-enrollment-copy-token" type="button">Copy invitation</button>
+<label>Run on the new Proxmox node<textarea id="node-enrollment-command" readonly rows="3"></textarea></label><button id="node-enrollment-copy-command" type="button">Copy command</button>
+</div>
+<p class="operation-note" id="node-enrollment-note" role="status"></p>
+<button type="button" id="node-enrollment-close" class="secondary">Close</button>
 </dialog><dialog id="admin-login-dialog" aria-labelledby="admin-login-title">
 <form id="admin-login-form" method="post">
 <h2 id="admin-login-title">Share Manager</h2>

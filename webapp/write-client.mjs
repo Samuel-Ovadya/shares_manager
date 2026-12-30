@@ -11,14 +11,15 @@ const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
 const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
-export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
+export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdentity=null){
   let config;
   try{config=JSON.parse(readFileSync(resolve(configDir,'nodes.json'),'utf8'));}
   catch(e){if(e.code==='ENOENT')return null;throw e;}
   if(config.enable_writes!==true)return null;
   if(!['http','paired-https'].includes(config.transport))throw fail('explicit-write-transport-required');
   const paired=config.transport==='paired-https';
-  if(paired&&(getConfig||config.registration?.enabled===true))throw fail('paired-registry-not-supported-yet');
+  if(paired&&(config.registration?.enabled===true||Boolean(getConfig)!==Boolean(getIdentity)))throw fail('invalid-paired-registry');
+  if(!paired&&getIdentity)throw fail('invalid-paired-registry');
   // A browser origin includes its scheme, host and non-default port.
   // Preserve the original single-origin configuration for existing deployments.
   if(Object.hasOwn(config,'write_origins')&&Object.hasOwn(config,'write_origin'))throw fail('ambiguous-write-origins');
@@ -32,13 +33,13 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   const allowedOrigins=new Set(origins);
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
-  const trust=paired?loadPairedTrust(configDir,fixed):null;
+  const trust=paired&&!getIdentity?loadPairedTrust(configDir,fixed):null;
   return {allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
     const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
     if(!endpoint)return Promise.reject(fail('invalid-target-node'));
-    return requestWrite(endpoint,message,paired?trust.get(endpoint.node):null,paired).then(r=>{
+    return requestWrite(endpoint,message,paired?(getIdentity?getIdentity(endpoint.node):trust.get(endpoint.node)):null,paired).then(r=>{
       if(message.command==='credential-status'){
         const c=r.data.credential;
         if(r.status===200&&r.data.ok===true&&['missing','invalid','unverified','provisioned'].includes(c?.readiness)&&

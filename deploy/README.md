@@ -355,9 +355,9 @@ after retaining private evidence, and restart the WebApp. Restore the legacy
 mode only on the original trusted private network. Review all nodes together
 before reopening ingress. No automatic rollback.
 
-Pending: automatic single-use enrollment, authenticated endpoint refresh,
-node UUID lifecycle management, node-to-WebApp credentials and UI, automatic
-certificate/token rotation, and coordinated cluster migration support.
+Optional online invitations are described below. Pending: authenticated endpoint
+refresh, node UUID lifecycle management, persistent reverse machine credentials,
+automatic certificate/token rotation, and coordinated cluster migration support.
 Manual configuration changes to node endpoint addresses require operator
 review and WebApp restart. Do not use the standalone-to-cluster migration
 utility with paired transport until compatibility is implemented and validated.
@@ -417,3 +417,83 @@ container commands have a 15-second timeout and progress messages. The initial
 experimental scrypt verifier format (schema 1) requires a root-assisted password
 reset to upgrade to the low-memory verifier format (schema 2); no automatic
 fallback to the old KDF is attempted.
+
+
+## Node enrollment through the WebUI (experimental paired transport)
+
+Required: the existing administrator password gate and paired HTTPS transport.
+Enable on the WebApp host, using the actual private node management network:
+```bash
+bash deploy/update-node-enrollment.sh CTID MANAGEMENT_CIDR[,CIDR...] [HTTPS_MACHINE_ORIGIN]
+```
+Use one or more private IPv4 CIDRs (/16–/32); narrow the ranges to the node
+management network. If the HTTPS origin is omitted the script reuses the
+existing guest-agent HTTPS endpoint. The same Traefik machine router must
+forward to CT port 8081; if no guest router exists, configure a dedicated
+TLS router to that port. The browser router remains on port 8080 and retains
+its authentication. Do not bypass browser authentication. The machine endpoint
+must allow bearer requests without interactive Traefik authentication; the
+only new machine route is POST /api/v1/nodes/enrollment/redeem. Guest routes
+and credentials remain separate. No additional process or database.
+
+The WebUI Nodes table shows Paired, Enrolled, Invitation pending or Not
+enrolled. Manually paired nodes cannot be replaced or revoked through this
+feature (including the immutable anchor); use a supervised recovery procedure.
+A standalone installation can display its paired identity but cannot invite a
+new member until a verified quorate cluster exists. Do not run the current
+standalone-to-cluster migration utility with paired transport; that compatibility
+work remains outstanding.
+
+For a new host already in the verified cluster, install the node-only runtime
+using the existing `bash deploy/install.sh --clustered-node` command and choose
+**manual** when asked for the legacy enrollment URL. Do not install another
+WebApp CT. Pause management changes on that node and run:
+```bash
+bash deploy/paired-node-transport.sh prepare-node
+bash deploy/paired-node-transport.sh activate-node
+```
+Retain the private pairing export securely. In the HTTPS WebApp, click Enroll
+next to the verified online node, enter its management IPv4 and generate an
+invitation. On that node, from the checked-out repository, run the displayed
+command:
+```bash
+bash deploy/enroll-paired-node.sh https://your-machine-origin
+```
+The command asks for the private pairing export path and the invitation token
+at hidden input. It verifies the export matches the local certificate and
+token hash, sends it only over certificate-validated HTTPS (no redirects or
+proxy environment), and reports the enrollment result. Never paste tokens or
+pair exports into chat, logs or Git.
+
+Invitations are 256-bit bearer secrets, stored only as hashes in memory for ten
+minutes, bound to the node name and exact approved IPv4; consumed before a
+valid redemption attempts network verification. If it fails, issue a new
+invitation after inspecting status; if the client times out, check the UI first.
+Only a password-authenticated HTTPS browser origin can administer invitations.
+Redeeming checks the immutable anchor's fresh quorate roster, the candidate's
+pinned HTTPS certificate and token, and matching cluster evidence/catalogs.
+The WebApp only dials the approved private IPv4 on fixed port 9080; no DNS,
+redirects, caller-selected paths or ports. A single enrollment operation is
+allowed at once. Root-paired trust stays in its existing protected configuration.
+Dynamically enrolled nodes are saved with their cert/token in
+`/var/lib/pveshare-web/paired-registered-nodes.json` (service-owned 0600).
+Keep that state private and preserve it through CT migration/backups.
+
+Dynamic-node writes additionally require fresh, matching cluster observation
+from the dashboard collector (maximum 90 seconds); refresh the dashboard
+after enrollment or a registry change. No background polling is added. Revoking
+a dynamic node immediately removes its trust and routing for future requests;
+it does not cancel in-flight operations, remove catalog assignments, stop guests,
+or unmount shares. A revoked node still in the roster may be invited again only
+by an administrator. Revoke trust before decommissioning; fixed anchor revocation,
+automatic authenticated IP updates, credential rotation and standalone-to-cluster
+conversion remain separate work. Existing configured names cannot be
+re-enrolled at a different IP through this initial invitation workflow.
+
+Recovery: keep management ingress paused, restore the backed-up WebApp code and
+configuration together while stopped. Preserve the dynamic state file and private
+root trust. A rollback to a pre-enrollment revision loses dynamic routing; do not
+silently fall back to HTTP or delete state. Review enrolled nodes before rollback.
+Never run legacy migration or deployment utilities over an enabled paired registry
+without checking their compatibility. This feature has only been statically
+reviewed; multi-node deployment and actual enrollment have not been live-tested.

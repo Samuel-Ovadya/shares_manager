@@ -138,16 +138,20 @@ export async function boundedBody(req,limit=32768){
   if(total!==length)fail('invalid-request-body');
   try{return JSON.parse(Buffer.concat(chunks));}catch{fail('invalid-json');}
 }
-export function createAgentServer(agents){
+export function createAgentServer(agents,enrollment=null){
   let active=0;
   const server=http.createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     const send=(status,data)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
-    if(!['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url)){send(404,{error:'not-found'});return;}
+    const nodeEnroll=req.url==='/api/v1/nodes/enrollment/redeem';
+    if(!(nodeEnroll?enrollment:agents&&['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url))){send(404,{error:'not-found'});return;}
     if(req.headers.origin||req.headers.cookie){send(403,{error:'agent-request-required'});return;}
     if(active>=4){send(429,{error:'busy'});return;}
     active++;
     try{
-      if(req.url==='/api/v1/agent/install.tar.gz'&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0){
+      if(nodeEnroll){
+        if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
+        send(200,await enrollment.redeem(req.headers.authorization,await boundedBody(req,16384)));
+      }else if(req.url==='/api/v1/agent/install.tar.gz'&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0){
         const bundle=agents.download(req.headers.authorization);
         res.writeHead(200,{'Content-Type':'application/gzip','Content-Length':bundle.length,'Content-Disposition':'attachment; filename="pveshare-guest-agent.tar.gz"','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
         res.end(bundle);

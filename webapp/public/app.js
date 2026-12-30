@@ -6,6 +6,7 @@ async function managementFetch(url,options){
   return r;
 }
 const label=x=>x==null?'Unknown':String(x);
+let nodeEnrollmentEnabled=false,nodeEnrollmentTarget=null,nodeEnrollmentBusy=false;
 let guestAgentEnabled=false,agentTarget=null,agentBusy=false;
 let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
@@ -21,7 +22,7 @@ function state(s,current){if(!current)return pill('Unverified','warn');return pi
 function clear(message){
   last=null;if(writeEnabled){el('create-share').querySelector('button').disabled=true;el('attach-submit').disabled=true;}['node-count','share-count','mount-count','attachment-count'].forEach(x=>set(x,'—'));
   set('node-detail','Membership unverified');set('timestamp','No current observations');set('mode','No verified live inventory');
-  rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
+  rows('node-rows',[],nodeEnrollmentEnabled?6:5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
 }
 function memberNodes(data){
   if(!data?.roster_verified||!(data.mode==='standalone'||data.mode==='clustered'&&clusterCatalog))return [];
@@ -79,7 +80,7 @@ function render(data){
   set('mount-count',current.length?(complete?'':'≥ ')+shares.filter(s=>s.mount_state==='matching').length:'—');
   set('attachment-count',current.length?(complete?'':'≥ ')+attachments.length:'—');
   set('timestamp','Snapshot '+time(data.generated_at));
-  rows('node-rows',nodes.map(n=>[n.node,boolean(n.member_online,'Online','Offline'),n.current?pill('Current','good'):pill(n.error??'Unverified','warn'),time(n.observed_at),n.warning_count]),5,'No node evidence.');
+  rows('node-rows',nodes.map(n=>[n.node,boolean(n.member_online,'Online','Offline'),n.current?pill('Current','good'):pill(n.error??'Unverified','warn'),time(n.observed_at),n.warning_count,...(nodeEnrollmentEnabled?[nodeEnrollmentActions(n,data)]:[])]),nodeEnrollmentEnabled?6:5,'No node evidence.');
   for(const filter of ['share-node-filter','attachment-node-filter']){
     if(el(filter))options(el(filter),[['','All nodes'],...nodes.map(n=>[n.node,n.node])]);
   }
@@ -785,6 +786,80 @@ el('create-share').addEventListener('submit',async e=>{
   });
   if(created&&available.length)showCredentialDialog({node:available[0]},created,false,available);
 });
+function nodeEnrollmentActions(n,data){
+  const wrap=document.createElement('div');wrap.className='share-actions';
+  const state=n.enrollment?.state??'unknown';
+  wrap.append(pill(state==='paired'?'Paired':state==='enrolled'?'Enrolled':state==='pending'?'Invitation pending':'Not enrolled',['paired','enrolled'].includes(state)?'good':'warn'));
+  const b=document.createElement('button');b.type='button';b.className='secondary';
+  b.textContent=['paired','enrolled'].includes(state)?'Manage enrollment':'Enroll';
+  b.disabled=state==='unknown'||(!['paired','enrolled','pending'].includes(state)&&!(data.roster_verified&&data.mode==='clustered'&&n.member_online===true));
+  b.addEventListener('click',()=>openNodeEnrollment(n,data));wrap.append(b);return wrap;
+}
+function openNodeEnrollment(n,data){
+  if(nodeEnrollmentBusy)return;
+  nodeEnrollmentTarget={node:n.node};
+  set('node-enrollment-target',n.node);
+  const state=n.enrollment?.state;
+  set('node-enrollment-status',state==='paired'?'Manually paired. This existing identity is protected from online replacement.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':'Not enrolled.');
+  el('node-enrollment-ip-row').hidden=['paired','enrolled'].includes(state);
+  el('node-enrollment-ip').value='';
+  el('node-enrollment-invite').hidden=['paired','enrolled'].includes(state);
+  el('node-enrollment-invite').disabled=location.protocol!=='https:'||!data.roster_verified||data.mode!=='clustered'||n.member_online!==true;
+  el('node-enrollment-cancel').hidden=state!=='pending';
+  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true;
+  el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
+  el('node-enrollment-secret').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';
+  set('node-enrollment-note',location.protocol!=='https:'?'Open the HTTPS WebApp URL to manage invitations.':'');
+  el('node-enrollment-dialog').showModal();
+}
+async function nodeEnrollmentChange(action){
+  if(!nodeEnrollmentTarget||nodeEnrollmentBusy)return;
+  const target=nodeEnrollmentTarget;
+  if(action==='revoke'&&!window.confirm('Revoke WebApp trust for '+target.node+'? Existing guest mounts remain unchanged. Previously submitted operations are not cancelled.'))return;
+  const message={action,node:target.node};
+  if(action==='invite'){
+    message.host=el('node-enrollment-ip').value.trim();
+    if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(message.host)){set('node-enrollment-note','Enter the node management IPv4 address.');return;}
+  }
+  nodeEnrollmentBusy=true;
+  for(const id of ['node-enrollment-invite','node-enrollment-cancel','node-enrollment-revoke'])el(id).disabled=true;
+  try{
+    const response=await managementFetch('/api/v1/nodes/enrollment/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+    const d=await response.json();if(!response.ok||d.ok!==true)throw Error(d.error??'Enrollment unavailable');
+    if(nodeEnrollmentTarget!==target)return;
+    if(action==='invite'){
+      el('node-enrollment-token').value=d.token;
+      el('node-enrollment-command').value='bash deploy/enroll-paired-node.sh '+shellQuote(d.endpoint);
+      el('node-enrollment-secret').hidden=false;
+      el('node-enrollment-cancel').hidden=false;
+      set('node-enrollment-status','Invitation pending until '+time(d.expires_at)+'.');
+      set('node-enrollment-note','Prepare and activate paired HTTPS on the new node first, then run the command from its repository. Paste the invitation only at the hidden prompt.');
+    }else{
+      el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+      el('node-enrollment-dialog').close();
+    }
+    refresh(false);
+  }catch(e){if(nodeEnrollmentTarget===target)set('node-enrollment-note',e.message);}
+  finally{
+    nodeEnrollmentBusy=false;
+    if(nodeEnrollmentTarget===target){
+      const n=last?.nodes?.find(x=>x.node===target.node),state=n?.enrollment?.state;
+      el('node-enrollment-invite').disabled=location.protocol!=='https:'||!last?.roster_verified||last.mode!=='clustered'||n?.member_online!==true||['paired','enrolled'].includes(state);
+      el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
+    }
+  }
+}
+for(const action of ['invite','cancel','revoke'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
+el('node-enrollment-close').addEventListener('click',()=>el('node-enrollment-dialog').close());
+el('node-enrollment-dialog').addEventListener('close',()=>{
+  nodeEnrollmentTarget=null;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+});
+for(const id of ['token','command'])el('node-enrollment-copy-'+id).addEventListener('click',async()=>{
+  const field=el('node-enrollment-'+id);
+  try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied.');}
+  catch{field.select();set('node-enrollment-note','Select and copy manually.');}
+});
+
 async function authPost(action,message){
   const response=await fetch('/api/v1/auth/'+action,{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
   const d=await response.json();
@@ -832,6 +907,7 @@ async function initialize(){
     el('dashboard-sidebar').hidden=false;el('overview').hidden=false;
   }catch{showLogin('Authentication status unavailable. Retry after checking the WebApp service.',true);return;}
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
+    nodeEnrollmentEnabled=h.node_enrollment_enabled===true;el('node-enrollment-heading').hidden=!nodeEnrollmentEnabled;
     guestAgentEnabled=h.guest_agent_enabled===true;writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;
     set('sidebar-mode',writeEnabled?'Share management':'Read-only dashboard');set('footer-mode',writeEnabled?'Live observations · Queued operations':'Live discovery only');
