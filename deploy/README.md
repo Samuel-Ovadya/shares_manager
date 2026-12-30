@@ -361,3 +361,52 @@ certificate/token rotation, and coordinated cluster migration support.
 Manual configuration changes to node endpoint addresses require operator
 review and WebApp restart. Do not use the standalone-to-cluster migration
 utility with paired transport until compatibility is implemented and validated.
+
+
+## Optional WebApp administrator password (no username)
+
+Enable on an existing WebApp CT (standalone or clustered, including paired HTTPS):
+```bash
+bash deploy/update-web-admin-auth.sh CTID
+```
+The setup prompts twice for a password (12–256 UTF-8 bytes, no NUL); do not
+put it in shell arguments or Git. Existing deployments remain unchanged until
+this explicit setup. Re-running the script preserves the current password;
+use `--reset-password` for root-assisted recovery, including when the password
+is forgotten. The WebApp will restart; no node services, guest mounts, guest
+tokens, share credentials or Traefik configuration are changed.
+
+The root-owned marker `/etc/pveshare-web/admin-auth.enabled` requires the
+gate at startup. A service-owned, mode-0600 salt and scrypt verifier at
+`/var/lib/pveshare-web/admin-password.json` persist across restarts and CT
+migration. Missing/malformed verifier with marker present refuses startup.
+There are no persisted browser sessions: password changes, process restarts
+and root resets invalidate all sessions. At most 32 sessions; 30-minute idle
+and 12-hour absolute server-side expiration. Five incorrect password attempts
+cause a 60-second global cooldown; only one scrypt operation runs at a time.
+The global bound trades potential login denial of service for homelab resource
+protection. Dashboard polling counts as activity. The browser cookie is
+HttpOnly, SameSite Strict, and Secure for sessions issued from configured HTTPS
+origins. Login/change/logout require the existing exact allowed browser origins
+and same-origin UI header. Keep Traefik authentication in place; HTTP origins
+are kept compatible for trusted LAN use, but are unencrypted and expose passwords
+and cookies to network interception. Prefer HTTPS from both inside and outside.
+
+Static UI and the existing minimal operational health endpoint remain public.
+Dashboard and browser management APIs require an authenticated session when
+enabled. Legacy opt-in private node registration and the separate guest machine
+listener keep their independent protocols; the node API uses the existing node
+transport authentication. This does not implement automatic node enrollment.
+
+In the WebUI choose **Change password**, supply the current and new passwords
+and confirm; sign in again. **Sign out** removes the current server-side session.
+For manual validation, check login from the normal HTTPS URL, password change,
+logout, and a private browser session. Do not run attack tests without approval.
+
+Recovery: with ingress paused, use the same script with `--reset-password` to
+recover access. If code rollback is necessary, restore backed-up dashboard files
+and the corresponding verifier/marker as a consistent set while the WebApp is
+stopped. Rolling back to a revision without the password gate re-exposes direct
+management access: restrict ingress first; never silently downgrade. Keep
+private backups protected and remove obsolete verifier copies when no longer
+needed. This implementation has not been live-tested.

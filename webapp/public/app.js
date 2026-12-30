@@ -1,5 +1,10 @@
 'use strict';
 const el=id=>document.getElementById(id);
+async function managementFetch(url,options){
+  const r=await fetch(url,options);
+  if(r.status===401){location.reload();throw Error('Sign-in required');}
+  return r;
+}
 const label=x=>x==null?'Unknown':String(x);
 let guestAgentEnabled=false,agentTarget=null,agentBusy=false;
 let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
@@ -94,7 +99,7 @@ async function refresh(extended=false){
   pending=true;clearTimeout(timer);el('refresh').disabled=true;el('extended').disabled=true;
   set('notice',extended?'Checking node connectivity…':'Requesting fresh observations…');
   try{
-    const res=await fetch('/api/v1/dashboard'+(extended?'?extended=true':''),{headers:{'X-PVEShare-UI':'1'},cache:'no-store'});
+    const res=await managementFetch('/api/v1/dashboard'+(extended?'?extended=true':''),{headers:{'X-PVEShare-UI':'1'},cache:'no-store'});
     const data=await res.json();
     if(!res.ok){if(data.error==='node-source-not-configured')configured=false;throw Error(data.error??'unavailable');}
     configured=true;render(data);
@@ -109,7 +114,7 @@ el('extended').addEventListener('click',()=>refresh(true));
 for(const id of ['share-node-filter','attachment-node-filter'])el(id).addEventListener('change',()=>{if(last)render(last);});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);timer=null;}else if(configured)refresh(false);});
 async function operation(message){
-  const response=await fetch('/api/v1/ops',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const response=await managementFetch('/api/v1/ops',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
   const result=await response.json();
   if(!response.ok||result.ok!==true)throw Error(result.error??'Operation unavailable or uncertain');
   return result;
@@ -578,7 +583,7 @@ for(const key of ['manual','fstab','desktop']){
   });
 }
 async function agentAdmin(message){
-  const r=await fetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const r=await managementFetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
   const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
 }
 function guestAgentInstallCommand(endpoint,vmid,digest){
@@ -780,7 +785,52 @@ el('create-share').addEventListener('submit',async e=>{
   });
   if(created&&available.length)showCredentialDialog({node:available[0]},created,false,available);
 });
+async function authPost(action,message){
+  const response=await fetch('/api/v1/auth/'+action,{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const d=await response.json();
+  if(!response.ok||d.ok!==true)throw Error(d.error??'Authentication unavailable');
+  return d;
+}
+function showLogin(note='',unavailable=false){
+  el('admin-http-warning').hidden=location.protocol==='https:';
+  set('admin-login-note',note);
+  el('admin-login-submit').disabled=unavailable;el('admin-retry').hidden=!unavailable;
+  if(!el('admin-login-dialog').open)el('admin-login-dialog').showModal();
+}
+el('admin-login-dialog').addEventListener('cancel',e=>e.preventDefault());
+el('admin-retry').addEventListener('click',()=>location.reload());
+el('admin-login-form').addEventListener('submit',async e=>{
+  e.preventDefault();const button=el('admin-login-submit');if(button.disabled)return;button.disabled=true;
+  const password=el('admin-login-password').value;el('admin-login-password').value='';
+  try{await authPost('login',{password});location.reload();}
+  catch(e){set('admin-login-note',e.message);button.disabled=false;}
+});
+el('admin-change-open').addEventListener('click',()=>{
+  el('admin-change-form').reset();set('admin-change-note','');el('admin-change-dialog').showModal();
+});
+el('admin-change-close').addEventListener('click',()=>el('admin-change-dialog').close());
+el('admin-change-dialog').addEventListener('close',()=>{el('admin-change-form').reset();set('admin-change-note','');});
+el('admin-change-form').addEventListener('submit',async e=>{
+  e.preventDefault();const button=el('admin-change-submit');if(button.disabled)return;
+  const current_password=el('admin-current-password').value,new_password=el('admin-new-password').value;
+  if(new_password!==el('admin-confirm-password').value){set('admin-change-note','New passwords do not match.');return;}
+  button.disabled=true;el('admin-change-form').reset();
+  try{await authPost('change',{current_password,new_password});location.reload();}
+  catch(e){set('admin-change-note',e.message);button.disabled=false;}
+});
+el('admin-logout').addEventListener('click',async()=>{
+  const button=el('admin-logout');button.disabled=true;
+  try{await authPost('logout',{});location.reload();}
+  catch(e){set('notice',e.message);button.disabled=false;}
+});
 async function initialize(){
+  try{
+    const r=await fetch('/api/v1/auth/status',{cache:'no-store'}),a=await r.json();
+    if(!r.ok||typeof a.enabled!=='boolean'||typeof a.authenticated!=='boolean')throw Error('Authentication unavailable.');
+    if(a.enabled&&!a.authenticated){showLogin();return;}
+    el('admin-change-open').hidden=!a.enabled;el('admin-logout').hidden=!a.enabled;
+    el('dashboard-sidebar').hidden=false;el('overview').hidden=false;
+  }catch{showLogin('Authentication status unavailable. Retry after checking the WebApp service.',true);return;}
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
     guestAgentEnabled=h.guest_agent_enabled===true;writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;

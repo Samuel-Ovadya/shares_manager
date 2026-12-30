@@ -43,3 +43,10 @@
 
 #agent-settings-dialog textarea{width:100%;box-sizing:border-box;resize:vertical;font-family:monospace;margin:.5rem 0;}
 #agent-settings-dialog label{display:block;margin-top:.75rem;}
+
+#admin-login-dialog,#admin-change-dialog{width:min(440px,calc(100% - 32px));background:var(--panel);color:#e3eaf3;border:1px solid var(--border);border-radius:12px;padding:24px}
+#admin-login-dialog::backdrop,#admin-change-dialog::backdrop{background:rgba(5,10,17,.8)}
+#admin-login-form,#admin-change-form{display:grid;gap:14px}
+#admin-login-form h2,#admin-change-form h2,#admin-login-form p,#admin-change-form p{margin:0}
+#admin-login-form label,#admin-change-form label{display:grid;gap:7px;color:var(--muted);font-size:13px}
+#admin-login-form input,#admin-change-form input{width:100%;background:#10151d;color:#e3eaf3;border:1px solid var(--border);font:inherit;border-radius:6px;padding:10px}

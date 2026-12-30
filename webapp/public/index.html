@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PVE Share Manager</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><aside class="sidebar"><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot" id="sidebar-mode">Read-only dashboard</div></aside>
-<main id="overview"><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
+<body><aside class="sidebar" id="dashboard-sidebar" hidden><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot" id="sidebar-mode">Read-only dashboard</div></aside>
+<main id="overview" hidden><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="admin-change-open" class="secondary" hidden>Change password</button><button id="admin-logout" class="secondary" hidden>Sign out</button><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
 <div id="notice" class="notice" role="status" aria-live="polite">Loading configuration…</div>
 <section class="metrics"><article><span>Current nodes</span><strong id="node-count">—</strong><small id="node-detail">Membership unverified</small></article><article><span>Observed shares</span><strong id="share-count">—</strong><small>Per-node registrations</small></article><article><span>Matching mounts</span><strong id="mount-count">—</strong><small>Current evidence only</small></article><article><span>Local attachments</span><strong id="attachment-count">—</strong><small>Current owner-local records</small></article></section>
 <section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
@@ -68,4 +68,22 @@
 <p>Manual preserves existing mounts. Disabled unmounts agent-owned mounts only. Changing read-only mode on a mounted device requires manual review.</p>
 <div class="actions"><button type="button" id="agent-save">Save policy</button><button id="agent-refresh" type="button" class="secondary">Refresh</button><button id="agent-close" type="button" class="secondary">Close</button></div>
 <p id="agent-note" role="status"></p>
-</dialog></body></html>
+</dialog><dialog id="admin-login-dialog" aria-labelledby="admin-login-title">
+<form id="admin-login-form" method="post">
+<h2 id="admin-login-title">Share Manager</h2>
+<label>Administrator password<input id="admin-login-password" type="password" autocomplete="current-password" required maxlength="256"></label>
+<p id="admin-http-warning" class="operation-note" hidden>HTTP is unencrypted. Use the HTTPS address for administration when possible.</p>
+<p id="admin-login-note" class="operation-note" role="status" aria-live="polite"></p>
+<button id="admin-login-submit" type="submit">Sign in</button>
+<button type="button" class="secondary" id="admin-retry" hidden>Retry</button>
+</form></dialog>
+<dialog id="admin-change-dialog" aria-labelledby="admin-change-title">
+<form id="admin-change-form" method="post">
+<h2 id="admin-change-title">Change administrator password</h2>
+<label>Current password<input type="password" id="admin-current-password" autocomplete="current-password" required maxlength="256"></label>
+<label>New password<input type="password" id="admin-new-password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+<label>Confirm new password<input type="password" id="admin-confirm-password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+<p class="operation-note">Changing the password signs out all browser sessions. Node and guest credentials are unchanged.</p>
+<p id="admin-change-note" class="operation-note" role="status" aria-live="polite"></p>
+<div class="actions"><button type="button" class="secondary" id="admin-change-close">Cancel</button><button id="admin-change-submit" type="submit">Change password</button></div>
+</form></dialog></body></html>

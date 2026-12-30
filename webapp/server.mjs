@@ -1,7 +1,9 @@
 // Minimal WebApp with opt-in writes. Browser access is controlled by the reverse proxy.
 // No persistent SMB secrets, private node evidence, or dynamic destination from the browser.
 import http from 'node:http';
-import {readFileSync} from 'node:fs';
+import {readFileSync,lstatSync,openSync,fstatSync,closeSync,constants,writeFileSync,renameSync,unlinkSync} from 'node:fs';
+import {randomBytes,scrypt,timingSafeEqual,createHash} from 'node:crypto';
+import {promisify} from 'node:util';
 import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
@@ -73,7 +75,121 @@ export function loadCollector(configDir='/etc/pveshare-web') {
     cert:readFileSync(resolve(configDir,'tls/backend.crt')),key:readFileSync(resolve(configDir,'tls/backend.key'))};
   return new DemandCollector(config,(e,k)=>requestNode(e,k,tls));
 }
-export function createApp({collector=null,writer=null,registry=null,agents=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
+
+// Optional single-password operator authentication. Root enables the gate;
+// only the password verifier is persisted, never passwords or sessions.
+const derive=promisify(scrypt), COOKIE='pveshare_admin';
+const hex64=/^[0-9a-f]{64}$/, hex32=/^[0-9a-f]{32}$/;
+const authFail=(message,status=400)=>Object.assign(Error(message),{status});
+const digest=value=>createHash('sha256').update(value).digest('hex');
+const validPassword=p=>typeof p==='string'&&Buffer.byteLength(p,'utf8')>=12&&Buffer.byteLength(p,'utf8')<=256&&!p.includes('\0');
+const kdf=(password,salt)=>derive(password,Buffer.from(salt,'hex'),32,{N:32768,r:8,p:3,maxmem:64*1024*1024});
+function readProtected(path,uid,mask,max){
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const st=fstatSync(fd);
+    if(!st.isFile()||st.uid!==uid||(st.mode&mask)||st.size>max)throw Error('unsafe-admin-auth-file');
+    return readFileSync(fd,'utf8');
+  }finally{closeSync(fd);}
+}
+function loadVerifier(path){
+  const d=JSON.parse(readProtected(path,process.getuid(),0o077,1024));
+  if(!obj(d)||Object.keys(d).sort().join(',')!=='hash,salt,schema_version'||d.schema_version!==1||
+     typeof d.salt!=='string'||!hex32.test(d.salt)||typeof d.hash!=='string'||!hex64.test(d.hash))throw Error('invalid-admin-verifier');
+  return d;
+}
+function saveVerifier(path,d){
+  const tmp=path+'.'+randomBytes(16).toString('hex')+'.tmp';
+  try{writeFileSync(tmp,JSON.stringify(d)+'\n',{flag:'wx',mode:0o600,flush:true});renameSync(tmp,path);}
+  finally{try{unlinkSync(tmp);}catch(e){if(e.code!=='ENOENT')throw e;}}
+}
+export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/pveshare-web'){
+  const marker=resolve(configDir,'admin-auth.enabled');
+  try{lstatSync(marker);}catch(e){if(e.code!=='ENOENT')throw e;
+    try{lstatSync(resolve(stateDir,'admin-password.json'));}catch(missing){if(missing.code==='ENOENT')return null;throw missing;}
+    throw Error('admin-auth-marker-missing');
+  }
+  if(readProtected(marker,0,0o022,32)!=='1\n')throw Error('invalid-admin-auth-marker');
+  const state=lstatSync(stateDir);
+  if(!state.isDirectory()||state.uid!==process.getuid()||(state.mode&0o077))throw Error('unsafe-admin-auth-state-dir');
+  const path=resolve(stateDir,'admin-password.json');
+  let verifier=loadVerifier(path);
+  const cfg=JSON.parse(readProtected(resolve(configDir,'nodes.json'),0,0o022,65536));
+  const origins=Object.hasOwn(cfg,'write_origins')?cfg.write_origins:[cfg.write_origin];
+  if(!Array.isArray(origins)||origins.length<1||origins.length>8||origins.some(s=>{
+    if(typeof s!=='string')return true;
+    const u=new URL(s);return !['http:','https:'].includes(u.protocol)||u.origin!==s;
+  }))throw Error('invalid-admin-auth-origins');
+  const allowed=new Set(origins), sessions=new Map();
+  let busy=false, failures=0, blockedUntil=0;
+  const idle=30*60*1000, lifespan=12*60*60*1000;
+  function sweep(now){for(const [key,s] of sessions)if(now>=s.expires||now-s.seen>=idle)sessions.delete(key);}
+  function session(req,touch=true){
+    const now=Date.now();sweep(now);
+    const values=(req.headers.cookie??'').split(';').map(v=>v.trim()).filter(v=>v.startsWith(COOKIE+'='));
+    if(values.length!==1)return null;
+    const token=values[0].slice(COOKIE.length+1);
+    if(!hex64.test(token))return null;
+    const key=digest(token),s=sessions.get(key);
+    if(!s)return null;
+    if(touch)s.seen=now;
+    return {key,...s};
+  }
+  function cookie(res,token,secure){
+    res.setHeader('Set-Cookie',COOKIE+'='+token+'; Path=/; HttpOnly; SameSite=Strict'+(secure?'; Secure':'')+(token?'; Max-Age=43200':'; Max-Age=0'));
+  }
+  function confirmOrigin(req){
+    const origin=req.headers.origin;
+    if(!allowed.has(origin)||req.headers['x-pveshare-ui']!=='1'||
+       (req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin'))throw authFail('request-not-allowed',403);
+    return origin.startsWith('https:');
+  }
+  return {
+    authorized:req=>!!session(req),
+    status:req=>({enabled:true,authenticated:!!session(req)}),
+    async action(req,res,action){
+      const secure=confirmOrigin(req);
+      if(action==='logout'){
+        const body=await boundedBody(req,128);if(!obj(body)||Object.keys(body).length)throw authFail('invalid-request');
+        const s=session(req,false);if(s)sessions.delete(s.key);
+        cookie(res,'',secure);return {ok:true};
+      }
+      const d=await boundedBody(req,2048);
+      if(!obj(d))throw authFail('invalid-request');
+      if(action==='change'&&!session(req,false))throw authFail('authentication-required',401);
+      if(Object.keys(d).sort().join(',')!==(action==='login'?'password':'current_password,new_password'))throw authFail('invalid-request');
+      if(action==='change'&&!validPassword(d.new_password))throw authFail('new-password-must-be-12-to-256-bytes');
+      if(busy||Date.now()<blockedUntil)throw authFail('authentication-busy-retry-later',429);
+      // Acquire the global KDF slot before yielding; a single worker prevents memory amplification.
+      busy=true;
+      try{
+        const p=action==='login'?d.password:d.current_password;
+        if(!validPassword(p))throw authFail('invalid-password',401);
+        const actual=await kdf(p,verifier.salt);
+        if(!timingSafeEqual(actual,Buffer.from(verifier.hash,'hex'))){
+          if(++failures>=5){blockedUntil=Date.now()+60000;failures=0;}
+          throw authFail('invalid-password',401);
+        }
+        failures=0;
+        if(action==='change'){
+          if(!session(req,false))throw authFail('authentication-required',401);
+          const salt=randomBytes(16).toString('hex'), hash=(await kdf(d.new_password,salt)).toString('hex');
+          const next={schema_version:1,salt,hash};
+          saveVerifier(path,next);verifier=next;sessions.clear();cookie(res,'',secure);
+          return {ok:true};
+        }
+        const now=Date.now();sweep(now);
+        const old=session(req,false);if(old)sessions.delete(old.key);
+        if(sessions.size>=32)sessions.delete(sessions.keys().next().value);
+        const token=randomBytes(32).toString('hex');
+        sessions.set(digest(token),{seen:now,expires:now+lifespan});
+        cookie(res,token,secure);return {ok:true};
+      }finally{busy=false;}
+    }
+  };
+}
+
+export function createApp({collector=null,writer=null,registry=null,agents=null,adminAuth=null,publicDir=fileURLToPath(new URL('./public/',import.meta.url))}={}) {
   const staticFiles=new Map([...assets].map(([url,[name,type]])=>[url,{bytes:readFileSync(resolve(publicDir,name)),type}]));
   let active=0,writing=false;
   const configured=()=>collector!==null&&(collector.isConfigured?.()??true);
@@ -86,6 +202,24 @@ export function createApp({collector=null,writer=null,registry=null,agents=null,
       const bytes=Buffer.isBuffer(body)?body:Buffer.from(JSON.stringify(body));
       res.writeHead(code,{...headers,'Content-Type':type,'Content-Length':bytes.length});res.end(bytes);
     };
+    // Machine enrollment retains its separate protocol; never treats a browser session as a machine credential.
+    if(req.url==='/api/v1/auth/status'){
+      if(req.method!=='GET'){send(405,{error:'method-not-allowed'});return;}
+      send(200,adminAuth?adminAuth.status(req):{enabled:false,authenticated:true});return;
+    }
+    const authAction=req.url==='/api/v1/auth/login'?'login':req.url==='/api/v1/auth/logout'?'logout':req.url==='/api/v1/auth/change'?'change':null;
+    if(authAction){
+      if(!adminAuth){send(404,{error:'admin-auth-disabled'});return;}
+      if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
+      try{send(200,await adminAuth.action(req,res,authAction));}
+      catch(e){send([400,401,403,413,429].includes(e.status)?e.status:503,{error:e.status?e.message:'authentication-unavailable'});}
+      return;
+    }
+    // Static shell and operational readiness remain available; inventory and all
+    // browser API operations fail closed when the password gate is enabled.
+    if(adminAuth&&!staticFiles.has(req.url)&&req.url!=='/api/v1/health'&&req.url!=='/api/v1/nodes/register'&&!adminAuth.authorized(req)){
+      send(401,{error:'authentication-required'});return;
+    }
     if(req.url==='/api/v1/nodes/register'){
       if(!registry){send(404,{error:'registration-disabled'});return;}
       if(req.method!=='POST'){res.setHeader('Allow','POST');send(405,{error:'method-not-allowed'});return;}
@@ -176,7 +310,8 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     const collector=registry??loadCollector();
     const writer=loadWriter(undefined,registry?.getConfig);
     const agents=loadGuestAgents(writer);
-    const server=createApp({collector,registry,writer,agents});
+    const adminAuth=loadAdminAuth();
+    const server=createApp({collector,registry,writer,agents,adminAuth});
     if(agents){
       const agentServer=createAgentServer(agents);
       agentServer.on('error',()=>{console.error('Guest agent listener failed');server.close();process.exitCode=1;});
