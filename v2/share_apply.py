@@ -16,6 +16,7 @@ import watcher
 import share_teardown as teardown
 
 ACTIONS = {"share-register", "share-mount", "share-unmount", "share-remove"}
+FILE_MODES = ("0666", "0766", "0777")
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
        "LANG": "C.UTF-8", "HOME": "/root"}
 need = cm.require
@@ -129,9 +130,13 @@ def mount_dependencies():
         need(shutil.which(binary, path=ENV["PATH"]) is not None, "mount-dependencies-missing")
 
 
-def mount_cli(cli, sid):
+def mount_cli(cli, sid, *, file_mode=None):
     mount_dependencies()
-    p = subprocess.Popen([str(cli), "--json", "mount", sid], env=ENV,
+    args = [str(cli), "--json", "mount", sid]
+    if file_mode is not None:
+        need(isinstance(file_mode, str) and file_mode in FILE_MODES, "invalid-file-mode")
+        args.extend(["--file-mode", file_mode])
+    p = subprocess.Popen(args, env=ENV,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -162,10 +167,12 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             dependencies=mount_dependencies, dependency_check=teardown.dependencies_clear,
             mount_safety=teardown.mount_safe, unmount=teardown.unmount,
             remove_preflight=teardown.removal_preflight, remove=teardown.remove,
-            removed_check=teardown.verify_removed, set_startup=startup_apply.set_policy, *, mode="standalone", check_node=None):
+            removed_check=teardown.verify_removed, set_startup=startup_apply.set_policy, *, mode="standalone", check_node=None, file_mode=None):
     attempted = False
     check_node = cm.check_standalone if check_node is None else check_node
     try:
+        need(file_mode is None or (action == "share-mount" and isinstance(file_mode, str)
+                                     and file_mode in FILE_MODES), "invalid-file-mode")
         need(action in ACTIONS and os.geteuid() == 0 and check_node() == node,
              "invalid-action")
         with ExitStack() as outer:
@@ -222,6 +229,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
                     removed_check(record)
                     return "succeeded", "share-removed", {**result, "changed": True}
                 if action == "share-mount" and row["registration"] == "present" and row["observed"]["mount_state"] == "matching":
+                    need(file_mode is None, "share-already-mounted-mode-unchanged")
                     return "succeeded", "share-already-mounted", result
                 if readiness(record, node) != "provisioned":
                     return "blocked", "credential-not-provisioned", None
@@ -261,7 +269,7 @@ def execute(action, node, sid, check_request, observe=watcher.observe,
             # CLI itself acquires attachments.lock; retaining it here deadlocks.
             # Global and registration locks still prevent catalog/credential edits.
             attempted = True
-            outcome = mount(cli, sid)
+            outcome = mount(cli, sid, **({"file_mode": file_mode} if file_mode is not None else {}))
             with lock(startup_apply.LOCKS[2]):
                 after = checked_row(record, node, observe, mode=mode)
                 need(after["registration"] == "present", "mount-postcondition")

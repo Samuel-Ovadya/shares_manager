@@ -118,7 +118,7 @@ def digest(value):
 
 
 def validate_request(req):
-    need(isinstance(req, dict) and set(req) in (REQUEST_FIELDS, REQUEST_FIELDS | {"approval"}), "invalid-request-fields")
+    need(isinstance(req, dict) and set(req) in (REQUEST_FIELDS, REQUEST_FIELDS | {"approval"}, REQUEST_FIELDS | {"file_mode"}), "invalid-request-fields")
     need(type(req["schema_version"]) is int and req["schema_version"] == 1, "invalid-schema")
     need(cm.matches(cm.ID, req["operation_id"]) and cm.matches(cm.NODE, req["target_node"]),
          "invalid-operation-identity")
@@ -127,6 +127,10 @@ def validate_request(req):
     need(("approval" in req) == (kind == "reconcile-apply"), "invalid-approval-fields")
     need(req["actor"] == "local-root", "invalid-actor")
     scope, expected = req["scope"], req["expected"]
+    if "file_mode" in req:
+        need(kind == "share-mount" and isinstance(scope, dict) and scope.get("kind") == "share"
+             and isinstance(req["file_mode"], str) and req["file_mode"] in share_apply.FILE_MODES,
+             "invalid-file-mode")
     need(isinstance(scope, dict) and isinstance(expected, dict), "invalid-scope")
     if scope.get("kind") == "node":
         need(set(scope) == {"kind"} and set(expected) == {"catalog_fingerprint"}
@@ -327,10 +331,12 @@ def prepare(records, node, share_id=None, ttl=MAX_TTL, operation_id=None, now=No
     return validate_request(req)
 
 
-def prepare_action(records, node, action, share_id, ttl=MAX_TTL, now=None):
+def prepare_action(records, node, action, share_id, ttl=MAX_TTL, now=None, *, file_mode=None):
     need(action in share_apply.ACTIONS and cm.matches(cm.ID, share_id), "invalid-share-action")
     req = prepare(records, node, share_id, ttl=ttl, now=now)
     req["operation_type"] = action
+    if file_mode is not None:
+        req["file_mode"] = file_mode
     return validate_request(req)
 
 

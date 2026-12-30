@@ -46,9 +46,10 @@ trap 'echo "Update interrupted; original files retained at $backup. Inspect serv
 # an additional idle/no-registration-intent barrier before SIGTERM.
 old_worker=b48ca56a274780942d90a3b53d8746825bfe91ef56eefbc46edf6dceffe63e99
 auto_worker=a6c70eedc439c284aaf2e4b643323a110d45197ddf866bd2f1187ce6f430ad4a
+previous_worker=9299f8d7d7419b84cc36c673a7ff19487f9602bbb703a7cbbfee0398d1ae93a0
 installed_worker=$(sha256sum "$host/queue_worker.py" | cut -d' ' -f1)
 new_worker=$(sha256sum v2/queue_worker.py | cut -d' ' -f1)
-[[ $installed_worker == "$old_worker" || $installed_worker == "$auto_worker" || $installed_worker == "$new_worker" ]] || {
+[[ $installed_worker == "$old_worker" || $installed_worker == "$auto_worker" || $installed_worker == "$previous_worker" || $installed_worker == "$new_worker" ]] || {
   echo 'Unexpected worker revision; inspect rather than interrupting a potentially automatic operation.' >&2; exit 1;
 }
 pct exec "$ct" -- rc-service pveshare-web stop
