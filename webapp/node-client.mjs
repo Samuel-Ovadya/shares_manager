@@ -3,6 +3,10 @@
 import https from 'node:https';
 import http from 'node:http';
 import {isIP} from 'node:net';
+import {openSync,fstatSync,readSync,closeSync,constants} from 'node:fs';
+import {resolve} from 'node:path';
+import {X509Certificate} from 'node:crypto';
+import {checkServerIdentity} from 'node:tls';
 
 const NODE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const HEX = /^[a-f0-9]{64}$/;
@@ -30,6 +34,52 @@ export function validateConfig(config) {
   });
   requireValue(names.has(config.anchor),'invalid-config');
   return Object.freeze({anchor:config.anchor,nodes:Object.freeze(nodes)});
+}
+
+// Only root can modify this store; it is never included in a dashboard result.
+export function loadPairedTrust(configDir,nodes) {
+  const fd=openSync(resolve(configDir,'node-trust.json'),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  let raw;
+  try {
+    const st=fstatSync(fd);
+    requireValue(st.isFile()&&st.uid===0&&!(st.mode&0o037)&&st.nlink===1&&st.size<=128*1024,'invalid-node-trust');
+    const bytes=Buffer.alloc(st.size+1);
+    let size=0;
+    while(size<bytes.length){
+      const n=readSync(fd,bytes,size,bytes.length-size,null);
+      if(!n)break;
+      size+=n;
+    }
+    requireValue(size===st.size,'invalid-node-trust');
+    raw=bytes.subarray(0,size).toString('utf8');
+  } finally {closeSync(fd);}
+  const d=JSON.parse(raw);
+  requireValue(obj(d)&&d.schema_version===1&&obj(d.nodes)&&Object.keys(d).length===2&&
+    Object.keys(d.nodes).length===nodes.length,'invalid-node-trust');
+  const trust=new Map(), fingerprints=new Set(),tokens=new Set();
+  for(const n of nodes){
+    const row=Object.hasOwn(d.nodes,n.node)?d.nodes[n.node]:null;
+    requireValue(isIP(n.host)===4&&obj(row)&&Object.keys(row).sort().join(',')==='certificate,token'&&
+      typeof row.certificate==='string'&&row.certificate.length<=8192&&
+      typeof row.token==='string'&&HEX.test(row.token),'invalid-node-trust');
+    const cert=new X509Certificate(row.certificate);
+    const fingerprint=cert.fingerprint256;
+    requireValue(!fingerprints.has(fingerprint)&&!tokens.has(row.token),'duplicate-node-trust');
+    fingerprints.add(fingerprint);tokens.add(row.token);
+    trust.set(n.node,Object.freeze({ca:row.certificate,fingerprint,token:row.token}));
+  }
+  return trust;
+}
+
+export function pairedOptions(identity) {
+  requireValue(identity?.ca&&identity?.fingerprint&&HEX.test(identity.token??''),'missing-node-trust');
+  // Stable TLS name is independent of IP. Verify chain, hostname and leaf pin.
+  return {ca:identity.ca,servername:'pveshare-node.invalid',rejectUnauthorized:true,minVersion:'TLSv1.2',
+    checkServerIdentity:(name,cert)=>{
+      const invalid=checkServerIdentity(name,cert);
+      if(invalid)return invalid;
+      if(cert.fingerprint256!==identity.fingerprint)return bad('node-certificate-mismatch');
+    }};
 }
 
 export function validateResponse(data,node,kind,now=Date.now()) {
@@ -88,15 +138,17 @@ export function validateResponse(data,node,kind,now=Date.now()) {
 
 function transportRequest(endpoint, kind, tls, transport, {timeoutMs=85000,maxResponse=MAX_RESPONSE}={}) {
   requireValue(Object.hasOwn(ROUTES,kind),'invalid-route');
-  const secure=transport==='https';
-  if(secure) requireValue(tls?.ca && tls?.cert && tls?.key,'missing-tls');
+  const paired=transport==='paired-https';
+  const secure=transport==='https'||paired;
+  if(secure&&!paired) requireValue(tls?.ca && tls?.cert && tls?.key,'missing-tls');
+  const security=paired?pairedOptions(tls):secure?{ca:tls.ca,cert:tls.cert,key:tls.key,rejectUnauthorized:true,minVersion:'TLSv1.2'}:{};
   return new Promise((resolve,reject)=>{
     let done=false, timer;
     const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolve(value);};
     const req=(secure?https:http).request({
       hostname:endpoint.host, port:endpoint.port,path:ROUTES[kind],method:'GET',
-      ...(secure?{ca:tls.ca,cert:tls.cert,key:tls.key,rejectUnauthorized:true,minVersion:'TLSv1.2'}:{}),
-      agent:false,headers:{Accept:'application/json',Connection:'close'},maxHeaderSize:8192,
+      ...security,
+      agent:false,headers:{Accept:'application/json',Connection:'close',...(paired?{Authorization:'Bearer '+tls.token}:{})},maxHeaderSize:8192,
     },res=>{
       if(res.statusCode!==200) {
         finish(bad(({429:'busy',503:'unavailable',504:'timeout'})[res.statusCode]??'http-rejected'));
@@ -124,6 +176,7 @@ function transportRequest(endpoint, kind, tls, transport, {timeoutMs=85000,maxRe
 }
 
 export function requestNode(endpoint,kind,tls,options) { return transportRequest(endpoint,kind,tls,'https',options); }
+export function requestPairedNode(endpoint,kind,identity,options) {return transportRequest(endpoint,kind,identity,'paired-https',options);}
 export function requestNodeHttp(endpoint,kind,options) {
   requireValue(isIP(endpoint.host)===4,'http-requires-ipv4');
   return transportRequest(endpoint,kind,null,'http',options);

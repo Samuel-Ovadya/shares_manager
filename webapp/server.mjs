@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
-import {DemandCollector,requestNode,requestNodeHttp,validateConfig} from './node-client.mjs';
+import {DemandCollector,requestNode,requestNodeHttp,requestPairedNode,loadPairedTrust,validateConfig} from './node-client.mjs';
 import {loadWriter} from './write-client.mjs';
 import {loadRegistry} from './node-registry.mjs';
 import {loadGuestAgents,createAgentServer,boundedBody} from './guest-agents.mjs';
@@ -62,6 +62,11 @@ export function loadCollector(configDir='/etc/pveshare-web') {
   if(parsed.transport==='http') {
     if(config.nodes.some(e=>isIP(e.host)!==4))throw Error('http-requires-ipv4');
     return new DemandCollector(config,(e,k)=>requestNodeHttp(e,k));
+  }
+  if(parsed.transport==='paired-https') {
+    if(parsed.registration?.enabled===true)throw Error('paired-registry-not-supported-yet');
+    const trust=loadPairedTrust(configDir,config.nodes);
+    return new DemandCollector(config,(e,k)=>requestPairedNode(e,k,trust.get(e.node)));
   }
   if(parsed.transport!==undefined&&parsed.transport!=='https')throw Error('invalid-transport');
   const tls={ca:readFileSync(resolve(configDir,'tls/server-ca.crt')),

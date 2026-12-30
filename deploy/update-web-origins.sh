@@ -94,8 +94,8 @@ def validate(origins):
 
 with open(src, encoding="utf-8") as f:
     cfg = json.load(f)
-if not isinstance(cfg, dict) or cfg.get("enable_writes") is not True or cfg.get("transport") != "http":
-    fail("Expected enabled HTTP writes.")
+if not isinstance(cfg, dict) or cfg.get("enable_writes") is not True or cfg.get("transport") not in ("http", "paired-https"):
+    fail("Expected enabled node writes.")
 if "write_origins" in cfg and "write_origin" in cfg:
     fail("Ambiguous origin configuration.")
 current = cfg.get("write_origins", [cfg.get("write_origin")])
@@ -162,6 +162,7 @@ backup=$(mktemp -d /root/pveshare-web-origins.XXXXXX)
 pct pull "$ct" /etc/pveshare-web/nodes.json "$backup/nodes.json"
 pct pull "$ct" /opt/pveshare-web/dashboard/server.mjs "$backup/server.mjs"
 pct pull "$ct" /opt/pveshare-web/dashboard/write-client.mjs "$backup/write-client.mjs"
+pct pull "$ct" /opt/pveshare-web/dashboard/node-client.mjs "$backup/node-client.mjs"
 if pct exec "$ct" -- test -f /opt/pveshare-web/dashboard/guest-agents.mjs; then pct pull "$ct" /opt/pveshare-web/dashboard/guest-agents.mjs "$backup/guest-agents.mjs"; fi
 pct exec "$ct" -- sh -ec 'p=/opt/pveshare-web/dashboard/guest-agent.tar.gz; test ! -L "$p"; if test -e "$p"; then test -f "$p" && test "$(stat -c %u "$p")" = 0; fi'
 if pct exec "$ct" -- test -f /opt/pveshare-web/dashboard/guest-agent.tar.gz; then pct pull "$ct" /opt/pveshare-web/dashboard/guest-agent.tar.gz "$backup/previous-guest-agent.tar.gz"; fi
@@ -185,10 +186,10 @@ PY
 echo "Original WebApp files/config backed up in $backup"
 trap 'echo "Update interrupted; backups retained at $backup. Inspect CT service before retrying." >&2' ERR
 pct exec "$ct" -- rc-service pveshare-web stop
-for f in server.mjs write-client.mjs guest-agents.mjs; do
+for f in server.mjs node-client.mjs write-client.mjs guest-agents.mjs; do
   pct push "$ct" "webapp/$f" "/opt/pveshare-web/dashboard/$f" --perms 0644
 done
 pct push "$ct" "$backup/guest-agent.tar.gz" /opt/pveshare-web/dashboard/guest-agent.tar.gz --perms 0644
 pct push "$ct" "$backup/new-nodes.json" /etc/pveshare-web/nodes.json --perms 0640
-pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/write-client.mjs /opt/pveshare-web/dashboard/guest-agents.mjs /opt/pveshare-web/dashboard/guest-agent.tar.gz; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-service pveshare-web start'
+pct exec "$ct" -- sh -ec 'chown root:root /opt/pveshare-web/dashboard/server.mjs /opt/pveshare-web/dashboard/node-client.mjs /opt/pveshare-web/dashboard/write-client.mjs /opt/pveshare-web/dashboard/guest-agents.mjs /opt/pveshare-web/dashboard/guest-agent.tar.gz; chown root:pveshare-web /etc/pveshare-web/nodes.json; chmod 640 /etc/pveshare-web/nodes.json; rc-service pveshare-web start'
 echo "WebApp restarted; allowed origins: $*"

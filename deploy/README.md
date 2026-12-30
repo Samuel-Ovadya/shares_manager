@@ -307,3 +307,57 @@ normal unmount fails, stop and investigate. Verify the correct CIFS mount and
 presented mode before restarting consumers so they reference the new filesystem,
 not a stale old mount. Repeat for each relevant node/share. This is a manual
 maintenance procedure; no guest startup veto or automatic remount is added.
+
+
+## Experimental paired node transport (security branch, offline pairing)
+
+This is the first transport batch, not the final automated enrollment workflow.
+It is opt-in; the normal installer continues to use its existing transport.
+Do not cut over production before operator review and completion of the
+enrollment/migration roadmap. No automatic downgrade or mixed transport.
+
+The WebApp still listens over HTTP on 8080 and Traefik HTTPS is unchanged.
+Node API port 9080 changes to authenticated HTTPS only when explicitly activated.
+Each node has an independently generated TLS certificate (stable TLS name
+pveshare-node.invalid, verified certificate pin) and random machine token.
+The node keeps only the token hash; the WebApp keeps the token and cert in a
+root-owned group-readable configuration file. Systemd credentials deliver the
+node private key and hash to the unprivileged node API. No credentials enter
+pmxcfs or browser responses. Existing guest-agent tokens are unchanged.
+
+For a supervised maintenance window on an existing deployment, with all nodes
+currently registered and all operation queues idle:
+
+1. On each node, run `bash deploy/paired-node-transport.sh prepare-node`.
+   Privately transfer each printed pairing export FILE to the Proxmox host
+   hosting the WebApp CT using an already trusted administrator channel.
+   Never publish the pairing file, place it in Git, or paste it into chat.
+2. Pause management ingress and the WebApp, ensure no concurrent operations or
+   native guest/mount changes. On each node run
+   `bash deploy/paired-node-transport.sh activate-node`.
+3. On the WebApp host run
+   `bash deploy/paired-node-transport.sh activate-web CTID PRIVATE_PAIR_FILE...`.
+   Supply one pairing file for every existing node; no new members on cutover.
+   The scripts preserve original code/configuration in root-only backups.
+   Incomplete cutover deliberately does not fall back to HTTP.
+4. Review service status and use the usual dashboard to verify all nodes
+   previously registered become current. Do not run write/attack tests until
+   separately authorized. This procedure and transport have not been live-tested.
+5. Retain sensitive backups and pairing exports only in protected storage.
+   Once recovery is no longer required, remove unnecessary copies. Treat them
+   as credentials.
+
+If recovery is required, keep ingress paused; restore the backed-up node
+node_api_http.py and remove only the created paired.conf drop-in, then
+daemon-reload/restart the node API. Restore backed-up WebApp nodes.json and the
+three backed-up JavaScript files, remove the new node-trust.json explicitly
+after retaining private evidence, and restart the WebApp. Restore the legacy
+mode only on the original trusted private network. Review all nodes together
+before reopening ingress. No automatic rollback.
+
+Pending: automatic single-use enrollment, authenticated endpoint refresh,
+node UUID lifecycle management, node-to-WebApp credentials and UI, automatic
+certificate/token rotation, and coordinated cluster migration support.
+Manual configuration changes to node endpoint addresses require operator
+review and WebApp restart. Do not use the standalone-to-cluster migration
+utility with paired transport until compatibility is implemented and validated.

@@ -21,7 +21,7 @@ python3 -B -c 'import sys; sys.path.insert(0,"/opt/pveshare-api"); import config
 host=/opt/pveshare-api
 dashboard=/opt/pveshare-web/dashboard
 host_files=(pve_share_manager.sh config_manager.py cluster_transaction.py credential_guard.py watcher.py queue_worker.py cluster_preview_worker.py share_apply.py startup_apply.py startup_guard.py web_write_broker.py attachment_manager.py attachment_apply.py attachment_startup.py operation_queue.py)
-ct_files=(server.mjs write-client.mjs guest-agents.mjs public/index.html public/app.js public/style.css)
+ct_files=(server.mjs node-client.mjs write-client.mjs guest-agents.mjs public/index.html public/app.js public/style.css)
 [[ -d "$host" && ! -L "$host" && $(stat -c %u "$host") == 0 ]]
 for f in "${host_files[@]}"; do
   [[ -f "$host/$f" && ! -L "$host/$f" && $(stat -c %u "$host/$f") == 0 ]]
