@@ -2,7 +2,7 @@
 
 Run from a complete reviewed repository checkout; do not mix the earlier HTTP pilot bundle with this version.
 
-Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080; the direct WebApp port 8080 must be restricted to the node (enrollment) and trusted Traefik/admin ingress. No app login or certificate infrastructure. The optional SMB credential form sends secrets over the private HTTP node link; that link is not encrypted. Use HTTPS through trusted Traefik for browsers and restrict both backend links.
+Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080 (paired HTTPS). Route browser HTTPS through Traefik to CT TCP 8080 and the separate HTTPS machine origin to TCP 8081. Direct CT HTTP remains available but exposes passwords and cookies in plaintext; restrict it to trusted management networks. Fresh write-enabled WebApps require a password; no anonymous HTTP node enrollment is performed.
 
 For a genuinely new installation, skip cleanup. Clone the repository, then run `bash deploy/install.sh` as root.
 
@@ -13,22 +13,16 @@ For a genuinely new installation, skip cleanup. Clone the repository, then run `
 - **Shared support:** `unit-preflight.sh` is sourced by the installers; `SHA256SUMS` checks the pinned deployment payload. The previous one-off staging script and feature-update wrappers were development helpers and have been removed.
 
 1. Only if replacing an old installation: run `bash deploy/cleanup.sh` for inventory on the old node; review the output. Decommission real registered shares and guest attachments through the CLI first if you intend to remove them. The cleanup refuses active mounts, registered shares, attachment records, pending or uncertain queue records, and cluster mode. `bash deploy/cleanup.sh --apply` requests confirmation and saves a root-only tar backup before removing the listed project paths. It leaves guest deletion, older pilot evidence and unknown paths to explicit administrator review.
-2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 64 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB temporarily for package installation; the selected RAM is restored before the service is deployed. Select 128/256 MiB if the node inventory or concurrent requests outgrow 64 MiB. The operator used 64 MiB on the validated standalone deployment; this is not a load benchmark. Enter management IPs, the exact browser origins used by Traefik (comma-separated; include non-default public ports), and either the direct CT URL for watcher enrollment or manual enrollment. The first automatically registered node becomes the anchor. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
-3. Installer runs a read-only HTTP smoke test from the Proxmox host against the WebApp CT, including the root catalog broker. Host access to TCP 8080 is required; no second Node process is started in the CT. Run `bash deploy/smoke.sh CTID NODE ORIGIN --write` for the explicit metadata write + queue test. This creates two uniquely named disposable catalog records (no NAS credentials, registration or mount) and checks revision update, explicit preview enqueue and terminal worker result. The records remain for later inspection/cleanup.
+2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 64 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB temporarily for package installation; the selected RAM is restored before the service is deployed. Select 128/256 MiB if the node inventory or concurrent requests outgrow 64 MiB. The operator used 64 MiB on the validated standalone deployment; this is not a load benchmark. Enter management IPs, exact browser origins, the HTTPS machine origin, permitted private node CIDRs (or explicitly flexible policy), and a 12–256 UTF-8-byte administrator password. The first node is the pinned anchor; its TLS certificate and token are generated before the API starts. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
+3. The installer does not send automatic smoke or enrollment requests. Verify services and sign in using the normal Traefik HTTPS browser origin; verify the pinned anchor appears in the WebUI. The older HTTP smoke and lifecycle scripts target the legacy deployment protocol and must not be used against this paired/password-protected install. Any live security or lifecycle tests require separate operator review.
 
-For the real lifecycle smoke, use an empty disposable NAS share and a stopped, dedicated guest with the exact Proxmox tag `pveshare-e2e`. Run:
-
-    bash deploy/lifecycle-smoke.sh CTID NODE ORIGIN NAS_SERVER NAS_SHARE lxc GUEST_ID
-
-Use `vm` instead of `lxc` for a disposable VM. The script asks for explicit confirmation and credentials on the host, then uses the HTTP queue for register, mount, share startup enable, guest attachment register/attach/startup enable/disable/detach/remove, share startup disable, unmount and local registration removal. It does not start the guest or write NAS files. It retains the desired share and operation evidence, and stops for inspection on any failed/uncertain operation. Run separately for each guest type. To reuse the same disposable SMB endpoint after successful removal, append `--reuse SHARE_ID` using the retained desired share ID from the first test. The reuse preflight requires a complete current standalone observation, matching endpoint, local on-demand policy and no active or desired attachments. Credentials are provisioned again; it does not overwrite earlier credential files.
-
-Standalone is the default; cluster metadata, preview and effect execution require explicit experimental cluster mode. The operator passed the standalone metadata and two disposable real lifecycle smoke tests and confirmed WebApp deletion. Final revision local tests passed; rerun the live smoke on your installation, since the final revision's uninterrupted fresh-install path and multi-node/HA are not live-validated. Installation failures leave identifiable resources for inspection; no automatic destructive rollback.
+Standalone is the default; cluster metadata, preview and effect execution require explicit experimental cluster mode. The revised secure fresh install has not been live-validated; multi-node/HA remains experimental. Installation failures leave identifiable resources for inspection; no automatic destructive rollback.
 
 The manifest covers the deployment payload and scripts; obtain the checkout from a trusted pinned commit. The manifest is an integrity check, not a signature.
 
 ### Cluster installation (experimental, not live-validated)
 
-Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, add its management IP as an exact /32 to the WebApp registration allowlist and restart the WebApp, then run `bash deploy/install.sh --clustered-node` on that host. Enter the existing WebApp CT's direct private IP/URL; do not create another CT. The node-only path preserves the shared catalog. With manual enrollment, add each endpoint to the WebApp configuration instead. All nodes must use the same version. Provision SMB credentials per assigned node using the WebApp credential dialog with cluster effects enabled, or locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered`. Cluster UI provisioning is not live-validated. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
+Use `bash deploy/install.sh --clustered` on the first clean, quorate node; it creates the WebApp and shared catalog. For each additional clean host, run `bash deploy/install.sh --clustered-node` on that node. Enter the existing WebApp CT private address; no second CT or shared catalog is created. Create a one-time invitation in the existing WebUI and run `bash deploy/enroll-paired-node.sh HTTPS_MACHINE_ORIGIN` on the new node using the private pairing export printed by the installer. Ensure the WebApp node CIDR policy permits the new node's address. All nodes must use the same version. Provision SMB credentials per assigned node using the WebApp credential dialog with cluster effects enabled, or locally using `python3 -B /opt/pveshare-api/credential_guard.py provision SHARE_ID --clustered`. Cluster UI provisioning is not live-validated. Read [cluster-write-progress](../docs/cluster-write-progress.md) for operator review and limitations. Do not use standalone cleanup on a cluster.
 
 
 
@@ -54,7 +48,7 @@ Use the two-phase in-place migration only when creating a **new Proxmox cluster 
 
    Enter `MIGRATE`. The script verifies the same catalogs, queue and local configuration fingerprints and the native lock. It enables cluster broker and WebApp flags, switches the worker to the native cluster queue, validates the existing transport and cluster catalog, then starts the cluster worker. For paired HTTPS it checks effective trust and read-only inventory/catalog using the existing pinned node API while the WebApp is stopped, then verifies the live WebApp's readiness and enabled password gate without logging in or sending a password over HTTP. The legacy unauthenticated HTTP WebApp retains its original compatibility smoke. No new WebApp, credential replication, share recreation or data deletion. Reopen browser access only after successful validation.
 
-4. Once additional clean nodes have joined the cluster, install their services with `bash deploy/install.sh --clustered-node`. For paired HTTPS, choose manual in the node-only installer, prepare and activate a new paired identity on that node, then use the HTTPS WebUI invitation workflow with the existing allowed CIDRs. Do not enable legacy registration or deploy a second WebApp. For the legacy HTTP flow use its registration allowlist or manual enrollment. Existing selected-node shares stay assigned to the original node; explicitly add assignments and provision credentials on additional nodes.
+4. Once additional clean nodes have joined the cluster, install their services with `bash deploy/install.sh --clustered-node`. The installer now generates and activates a paired identity before starting its API. Use the HTTPS WebUI invitation workflow and the printed private pairing export. Do not enable legacy registration or deploy a second WebApp. Existing selected-node shares stay assigned to the original node; explicitly add assignments and provision credentials on additional nodes.
 
 To abort **before forming the cluster**, run `bash deploy/migrate-to-cluster.sh --cancel CTID` and enter `CANCEL`. It verifies unchanged original standalone state before re-enabling services. Backups are retained; before another prepare, review and move the previous backup directory out of the fixed path.
 
@@ -311,10 +305,7 @@ maintenance procedure; no guest startup veto or automatic remount is added.
 
 ## Experimental paired node transport (security branch, offline pairing)
 
-This is the first transport batch, not the final automated enrollment workflow.
-It is opt-in; the normal installer continues to use its existing transport.
-Do not cut over production before operator review and completion of the
-enrollment/migration roadmap. No automatic downgrade or mixed transport.
+Fresh installation now uses paired HTTPS by default. The instructions below are for manual migration of existing legacy installs. Enable administrator authentication on the existing WebApp before activating the new write-enabled WebApp runtime. No automatic downgrade or mixed transport.
 
 The WebApp still listens over HTTP on 8080 and Traefik HTTPS is unchanged.
 Node API port 9080 changes to authenticated HTTPS only when explicitly activated.
@@ -742,3 +733,36 @@ existing cluster, changing anchor, moving the WebApp CT or recovering a
 compromised identity requires a separate coordinated procedure. Do not run
 migration on a working standalone host unless you actually intend to create a
 cluster. No automated downgrade or data restore is provided.
+
+## Secure deployment defaults and login throttling
+
+For the already paired, password-protected CT with node enrollment enabled,
+update from the reviewed branch on the WebApp host:
+
+```bash
+git pull --ff-only
+bash deploy/update-node-enrollment.sh CTID
+```
+
+Omit optional CIDR and endpoint arguments to retain the existing configuration.
+The updater backs up the WebApp and restarts only its service. Existing node
+certificates, administrator verifier, guest enrollment state and mounts are not
+replaced. Confirm `ENABLE` only after pausing management operations.
+
+A write-enabled WebApp now refuses startup without a valid administrator
+verifier and marker. Legacy installations must enable the administrator gate
+before updating. The fresh installer no longer opens an anonymous write
+listener. Node API HTTPS remains independent of Traefik HTTPS.
+
+Login failures are limited by the actual socket peer (five failures per
+one-minute cooldown, bounded 128-entry in-memory history; entries expire after
+five minutes). Password changes use a separate authenticated-session bucket.
+Only one password derivation runs at once. Forwarded IP headers are deliberately
+not trusted: clients behind the same Traefik address share a login bucket.
+Use CrowdSec/Traefik to rate-limit individual remote clients at the edge.
+This is not a distributed brute-force prevention guarantee.
+
+The fresh installer now includes the guest-agent bundle and machine-origin
+configuration, node invitation registry and administrator password setup.
+Cluster guest-agent operations remain unsupported until guest lifetime identity
+and migration authorization are implemented. No guest startup veto is added.

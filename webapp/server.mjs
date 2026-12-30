@@ -122,7 +122,21 @@ export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/p
     const u=new URL(s);return !['http:','https:'].includes(u.protocol)||u.origin!==s;
   }))throw Error('invalid-admin-auth-origins');
   const allowed=new Set(origins), sessions=new Map();
-  let busy=false, failures=0, blockedUntil=0;
+  let busy=false;
+  const attempts=new Map(), failureLifetime=5*60*1000, maxPeers=128;
+  function throttle(key,now){
+    for(const [k,v] of attempts)if(now-v.last>=failureLifetime)attempts.delete(k);
+    return attempts.get(key);
+  }
+  function failed(key,now){
+    let v=attempts.get(key)??{count:0,until:0,last:now};
+    if(v.until&&now>=v.until)v={count:0,until:0,last:now};
+    v.count++;v.last=now;
+    if(v.count>=5){v.until=now+60000;v.count=0;}
+    attempts.delete(key);
+    if(attempts.size>=maxPeers)attempts.delete(attempts.keys().next().value);
+    attempts.set(key,v);
+  }
   const idle=30*60*1000, lifespan=12*60*60*1000;
   function sweep(now){for(const [key,s] of sessions)if(now>=s.expires||now-s.seen>=idle)sessions.delete(key);}
   function session(req,touch=true){
@@ -157,21 +171,25 @@ export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/p
       }
       const d=await boundedBody(req,2048);
       if(!obj(d))throw authFail('invalid-request');
-      if(action==='change'&&!session(req,false))throw authFail('authentication-required',401);
+      const changing=action==='change'?session(req,false):null;
+      if(action==='change'&&!changing)throw authFail('authentication-required',401);
       if(Object.keys(d).sort().join(',')!==(action==='login'?'password':'current_password,new_password'))throw authFail('invalid-request');
       if(action==='change'&&!validPassword(d.new_password))throw authFail('new-password-must-be-12-to-256-bytes');
-      if(busy||Date.now()<blockedUntil)throw authFail('authentication-busy-retry-later',429);
+      // Use the actual transport peer, never untrusted forwarded headers.
+      const key=changing?'change:'+changing.key:'login:'+(req.socket.remoteAddress??'unknown');
+      const now=Date.now();
+      if(busy||now<(throttle(key,now)?.until??0))throw authFail('authentication-busy-retry-later',429);
       // Acquire the global KDF slot before yielding; one password derivation at a time bounds CPU use.
       busy=true;
       try{
         const p=action==='login'?d.password:d.current_password;
-        if(!validPassword(p))throw authFail('invalid-password',401);
+        if(!validPassword(p)){failed(key,Date.now());throw authFail('invalid-password',401);}
         const actual=await kdf(p,verifier.salt);
         if(!timingSafeEqual(actual,Buffer.from(verifier.hash,'hex'))){
-          if(++failures>=5){blockedUntil=Date.now()+60000;failures=0;}
+          failed(key,Date.now());
           throw authFail('invalid-password',401);
         }
-        failures=0;
+        attempts.delete(key);
         if(action==='change'){
           if(!session(req,false))throw authFail('authentication-required',401);
           const salt=randomBytes(16).toString('hex'), hash=(await kdf(d.new_password,salt)).toString('hex');
@@ -330,6 +348,7 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     const registry=enrollment?null:loadRegistry();
     const collector=enrollment??registry??loadCollector();
     const writer=loadWriter(undefined,enrollment?.getConfig??registry?.getConfig,enrollment?.getIdentity);
+    if(writer&&!adminAuth)throw Error('write-management-requires-admin-auth');
     const agents=loadGuestAgents(writer);
     const server=createApp({collector,registry,writer,agents,adminAuth,enrollment});
     if(agents||enrollment){
