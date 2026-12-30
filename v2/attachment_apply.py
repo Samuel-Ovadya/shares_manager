@@ -136,7 +136,7 @@ def invoke(cli, action, record):
     sid=record["id"]
     if action == "attachment-register":
         args=["attachment","--id",sid,"--share",record["share_id"],"--vmid",record["vmid"],
-              "--type",record["type"],"--subdir",record["subdir"] or "."]
+              "--type",record["type"],"--subdir",record["subdir"] or ".","--instance",record["guest_instance"]]
         if record["guest_path"]:
             args.extend(["--guest-path",record["guest_path"]])
     else:

@@ -617,9 +617,9 @@ async function refreshAgentDialog(){
   el('agent-enroll').disabled=d.enrolled;
   el('agent-rotate').disabled=!d.enrolled;
   el('agent-revoke').disabled=!d.enrolled;
-  el('agent-save').disabled=!d.enrolled;
+  el('agent-save').disabled=!d.enrolled||d.requires_rotation===true;
   const seen=d.status?.last_seen;
-  set('agent-state',!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
+  set('agent-state',d.requires_rotation===true?'Re-enrollment required: guest identity changed or missing':!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
   const reported=d.status?.attachments?.find(a=>a.id===target.id);
   set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
   el('agent-install-command').value=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
@@ -665,7 +665,7 @@ for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-ins
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
-    wrap.textContent='Unavailable';return wrap;
+    wrap.textContent=a.findings?.includes('guest-instance-unbound-or-mismatch')?'Guest identity unverified — adopt or review on Proxmox':'Unavailable';return wrap;
   }
   const effects=mode==='standalone'||clusterEffects;
   const base={node:n.node,attachment_id:a.id,expected_revision:a.desired_revision};
@@ -683,7 +683,7 @@ function attachmentActions(n,a,mode){
     }
   }
   const share=n.shares?.find(s=>s.id===a.share_id);
-  if(guestAgentEnabled&&mode==='standalone'&&a.type==='vm'){
+  if(guestAgentEnabled&&(mode==='standalone'||mode==='clustered'&&clusterCatalog)&&a.type==='vm'){
     const b=document.createElement('button');b.className='secondary';b.textContent='Guest agent';
     b.disabled=writeBusy;b.addEventListener('click',()=>openAgentDialog(n,a));wrap.append(b);
   }
@@ -753,6 +753,7 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     const route=routeNode(data,selected);
     if(!route||!validSelection(data,selected))throw Error('Select a current guest node');
     const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
+    if(!guest.guest_instance)throw Error('Guest enrollment required: add a Share Manager instance tag in Proxmox.');
     const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
     if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
     if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Missing share assignments will be added automatically. The guest device is not attached until requested.'))return;
@@ -761,7 +762,7 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     let r;
     try{
       r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
-        vmid,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
+        vmid,guest_instance:guest.guest_instance,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
     }catch(e){throw Error((added.length?'Share assignments added ('+added.join(', ')+'); attachment creation not confirmed: ':'Attachment creation not confirmed: ')+e.message);}
     el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
     credentials=await attachmentCredentials(data,share,selected);

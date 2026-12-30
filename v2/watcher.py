@@ -108,10 +108,12 @@ def public_attachment(row, node):
     need(nullable_bool(pending) and (pending is not True or
          (row["type"]=="vm" and row["configured"] is True
           and row["recorded_attached"] is True and relation=="local")), "invalid-pending-attachment")
+    instance=row.get("guest_instance")
+    need(instance is None or cm.matches(attachment_manager.gi.INSTANCE,instance),"invalid-guest-instance")
     tag=row.get("dirid")
     need(tag is None or (isinstance(tag,str) and (tag=="" or
          re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",tag))),"invalid-attachment-tag")
-    return {**{key: row[key] for key in fields}, **({"pending":pending} if "pending" in row else {}), **({"dirid":tag} if "dirid" in row else {})}
+    return {**{key: row[key] for key in fields}, **({"pending":pending} if "pending" in row else {}), **({"dirid":tag} if "dirid" in row else {}), "guest_instance":instance}
 
 
 def validate_inventory(data, node, now):

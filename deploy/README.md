@@ -785,3 +785,104 @@ the exact request, not that a human clicked a button. Existing authorization,
 revision and queue deduplication checks still apply. Missing or unsafe key
 files fail closed for prepare/enqueue. Retain the key only on the node; no
 Traefik or guest changes. Do not run concurrent broker updates.
+
+## Guest lifetime identity upgrade (paired deployments)
+
+A guest VMID is not a lifetime identifier. New attachments and guest-agent
+tokens require a native user-managed Proxmox tag of the format
+`pveshare-id-VMID-32hex`. Generate a fresh tag on the Proxmox owner:
+
+```bash
+python3 -B /opt/pveshare-api/guest_identity.py new-tag VMID
+```
+
+Add the single printed tag in the guest's Proxmox UI (keep unrelated tags).
+Remove any previous Share Manager identity tag before adding a new one.
+The marker contains no secret. Only the trusted PVE configuration is read;
+the identity is a SHA-256 digest of guest type, VMID, tag, and VM generation
+ID where available. It does not contain node name or IP and may survive
+normal intra-cluster migration. Do not edit the tag during migration.
+
+### Existing standalone deployment
+
+After the previous queue approval update, run:
+
+```bash
+git pull --ff-only
+bash deploy/update-guest-identity.sh CTID
+```
+
+The updater pauses management ingress and queue worker, refuses active or
+uncertain operations, backs up code and guest-agent enrollment state, and
+installs the node and CT payload. It pauses at RESUME so the operator can
+adopt existing attachments from a second root terminal. No guest, device,
+mount, credentials, paired trust or admin password is changed. Existing
+unbound records remain visible but attachment changes and automatic
+registration are blocked. Native guest startup is not vetoed.
+
+For each original guest, add its fresh tag in Proxmox, then adopt each
+existing attachment on its current owner:
+
+```bash
+python3 -B /opt/pveshare-api/attachment_manager.py list
+python3 -B /opt/pveshare-api/guest_identity.py adopt ATTACHMENT_ID
+```
+
+Adoption requires explicit per-attachment confirmation, paused local
+management/worker services, and no active broker instances. In a cluster,
+pause management on ALL participating nodes and prohibit migration/native
+configuration changes during adoption. Backups are root-only. Adoption
+changes only the legacy record and desired attachment revision, invalidating
+previous queue requests. Stale already-bound records cannot be rebound:
+retain for operator review and explicitly remove/recreate only after
+independently verifying native mappings and devices. Never paste an old
+marker into a replacement guest to recover the binding.
+
+Return to the update terminal and type RESUME. In the WebUI rotate legacy
+guest tokens and review/reapply their automatic/manual/read-only policies.
+The legacy token schema is readable but all unbound old tokens are refused;
+policy inheritance across a changed instance is deliberately disabled.
+Existing guest mounts are not removed by the token rotation.
+
+New installations use the same guest identity module automatically. Before
+creating a new attachment, generate/add a tag as above. The WebUI validates
+the selected identity again during creation, and the root worker and local
+CLI verify it before effects, including native guest operations. No
+background identity service or periodic full configuration scan is added.
+
+### Cluster update
+
+Stop the WebApp first and pause all management, migration and native guest
+changes. Run `bash deploy/update-guest-identity.sh --node-only` on every
+participating node; each leaves its management services stopped. Adopt
+existing attachments on their owner while all services are paused. Once
+every node is updated, start the three project units on each node:
+
+```bash
+systemctl start pveshare-write-broker.socket pveshare-api.service pveshare-queue-worker.service
+```
+
+Then `bash deploy/update-guest-identity.sh --web-only CTID` on the WebApp
+host. The cluster guest-agent lookup uses the trusted anchor roster, then
+fetches owner-local configuration and verifies the instance. The agent uses
+the same token on normal migration; unavailable anchor/owner or changed
+identity fails closed. Cluster agent support has not been live validated.
+
+### Lifecycle limitations
+
+PVE administrators can copy tags or restore them from a backup. A clone
+to a different VMID cannot use the source tag; a same-VMID restore that
+reproduces the exact tag and VM generation ID (or an LXC restore with the
+same tag) cannot reliably be distinguished by this marker alone. Before
+restoring/replacing a guest, pause Share Manager, remove the old reserved
+tag from the restored configuration, and review/remove inherited native
+mount devices/mappings and old attachment records before allowing
+Share Manager operations. Use a fresh tag and new definitions; revoke old
+guest tokens. This is not a native lifecycle hook and cannot prevent mounts
+that PVE itself restores. Native concurrent lifecycle changes are not
+serialized by our independent locks; do not race them with management
+operations. No guest startup veto is introduced.
+
+Use the new coordinated updater, not the historical
+`update-attachment-placement.sh` or `update-guest-agent.sh` payload
+wrappers for this release. No live tests were executed for this update.

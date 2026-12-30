@@ -21,6 +21,7 @@ import time
 import config_manager as cm
 import credential_guard
 import attachment_manager as am
+import guest_identity as gi
 import attachment_apply
 import cluster_catalog as cc
 import cluster_transaction as ct
@@ -44,7 +45,7 @@ COMMANDS = {
     "guest-catalog": set(),
     "guest-agent-config": {"vmid"},
     "set-attachment-nodes": {"attachment_id", "expected_revision", "nodes"},
-    "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
+    "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path", "guest_instance"},
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
@@ -85,6 +86,8 @@ def validate(message):
     if "expected_revision" in message:
         rev = message["expected_revision"]
         need(type(rev) is int and 1 <= rev < 2**53-1, "invalid-revision")
+    if "guest_instance" in message:
+        need(cm.matches(gi.INSTANCE,message["guest_instance"]),"invalid-guest-instance")
     if "vmid" in message:
         need(cm.matches(am.VMID,message["vmid"]),"invalid-guest-id")
     if "nodes" in message:
@@ -127,7 +130,7 @@ def resolve_guest(message, roster, eligible):
     need(item is not None and item[0] in eligible,"guest-not-found-or-owner-unverified")
     if "guest_type" in message:
         need(message["guest_type"]==item[1],"guest-type-mismatch")
-    return {"vmid":message["vmid"],"node":item[0],"type":item[1]}
+    return {"vmid":message["vmid"],"node":item[0],"type":item[1],"guest_instance":gi.lookup(item[0],item[1],message["vmid"])}
 
 
 def agent_native_json(args):
@@ -138,13 +141,15 @@ def agent_native_json(args):
     return cm.strict_json(result.stdout,cm.MAX_DOCUMENT)
 
 
-def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json):
-    """Standalone owner-scoped metadata; never call full inventory or guest agent."""
+def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json,eligible=None):
+    """Owner- and instance-scoped metadata; no guest execution."""
     roster=owners()
     need(roster.get(vmid)==(node,"vm"),"agent-guest-unverified")
+    instance=gi.current(node,"vm",vmid)
+    eligible={node} if eligible is None else eligible
     records=attachments()
     shares=catalog()
-    selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm"]
+    selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm" and r.get("guest_instance")==instance]
     need(len(selected)<=64,"agent-attachment-limit")
     # Native current config is distinct from the merged pending configuration.
     config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
@@ -160,7 +165,7 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
         state="waiting"
         if not item["desired_attached"]:
             state="detached"
-        elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,{node}) is not None and tags.count(tag)==1:
+        elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,eligible) is not None and tags.count(tag)==1:
             try:
                 mapping=native(["/cluster/mapping/dir/"+tag])
                 maps=mapping["map"]
@@ -179,18 +184,19 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
         result.append({"id":item["id"],"name":share["name"] if share else "share",
             "tag":tag,"guest_path":item["guest_path"] or "/mnt/share-"+item["id"],
             "device_state":state,"revision":item["revision"]})
-    need(roster==owners() and records==attachments() and shares==catalog(),
+    need(roster==owners() and records==attachments() and shares==catalog() and gi.current(node,"vm",vmid)==instance,
          "agent-catalog-changed")
-    return {"vmid":vmid,"attachments":result}
+    return {"vmid":vmid,"guest_instance":instance,"attachments":result}
 
 
 
 def attachment_record(message, node, roster, eligible):
     guest=resolve_guest(message,roster,eligible)
     need(guest["node"]==node,"guest-owner-not-local")
+    need(cm.matches(gi.INSTANCE,guest["guest_instance"]) and message["guest_instance"]==guest["guest_instance"],"guest-instance-marker-required-or-changed")
     placement = {"allowed_nodes":sorted(message["nodes"])} if "nodes" in message else {}
     return am.validate({**placement,"schema_version":1,"revision":1,"id":message["attachment_id"],
-        "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],
+        "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],"guest_instance":guest["guest_instance"],
         "subdir":message["subdir"],"guest_path":message["guest_path"],
         "desired_attached":False,"startup_enabled":False})
 
@@ -489,7 +495,11 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
-    if cmd in ("attachment-power-state","guest-agent-config"):
+    if cmd=="guest-agent-config":
+        result=guest_agent_config(scope.node,message["vmid"],attachments,catalog,owners,eligible=scope.members)
+        need(read_scope()==scope,"cluster-scope-changed")
+        return result
+    if cmd=="attachment-power-state":
         raise cm.ConfigError("guest-power-operation-unsupported")
     if cmd == "resolve-guest":
         return {"guest":resolve_guest(message,owners(),scope.members)}
