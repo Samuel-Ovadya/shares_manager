@@ -6,6 +6,9 @@ The network-facing HTTP integration must explicitly enable this separate socket.
 All queue effects remain executed by the existing independent worker.
 """
 import json
+import hashlib
+import hmac
+import stat
 from contextlib import ExitStack
 import os
 import pwd
@@ -589,11 +592,56 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
     return {"share":public_record(result["share"])}
 
 
+APPROVAL_KEY = Path("/etc/pveshare-api/queue-approval.key")
+APPROVAL_WINDOW = 300
+
+
+def approval_key():
+    # Dedicated root-only key, independent of the transport token and TLS key.
+    fd = os.open(APPROVAL_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and
+             stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1 and
+             st.st_size == 32, "unsafe-queue-approval-key")
+        key = f.read(33)
+        need(len(key) == 32, "invalid-queue-approval-key")
+        return key
+
+
+def approval_mac(key, request, window):
+    payload = ("pveshare-web-approval-v1:" + str(window) + ":" + q.digest(request)).encode("ascii")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
 def production_dispatch(message):
+    # Bind browser preparation to the root broker without changing the
+    # persisted queue format or the local root CLI/worker digest contract.
+    if not isinstance(message, dict):
+        raise cm.ConfigError("invalid-command")
+    cmd = message.get("command")
+    preparing = isinstance(cmd, str) and cmd in (
+        "prepare-action", "prepare-attachment-action", "prepare-preview", "prepare-startup-apply")
+    if cmd == "enqueue":
+        req = q.validate_request(message.get("request"))
+        supplied = message.get("approval_digest")
+        need(cm.matches(q.SHA, supplied), "explicit-approval-required")
+        key = approval_key()
+        window = int(time.time()) // APPROVAL_WINDOW
+        need(any(hmac.compare_digest(supplied, approval_mac(key, req, w))
+                 for w in (window, window - 1)), "explicit-approval-required")
+        message = {**message, "approval_digest": q.digest(req)}
+    elif preparing:
+        key = approval_key()
     # This gate must be deliberately enabled on a reviewed cluster installation.
     if os.environ.get("PVESHARE_CLUSTER_CATALOG")=="1" and cc.scope().mode=="clustered":
-        return cluster_metadata(message,effects=os.environ.get("PVESHARE_CLUSTER_EFFECTS")=="1")
-    return dispatch(message)
+        result = cluster_metadata(message,effects=os.environ.get("PVESHARE_CLUSTER_EFFECTS")=="1")
+    else:
+        result = dispatch(message)
+    if preparing:
+        req = result["request"]
+        result = {**result, "approval_digest": approval_mac(key, req, int(time.time()) // APPROVAL_WINDOW)}
+    return result
 
 
 def read_message(conn):

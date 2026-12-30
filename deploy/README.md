@@ -766,3 +766,22 @@ The fresh installer now includes the guest-agent bundle and machine-origin
 configuration, node invitation registry and administrator password setup.
 Cluster guest-agent operations remain unsupported until guest lifetime identity
 and migration authorization are implemented. No guest startup veto is added.
+
+
+### Queue preparation attestation
+
+On **each existing paired node**, while management is paused, run
+`bash deploy/update-queue-approval.sh` from the same reviewed checkout.
+It creates a dedicated root-only 32-byte key, backs up the broker and replaces
+only the socket-activated web-write broker. Fresh installs create the key
+automatically. Previously prepared browser approvals must be prepared again;
+persisted operations and local root CLI/worker digests are unchanged.
+
+Browser queue preparation now returns a broker-issued HMAC over the canonical
+request digest and a five-minute time window. Enqueue accepts the current or
+previous window (maximum validity ten minutes) and converts the verified
+approval back to the internal queue digest. This proves the broker prepared
+the exact request, not that a human clicked a button. Existing authorization,
+revision and queue deduplication checks still apply. Missing or unsafe key
+files fail closed for prepare/enqueue. Retain the key only on the node; no
+Traefik or guest changes. Do not run concurrent broker updates.

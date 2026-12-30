@@ -135,6 +135,12 @@ if [[ ! -e /mnt/nas && ! -L /mnt/nas ]]; then install -d -m 0755 /mnt/nas; fi
 [[ -d /mnt/nas && ! -L /mnt/nas && $(stat -c %u /mnt/nas) == 0 ]] || die 'Unsafe canonical mount parent'
 install -d -m 0755 /opt/pveshare-api
 install -d -m 0700 /etc/share_manager /etc/share_manager/shares /etc/share_manager/credentials /etc/pveshare-api
+# Root broker approval attestation; never copy this key into the WebApp.
+python3 -I - <<'PYKEY'
+import os
+with open("/etc/pveshare-api/queue-approval.key", "xb") as f:
+    f.write(os.urandom(32))
+PYKEY
 if [[ $node_only == 0 ]]; then
   mkdir -p /etc/pve/share-manager/{shares,attachments,attachment-definitions,operations}
 fi
