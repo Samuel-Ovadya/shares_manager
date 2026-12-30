@@ -3,7 +3,7 @@
 import {readFileSync,writeFileSync,renameSync,unlinkSync,openSync,closeSync,fstatSync,constants,lstatSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {isIP} from 'node:net';
-import {X509Certificate,randomBytes,createHash} from 'node:crypto';
+import {X509Certificate,randomBytes,createHash,verify} from 'node:crypto';
 import {DemandCollector,loadPairedTrust,requestPairedNode,validateConfig} from './node-client.mjs';
 const NODE=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/, HEX=/^[a-f0-9]{64}$/;
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
@@ -27,9 +27,9 @@ function protectedRead(path,uid,mask,max){
     return JSON.parse(readFileSync(fd,'utf8'));
   }finally{closeSync(fd);}
 }
-function save(path,rows){
+function save(path,rows,addresses){
   const tmp=path+'.'+randomBytes(16).toString('hex')+'.tmp';
-  try{writeFileSync(tmp,JSON.stringify({schema_version:1,nodes:rows})+'\n',{flag:'wx',mode:0o600,flush:true});renameSync(tmp,path);}
+  try{writeFileSync(tmp,JSON.stringify({schema_version:2,nodes:rows,addresses})+'\n',{flag:'wx',mode:0o600,flush:true});renameSync(tmp,path);}
   finally{try{unlinkSync(tmp);}catch(e){if(e.code!=='ENOENT')throw e;}}
 }
 function identity(row){
@@ -49,44 +49,57 @@ function sameRoster(a,b){
 export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/lib/pveshare-web'){
   const setup=protectedRead(resolve(configDir,'node-enrollment.json'),0,0o022,8192);
   if(!exact(setup,'allowed_cidrs,endpoint,schema_version')||setup.schema_version!==1||typeof setup.endpoint!=='string'||
-     !Array.isArray(setup.allowed_cidrs)||!setup.allowed_cidrs.length||setup.allowed_cidrs.length>8)fail('invalid-node-enrollment-setup');
+     !Array.isArray(setup.allowed_cidrs)||setup.allowed_cidrs.length>8)fail('invalid-node-enrollment-setup');
   const url=new URL(setup.endpoint);
   if(url.protocol!=='https:'||url.origin!==setup.endpoint)fail('invalid-node-enrollment-endpoint');
   const ranges=setup.allowed_cidrs.map(range);
-  const allowed=host=>privateIP(ipv4(host))&&ranges.some(([n,b])=>within(ipv4(host),n,b));
+  const allowed=host=>privateIP(ipv4(host))&&(!ranges.length||ranges.some(([n,b])=>within(ipv4(host),n,b)));
   const raw=protectedRead(resolve(configDir,'nodes.json'),0,0o022,65536);
   if(raw.transport!=='paired-https'||raw.enable_writes!==true||raw.registration?.enabled===true)fail('paired-write-transport-required');
   const fixed=validateConfig(raw),fixedTrust=loadPairedTrust(configDir,fixed.nodes);
   const state=lstatSync(stateDir);
   if(!state.isDirectory()||state.uid!==process.getuid()||state.mode&0o077)fail('unsafe-node-enrollment-state');
   const path=resolve(stateDir,'paired-registered-nodes.json');
-  let rows=[];
+  let rows=[],addresses=[];
   try{
     const d=protectedRead(path,process.getuid(),0o077,128*1024);
-    if(!exact(d,'nodes,schema_version')||d.schema_version!==1||!Array.isArray(d.nodes)||d.nodes.length>8)fail('invalid-paired-registry');
+    if(!obj(d)||!Array.isArray(d.nodes)||d.nodes.length>8)fail('invalid-paired-registry');
+    if(d.schema_version===1&&exact(d,'nodes,schema_version'))addresses=[];
+    else if(d.schema_version===2&&exact(d,'addresses,nodes,schema_version')&&Array.isArray(d.addresses)&&d.addresses.length<=8)addresses=d.addresses;
+    else fail('invalid-paired-registry');
     rows=d.nodes;
   }catch(e){if(e.code!=='ENOENT')throw e;}
-  function build(candidate){
+  function build(candidate,overrides=addresses){
     const trust=new Map(fixedTrust),pins=new Set([...trust.values()].map(x=>x.fingerprint)),tokens=new Set([...trust.values()].map(x=>x.token));
     const endpoints=[...fixed.nodes];
     for(const row of candidate){
-      if(!exact(row,'certificate,host,node,port,token')||typeof row.node!=='string'||!NODE.test(row.node)||row.port!==9080||!allowed(row.host)||trust.has(row.node))fail('invalid-paired-registry');
+      if(!exact(row,'certificate,host,node,port,token')||typeof row.node!=='string'||!NODE.test(row.node)||row.port!==9080||!privateIP(ipv4(row.host))||trust.has(row.node))fail('invalid-paired-registry');
       const id=identity(row);
       if(pins.has(id.fingerprint)||tokens.has(id.token))fail('duplicate-node-trust');
       trust.set(row.node,id);pins.add(id.fingerprint);tokens.add(id.token);
       endpoints.push({node:row.node,host:row.host,port:row.port});
     }
-    const config=validateConfig({anchor:fixed.anchor,nodes:endpoints});
+    const changed=new Map();
+    for(const a of overrides){
+      if(!exact(a,'host,node')||typeof a.node!=='string'||!trust.has(a.node)||changed.has(a.node)||!allowed(a.host))fail('invalid-address-override');
+      changed.set(a.node,a.host);
+    }
+    const effective=endpoints.map(n=>changed.has(n.node)?{...n,host:changed.get(n.node)}:n);
+    if(effective.some(n=>!fixedTrust.has(n.node)&&!allowed(n.host)))fail('dynamic-node-address-outside-policy');
+    if(new Set(effective.map(n=>n.host)).size!==effective.length)fail('duplicate-node-address');
+    const config=validateConfig({anchor:fixed.anchor,nodes:effective});
     return {config,trust,collector:new DemandCollector(config,(e,k)=>requestPairedNode(e,k,trust.get(e.node)))};
   }
   let current=build(rows),busy=false,writeEvidence=new Map();
-  const tickets=new Map(), ttl=10*60*1000;
+  const tickets=new Map(), challenges=new Map(), ttl=10*60*1000;
+  const challengeTtl=60000;
+  function sweepChallenges(){const now=Date.now();for(const [n,c] of challenges)if(c.until<=now)challenges.delete(n);}
   function sweep(){const now=Date.now();for(const [key,t] of tickets)if(t.until<=now)tickets.delete(key);}
   function revokeTickets(node){for(const [key,t] of tickets)if(t.node===node)tickets.delete(key);}
-  function replace(next){const candidate=build(next);save(path,next);rows=next;current=candidate;writeEvidence=new Map();}
+  function replace(next,overrides=addresses){const candidate=build(next,overrides);save(path,next,overrides);rows=next;addresses=overrides;current=candidate;writeEvidence=new Map();}
   async function anchorEvidence(node){
     let a;
-    try{a=await requestPairedNode(fixed.nodes.find(n=>n.node===fixed.anchor),'base',fixedTrust.get(fixed.anchor),{timeoutMs:12000});}
+    try{a=await requestPairedNode(current.config.nodes.find(n=>n.node===fixed.anchor),'base',fixedTrust.get(fixed.anchor),{timeoutMs:12000});}
     catch{fail('anchor-unavailable',503);}
     if(a.mode!=='clustered'||!a.membership.quorate||!Object.hasOwn(a.membership.nodes,node)||a.membership.nodes[node]!==true)fail('node-not-in-current-quorate-roster',409);
     return a;
@@ -113,7 +126,8 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
     status(node){
       sweep();
       return {state:fixedTrust.has(node)?'paired':current.trust.has(node)?'enrolled':[...tickets.values()].some(t=>t.node===node)?'pending':'not-enrolled',
-        managed:rows.some(r=>r.node===node)};
+        managed:rows.some(r=>r.node===node),host:current.config.nodes.find(n=>n.node===node)?.host??null,
+        ...(current.trust.has(node)?{endpoint:setup.endpoint}:{})};
     },
     async admin(m){
       if(!obj(m)||typeof m.node!=='string'||!NODE.test(m.node)||!['invite','cancel','revoke'].includes(m.action)||
@@ -125,7 +139,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
         if(m.action==='cancel'){revokeTickets(m.node);return {ok:true};}
         if(m.action==='revoke'){
           if(!rows.some(r=>r.node===m.node))fail('not-managed-enrollment',409);
-          replace(rows.filter(r=>r.node!==m.node));revokeTickets(m.node);return {ok:true};
+          replace(rows.filter(r=>r.node!==m.node),addresses.filter(a=>a.node!==m.node));revokeTickets(m.node);challenges.delete(m.node);return {ok:true};
         }
         if(current.trust.has(m.node)||current.config.nodes.length>=8||!allowed(m.host)||
            current.config.nodes.some(n=>n.host===m.host))fail('enrollment-target-not-allowed',409);
@@ -137,6 +151,52 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
         const token=randomBytes(32).toString('hex'),until=Date.now()+ttl;
         tickets.set(digest(token),{node:m.node,host:m.host,until});
         return {ok:true,token,endpoint:setup.endpoint,expires_at:new Date(until).toISOString()};
+      }finally{busy=false;}
+    },
+    addressChallenge(m){
+      if(!exact(m,'node')||typeof m.node!=='string'||!NODE.test(m.node))fail('invalid-address-challenge');
+      sweepChallenges();
+      // Unknown identities receive disposable nonces, never stored.
+      if(!current.trust.has(m.node))return {ok:true,nonce:randomBytes(32).toString('hex')};
+      let c=challenges.get(m.node);
+      if(!c){c={nonce:randomBytes(32).toString('hex'),until:Date.now()+challengeTtl};challenges.set(m.node,c);}
+      return {ok:true,nonce:c.nonce};
+    },
+    async announceAddress(m){
+      if(!exact(m,'host,node,nonce,signature')||typeof m.node!=='string'||!NODE.test(m.node)||
+         typeof m.nonce!=='string'||!HEX.test(m.nonce)||typeof m.signature!=='string'||
+         !/^(?:[0-9a-f]{2}){64,1024}$/.test(m.signature)||!allowed(m.host))fail('invalid-address-announcement');
+      sweepChallenges();
+      const c=challenges.get(m.node),id=current.trust.get(m.node),old=current.config.nodes.find(n=>n.node===m.node);
+      if(!c||c.nonce!==m.nonce||!id||!old)fail('invalid-address-proof',401);
+      const signed=['pveshare-node-address-v1',setup.endpoint,m.node,m.host,m.nonce,''].join('\n');
+      let valid=false;
+      try{valid=verify('sha256',Buffer.from(signed,'utf8'),new X509Certificate(id.ca).publicKey,Buffer.from(m.signature,'hex'));}
+      catch{}
+      if(!valid)fail('invalid-address-proof',401);
+      if(busy)fail('enrollment-busy',429);
+      busy=true;challenges.delete(m.node); // consume verified proof before any network access
+      try{
+        if(old.host===m.host)return {ok:true,node:m.node,host:m.host,changed:false};
+        sweep();
+        if(current.config.nodes.some(n=>n.node!==m.node&&n.host===m.host)||
+           [...tickets.values()].some(t=>t.node!==m.node&&t.host===m.host))fail('address-already-in-use',409);
+        const next=[...addresses.filter(a=>a.node!==m.node),{node:m.node,host:m.host}];
+        build(rows,next); // validate destination and uniqueness before dialing
+        let candidate;
+        try{candidate=await requestPairedNode({...old,host:m.host},'base',id,{timeoutMs:12000});}
+        catch{fail('node-identity-unverified-at-new-address',409);}
+        if(m.node===fixed.anchor){
+          // The anchor's existing key is the trust root; permit standalone only
+          // when there are no other enrolled/configured nodes.
+          if(!(candidate.mode==='standalone'&&current.config.nodes.length===1)&&
+             !(candidate.mode==='clustered'&&candidate.membership.quorate&&candidate.membership.nodes[m.node]===true))fail('anchor-membership-unverified',409);
+        }else{
+          const anchor=await anchorEvidence(m.node);
+          if(!sameRoster(anchor,candidate)||anchor.catalog_fingerprint!==candidate.catalog_fingerprint||
+             anchor.attachment_catalog.fingerprint!==candidate.attachment_catalog.fingerprint)fail('node-cluster-evidence-mismatch',409);
+        }
+        replace(rows,next);return {ok:true,node:m.node,host:m.host,changed:true};
       }finally{busy=false;}
     },
     async redeem(header,m){

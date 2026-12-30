@@ -355,9 +355,9 @@ after retaining private evidence, and restart the WebApp. Restore the legacy
 mode only on the original trusted private network. Review all nodes together
 before reopening ingress. No automatic rollback.
 
-Optional online invitations are described below. Pending: authenticated endpoint
-refresh, node UUID lifecycle management, persistent reverse machine credentials,
-automatic certificate/token rotation, and coordinated cluster migration support.
+Optional online invitations and signed endpoint refresh are described below.
+Pending: automatic network-event triggering, node UUID lifecycle management,
+certificate/token rotation, and coordinated cluster migration support.
 Manual configuration changes to node endpoint addresses require operator
 review and WebApp restart. Do not use the standalone-to-cluster migration
 utility with paired transport until compatibility is implemented and validated.
@@ -424,16 +424,19 @@ fallback to the old KDF is attempted.
 Required: the existing administrator password gate and paired HTTPS transport.
 Enable on the WebApp host, using the actual private node management network:
 ```bash
-bash deploy/update-node-enrollment.sh CTID MANAGEMENT_CIDR[,CIDR...] [HTTPS_MACHINE_ORIGIN]
+bash deploy/update-node-enrollment.sh CTID [--flexible|CIDR[,CIDR...]] [HTTPS_MACHINE_ORIGIN]
 ```
-Use one or more private IPv4 CIDRs (/16–/32); narrow the ranges to the node
-management network. If the HTTPS origin is omitted the script reuses the
+Flexible mode (new-install default) accepts RFC1918 private IPv4 destinations
+only; strict mode accepts one or more explicitly configured private IPv4 CIDRs
+(/16–/32). Existing policy is preserved unless a new policy is supplied explicitly.
+If the HTTPS origin is omitted the script reuses the
 existing guest-agent HTTPS endpoint. The same Traefik machine router must
 forward to CT port 8081; if no guest router exists, configure a dedicated
 TLS router to that port. The browser router remains on port 8080 and retains
 its authentication. Do not bypass browser authentication. The machine endpoint
 must allow bearer requests without interactive Traefik authentication; the
-only new machine route is POST /api/v1/nodes/enrollment/redeem. Guest routes
+new machine routes include POST /api/v1/nodes/enrollment/redeem and the
+signed address challenge/announcement endpoints below. Guest routes
 and credentials remain separate. No additional process or database.
 
 The WebUI Nodes table shows Paired, Enrolled, Invitation pending or Not
@@ -486,9 +489,9 @@ a dynamic node immediately removes its trust and routing for future requests;
 it does not cancel in-flight operations, remove catalog assignments, stop guests,
 or unmount shares. A revoked node still in the roster may be invited again only
 by an administrator. Revoke trust before decommissioning; fixed anchor revocation,
-automatic authenticated IP updates, credential rotation and standalone-to-cluster
-conversion remain separate work. Existing configured names cannot be
-re-enrolled at a different IP through this initial invitation workflow.
+credential rotation and standalone-to-cluster conversion remain separate work.
+Existing configured names cannot be re-enrolled through invitations, but may
+refresh their addresses using their existing certificate key as documented below.
 
 Recovery: keep management ingress paused, restore the backed-up WebApp code and
 configuration together while stopped. Preserve the dynamic state file and private
@@ -497,3 +500,75 @@ silently fall back to HTTP or delete state. Review enrolled nodes before rollbac
 Never run legacy migration or deployment utilities over an enabled paired registry
 without checking their compatibility. This feature has only been statically
 reviewed; multi-node deployment and actual enrollment have not been live-tested.
+
+
+## Signed node address refresh and optional CIDRs
+
+Update the WebApp payload with the same enrollment updater. Existing strict
+policy is preserved when no policy argument is supplied:
+```bash
+bash deploy/update-node-enrollment.sh CTID
+```
+To explicitly switch to flexible mode:
+```bash
+bash deploy/update-node-enrollment.sh CTID --flexible
+```
+To switch to strict mode or change the allowlist:
+```bash
+bash deploy/update-node-enrollment.sh CTID CIDR[,CIDR...]
+```
+The updater shows the policy change and asks for ENABLE, retains the existing
+HTTPS machine origin, and refuses a policy that excludes saved effective
+dynamic node addresses or trusted address overrides. Fixed original root
+endpoints remain explicitly trusted; all new announcements must satisfy the
+selected policy. Flexible mode allows RFC1918 IPv4 only, not public, loopback,
+link-local, or CGNAT addresses. Strict mode is additional SSRF defense; both
+modes still require cryptographic authentication and pinned TLS verification.
+Use Tailscale subnet routing or equivalent private routing as appropriate.
+No additional ports or services are required.
+
+In Nodes → Manage enrollment, the WebUI displays the currently registered
+address and a copyable command. On an existing paired/enrolled Proxmox node,
+from the repository:
+```bash
+bash deploy/announce-paired-node-address.sh https://your-machine-origin NEW_LOCAL_IP
+```
+The new management IPv4 must already be configured on that host; the helper
+does not edit network interfaces or routes. If the local API bind changes,
+it asks for UPDATE, backs up the existing API config, changes only the bind
+and restarts only pveshare-api.service. Existing guest startup, mounts, queue,
+guest credentials, certificates, and node tokens are not modified. If the new
+address is already in api.conf, omit the optional IP argument to announce it
+without restarting the node API. If the rebind succeeds but the announcement
+fails, the WebApp retains its prior address; inspect service and route, then
+retry the helper with the configured IP. Do not restore an unreachable address
+blindly. Keep the printed root-only config backup for supervised recovery.
+
+The machine listener (existing port 8081 behind HTTPS) accepts two bounded
+POST endpoints: /api/v1/nodes/address/challenge and
+/api/v1/nodes/address/announce. The 60-second nonce is kept only in memory
+(one per enrolled node; no persistent challenge or polling). The helper signs
+the protocol version, exact machine origin, node name, proposed IPv4 and nonce
+using the existing local TLS private key through OpenSSL. The key is never
+transmitted. The WebApp verifies the signature against the currently trusted
+certificate, consumes the nonce once before any outbound request, then dials
+only the validated new IPv4 using the existing node API port, existing
+certificate pin and bearer credential. A configured anchor can recover at a
+new address using its existing key and current standalone/quorate evidence.
+Other nodes must still match the trusted anchor's current quorate cluster
+roster and catalog evidence. Conflicting addresses and invalid/expired proofs
+are refused; new routes are committed only after verification. An unchanged
+address is acknowledged without a dial. In-flight operations are not cancelled.
+Dynamic writes require a fresh dashboard observation after a registry change.
+
+Effective address overrides are saved atomically together with existing dynamic
+enrollments in registry schema version 2. The original root-paired trust
+configuration and certificates remain unchanged. Schema version 1 is accepted
+and upgraded when state changes. A rollback to the old registry code must
+restore compatible backed-up state (the updater retains a root-only registry
+backup if one existed), and may lose newer address registrations:
+pause ingress and inspect rather than downgrade silently. The update is
+node-initiated and on demand; no automatic interface-event hook is installed.
+It is suitable for an explicit network change workflow without re-enrollment.
+Credential rotation and standalone-to-cluster migration compatibility are
+separate upcoming work. No live security tests have been performed.

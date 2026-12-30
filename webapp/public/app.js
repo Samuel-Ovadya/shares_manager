@@ -801,6 +801,10 @@ function openNodeEnrollment(n,data){
   set('node-enrollment-target',n.node);
   const state=n.enrollment?.state;
   set('node-enrollment-status',state==='paired'?'Manually paired. This existing identity is protected from online replacement.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':'Not enrolled.');
+  const known=['paired','enrolled'].includes(state)&&n.enrollment?.endpoint;
+  el('node-address-row').hidden=!known;
+  set('node-current-address',known?'Current API address: '+n.enrollment.host:'');
+  el('node-address-command').value=known?'bash deploy/announce-paired-node-address.sh '+shellQuote(n.enrollment.endpoint)+' NEW_LOCAL_IP':'';
   el('node-enrollment-ip-row').hidden=['paired','enrolled'].includes(state);
   el('node-enrollment-ip').value='';
   el('node-enrollment-invite').hidden=['paired','enrolled'].includes(state);
@@ -852,8 +856,9 @@ async function nodeEnrollmentChange(action){
 for(const action of ['invite','cancel','revoke'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
 el('node-enrollment-close').addEventListener('click',()=>el('node-enrollment-dialog').close());
 el('node-enrollment-dialog').addEventListener('close',()=>{
-  nodeEnrollmentTarget=null;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+  nodeEnrollmentTarget=null;el('node-address-command').value='';el('node-address-row').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
 });
+el('node-address-copy').addEventListener('click',async()=>{const field=el('node-address-command');try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied. Replace NEW_LOCAL_IP with the node address.');}catch{field.select();}});
 for(const id of ['token','command'])el('node-enrollment-copy-'+id).addEventListener('click',async()=>{
   const field=el('node-enrollment-'+id);
   try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied.');}
