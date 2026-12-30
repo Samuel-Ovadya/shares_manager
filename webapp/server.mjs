@@ -2,7 +2,7 @@
 // No persistent SMB secrets, private node evidence, or dynamic destination from the browser.
 import http from 'node:http';
 import {readFileSync,lstatSync,openSync,fstatSync,closeSync,constants,writeFileSync,renameSync,unlinkSync} from 'node:fs';
-import {randomBytes,scrypt,timingSafeEqual,createHash} from 'node:crypto';
+import {randomBytes,pbkdf2,timingSafeEqual,createHash} from 'node:crypto';
 import {promisify} from 'node:util';
 import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
@@ -78,12 +78,12 @@ export function loadCollector(configDir='/etc/pveshare-web') {
 
 // Optional single-password operator authentication. Root enables the gate;
 // only the password verifier is persisted, never passwords or sessions.
-const derive=promisify(scrypt), COOKIE='pveshare_admin';
+const derive=promisify(pbkdf2), COOKIE='pveshare_admin';
 const hex64=/^[0-9a-f]{64}$/, hex32=/^[0-9a-f]{32}$/;
 const authFail=(message,status=400)=>Object.assign(Error(message),{status});
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const validPassword=p=>typeof p==='string'&&Buffer.byteLength(p,'utf8')>=12&&Buffer.byteLength(p,'utf8')<=256&&!p.includes('\0');
-const kdf=(password,salt)=>derive(password,Buffer.from(salt,'hex'),32,{N:32768,r:8,p:3,maxmem:64*1024*1024});
+const kdf=(password,salt)=>derive(password,Buffer.from(salt,'hex'),600000,32,'sha256');
 function readProtected(path,uid,mask,max){
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
@@ -94,7 +94,7 @@ function readProtected(path,uid,mask,max){
 }
 function loadVerifier(path){
   const d=JSON.parse(readProtected(path,process.getuid(),0o077,1024));
-  if(!obj(d)||Object.keys(d).sort().join(',')!=='hash,salt,schema_version'||d.schema_version!==1||
+  if(!obj(d)||Object.keys(d).sort().join(',')!=='hash,salt,schema_version'||d.schema_version!==2||
      typeof d.salt!=='string'||!hex32.test(d.salt)||typeof d.hash!=='string'||!hex64.test(d.hash))throw Error('invalid-admin-verifier');
   return d;
 }
@@ -160,7 +160,7 @@ export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/p
       if(Object.keys(d).sort().join(',')!==(action==='login'?'password':'current_password,new_password'))throw authFail('invalid-request');
       if(action==='change'&&!validPassword(d.new_password))throw authFail('new-password-must-be-12-to-256-bytes');
       if(busy||Date.now()<blockedUntil)throw authFail('authentication-busy-retry-later',429);
-      // Acquire the global KDF slot before yielding; a single worker prevents memory amplification.
+      // Acquire the global KDF slot before yielding; one password derivation at a time bounds CPU use.
       busy=true;
       try{
         const p=action==='login'?d.password:d.current_password;
@@ -174,7 +174,7 @@ export function loadAdminAuth(configDir='/etc/pveshare-web',stateDir='/var/lib/p
         if(action==='change'){
           if(!session(req,false))throw authFail('authentication-required',401);
           const salt=randomBytes(16).toString('hex'), hash=(await kdf(d.new_password,salt)).toString('hex');
-          const next={schema_version:1,salt,hash};
+          const next={schema_version:2,salt,hash};
           saveVerifier(path,next);verifier=next;sessions.clear();cookie(res,'',secure);
           return {ok:true};
         }

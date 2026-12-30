@@ -377,13 +377,13 @@ is forgotten. The WebApp will restart; no node services, guest mounts, guest
 tokens, share credentials or Traefik configuration are changed.
 
 The root-owned marker `/etc/pveshare-web/admin-auth.enabled` requires the
-gate at startup. A service-owned, mode-0600 salt and scrypt verifier at
+gate at startup. A service-owned, mode-0600 salt and PBKDF2-HMAC-SHA256 verifier (600,000 iterations) at
 `/var/lib/pveshare-web/admin-password.json` persist across restarts and CT
 migration. Missing/malformed verifier with marker present refuses startup.
 There are no persisted browser sessions: password changes, process restarts
 and root resets invalidate all sessions. At most 32 sessions; 30-minute idle
 and 12-hour absolute server-side expiration. Five incorrect password attempts
-cause a 60-second global cooldown; only one scrypt operation runs at a time.
+cause a 60-second global cooldown; only one password derivation runs at a time.
 The global bound trades potential login denial of service for homelab resource
 protection. Dashboard polling counts as activity. The browser cookie is
 HttpOnly, SameSite Strict, and Secure for sessions issued from configured HTTPS
@@ -410,3 +410,10 @@ stopped. Rolling back to a revision without the password gate re-exposes direct
 management access: restrict ingress first; never silently downgrade. Keep
 private backups protected and remove obsolete verifier copies when no longer
 needed. This implementation has not been live-tested.
+
+For low-memory LXC deployments, preflight origin validation runs on the Proxmox
+host rather than starting a second Node.js process inside the CT. Preliminary
+container commands have a 15-second timeout and progress messages. The initial
+experimental scrypt verifier format (schema 1) requires a root-assisted password
+reset to upgrade to the low-memory verifier format (schema 2); no automatic
+fallback to the old KDF is attempted.

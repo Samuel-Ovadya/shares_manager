@@ -8,17 +8,25 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
   echo 'Usage: bash deploy/update-web-admin-auth.sh CTID [--reset-password]' >&2; exit 2;
 }
 ct=$1; reset=${2:-}
+echo '[1/4] Verifying repository and container identity...'
 sha256sum --quiet -c deploy/SHA256SUMS
-conf=$(pct config "$ct")
+conf=$(timeout 15s pct config "$ct")
 grep -qx 'tags: pveshare-web-bootstrap' <<<"$conf"
 grep -qx 'hostname: pveshare-web' <<<"$conf"
 grep -qx 'unprivileged: 1' <<<"$conf"
-[[ $(pct status "$ct") == 'status: running' ]]
+[[ $(timeout 15s pct status "$ct") == 'status: running' ]]
 dashboard=/opt/pveshare-web/dashboard
 marker=/etc/pveshare-web/admin-auth.enabled
 state=/var/lib/pveshare-web/admin-password.json
 files=(server.mjs public/index.html public/app.js public/style.css)
-pct exec "$ct" -- sh -ec '
+check(){
+  local rc=0
+  timeout 15s pct "$@" || rc=$?
+  if [[ $rc == 124 ]]; then echo 'Container preflight timed out; no update started.' >&2; fi
+  return "$rc"
+}
+echo '[2/4] Checking container files and ownership...'
+check exec "$ct" -- sh -ec '
   for d in /opt/pveshare-web/dashboard /opt/pveshare-web/dashboard/public /etc/pveshare-web; do
     test -d "$d" && test ! -L "$d" && test "$(stat -c %u "$d")" = 0
   done
@@ -26,20 +34,39 @@ pct exec "$ct" -- sh -ec '
   test "$(stat -c "%u:%a" /var/lib/pveshare-web)" = "$(id -u pveshare-web):700"
   for f in "$@"; do test -f "$f" && test ! -L "$f" && test "$(stat -c %u "$f")" = 0; done
 ' sh "${files[@]/#/$dashboard/}"
-pct exec "$ct" -- node -e '
-  const fs=require("node:fs"), c=JSON.parse(fs.readFileSync("/etc/pveshare-web/nodes.json","utf8"));
-  const a=Object.hasOwn(c,"write_origins")?c.write_origins:[c.write_origin];
-  if(!Array.isArray(a)||a.length<1||a.length>8||a.some(x=>typeof x!=="string"||!["http:","https:"].includes(new URL(x).protocol)||new URL(x).origin!==x))process.exit(1);
+echo '[3/4] Checking browser origins on Proxmox (no extra Node.js process in CT)...'
+check exec "$ct" -- cat /etc/pveshare-web/nodes.json | python3 -I -c '
+import json,sys
+from urllib.parse import urlsplit
+c=json.load(sys.stdin)
+a=c.get("write_origins",[c.get("write_origin")])
+if not isinstance(a,list) or not 1<=len(a)<=8:
+    raise SystemExit("Invalid browser origins.")
+for x in a:
+    if not isinstance(x,str): raise SystemExit("Invalid browser origin.")
+    u=urlsplit(x)
+    if u.scheme not in ("http","https") or not u.hostname or u.username is not None or u.password is not None or u.path or u.query or u.fragment or x!=u.scheme+"://"+u.netloc:
+        raise SystemExit("Invalid browser origin.")
+    if u.port is not None and not 1<=u.port<=65535: raise SystemExit("Invalid browser port.")
+    if u.port==({"http":80,"https":443}[u.scheme]): raise SystemExit("Remove default port from browser origin.")
 '
+echo '[4/4] Checking existing password state and service...'
 enabled=no
-if pct exec "$ct" -- test -e "$marker"; then
-  pct exec "$ct" -- sh -ec 'test ! -L "$1" && test "$(stat -c "%u:%a" "$1")" = 0:644 && test "$(cat "$1")" = 1; test -f "$2" && test ! -L "$2" && test "$(stat -c "%u:%a" "$2")" = "$(id -u pveshare-web):600"' sh "$marker" "$state"
+if check exec "$ct" -- test -e "$marker"; then
+  check exec "$ct" -- sh -ec 'test ! -L "$1" && test "$(stat -c "%u:%a" "$1")" = 0:644 && test "$(cat "$1")" = 1; test -f "$2" && test ! -L "$2" && test "$(stat -c "%u:%a" "$2")" = "$(id -u pveshare-web):600"' sh "$marker" "$state"
   enabled=yes
+  if [[ $reset != --reset-password ]]; then
+    check exec "$ct" -- cat "$state" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("schema_version")==2 else 1)' || {
+      echo 'Existing verifier is not the low-memory format. Re-run with --reset-password.' >&2; exit 1;
+    }
+  fi
 else
-  pct exec "$ct" -- sh -ec 'test ! -L "$1" && test ! -e "$2" && test ! -L "$2"' sh "$marker" "$state"
+  rc=$?
+  [[ $rc == 1 ]] || { echo 'Unable to inspect the password marker; no update started.' >&2; exit "$rc"; }
+  check exec "$ct" -- sh -ec 'test ! -L "$1" && test ! -e "$2" && test ! -L "$2"' sh "$marker" "$state"
 fi
-pct exec "$ct" -- sh -ec 'for f in "$@"; do test ! -e "$f.new" && test ! -L "$f.new"; done' sh "$marker" "$state" "${files[@]/#/$dashboard/}"
-pct exec "$ct" -- rc-service pveshare-web status
+check exec "$ct" -- sh -ec 'for f in "$@"; do test ! -e "$f.new" && test ! -L "$f.new"; done' sh "$marker" "$state" "${files[@]/#/$dashboard/}"
+check exec "$ct" -- rc-service pveshare-web status
 echo 'Pause management activity, including in-flight WebApp writes. Only the WebApp service will restart; node services and guest mounts are not modified.'
 echo 'Direct HTTP transmits passwords and session cookies without encryption; prefer the existing Traefik HTTPS URL.'
 read -rp 'Type UPDATE to proceed: ' confirm
@@ -55,8 +82,8 @@ q=getpass.getpass("Confirm password: ")
 if p!=q or not 12<=len(p.encode("utf-8"))<=256 or "\0" in p:
     raise SystemExit("Passwords must match and contain 12 to 256 UTF-8 bytes.")
 salt=secrets.token_bytes(16)
-key=hashlib.scrypt(p.encode("utf-8"),salt=salt,n=32768,r=8,p=3,maxmem=64*1024*1024,dklen=32)
-pathlib.Path(sys.argv[1]).write_text(json.dumps({"schema_version":1,"salt":salt.hex(),"hash":key.hex()})+"\n")
+key=hashlib.pbkdf2_hmac("sha256",p.encode("utf-8"),salt,600000,dklen=32)
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"schema_version":2,"salt":salt.hex(),"hash":key.hex()})+"\n")
 PY
 fi
 printf '1\n' > "$tmp/enabled"
