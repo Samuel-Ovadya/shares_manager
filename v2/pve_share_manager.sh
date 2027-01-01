@@ -41,7 +41,12 @@ require_root() {
 initialize_directories() {
     install -d -o root -g root -m 700 /etc/share_manager || return 1
     install -d -o root -g root -m 700 "$CONFIG_DIR" "$CREDENTIALS_DIR" || return 1
-    install -d -o root -g root -m 755 "$MOUNT_BASE" || return 1
+    if [[ -e "$MOUNT_BASE" || -L "$MOUNT_BASE" ]]; then
+        [[ -d "$MOUNT_BASE" && ! -L "$MOUNT_BASE" && $(stat -c %u "$MOUNT_BASE") == 0 ]] || return 1
+    else
+        [[ -d /mnt && ! -L /mnt && $(stat -c %u /mnt) == 0 ]] || return 1
+        install -d -o root -g root -m 755 "$MOUNT_BASE" || return 1
+    fi
     # /etc/pve is pmxcfs: create directories without chmod/chown.
     mkdir -p "$ATTACHMENTS_DIR" || return 1
     install -d -o root -g root -m 700 "$LOCK_DIR"
@@ -579,6 +584,25 @@ PY
 # Mount and unmount
 # ------------------------------------------------------------
 
+mount_preflight_modes() {
+    python3 -I -B - "$SCRIPT_PATH" "$SHARE_ID" "$SHARE_NAME" "$DSM_IP" "$MOUNT_POINT" "$FILE_MODE" "$DIR_MODE" <<'PYMODE'
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+import config_manager as cm
+import share_apply
+try:
+    sid,name,server,path,f,d=sys.argv[2:]
+    point=share_apply.empty_mount_path(path)
+    f,d=cm.mount_modes(sid,name,server,path,f,d)
+    point.mkdir(mode=0o755,exist_ok=True)
+    print(f,d)
+except (OSError,ValueError):
+    raise SystemExit("Unsafe mount location or unverified permission definition")
+PYMODE
+
+}
+
 mount_share_core() (
     local lock_fd
     acquire_attachment_lock lock_fd || return 1
@@ -592,23 +616,24 @@ mount_share_core() (
         err "Credentials missing for '$name'."
         return 1
     fi
-    [[ -d $MOUNT_POINT ]] || install -d -m 755 "$MOUNT_POINT" || {
-        err "Could not create mount point '$MOUNT_POINT'."
-        return 1
-    }
+    [[ "$MOUNT_POINT" == "$MOUNT_BASE"/* ]] && validate_mount_point "$MOUNT_POINT" || { err "Host mount must be under /mnt/nas."; return 1; }
     local mount_rc=0
-    mountpoint -q "$MOUNT_POINT" || mount_rc=$?
+    if [[ -e "$MOUNT_POINT" || -L "$MOUNT_POINT" ]]; then mountpoint -q "$MOUNT_POINT" || mount_rc=$?; else mount_rc=32; fi
     ((mount_rc == 0 || mount_rc == 32)) || { err "Mount inspection failed."; return 1; }
     if ((mount_rc == 0)); then
         verify_share_mount || return 1
         log "Already mounted and verified: $MOUNT_POINT"
         return 0
     fi
+    local modes
+    modes="$(mount_preflight_modes)" || return 1
+    read -r FILE_MODE DIR_MODE <<< "$modes"
+    [[ $FILE_MODE =~ ^0[0-7]{3}$ && $DIR_MODE =~ ^0[0-7]{3}$ ]] || return 1
     log "[mount] //$DSM_IP/$SHARE_NAME -> $MOUNT_POINT"
     # Shared RW presentation for all attached guest UIDs; NAS authorization
     # still uses the provisioned SMB credential. Never chmod NAS contents.
     local mount_diagnostic mount_failure=mount-failed
-    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=$FILE_MODE,dir_mode=$DIR_MODE,iocharset=utf8,vers=3.0" 2>&1)"; then
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=$FILE_MODE,dir_mode=$DIR_MODE,nosuid,nodev,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1
@@ -958,7 +983,7 @@ add_share() (
                 prompt_value "Enter mount point" mount_point "$mount_point" || return 2
             fi
         fi
-        validate_mount_point "$mount_point" || { err "Mount point must be an absolute non-root path without newlines."; return 2; }
+        [[ $mount_point == "$MOUNT_BASE"/* && $mount_point != *\\* ]] && validate_mount_point "$mount_point" || { err "Mount point must be under /mnt/nas."; return 2; }
         if ((existing)) && [[ $mount_point != "$old_mount_point" || $dsm_ip != "$DSM_IP" ]]; then
             local check_rc=0
             mountpoint -q "$old_mount_point" || check_rc=$?
@@ -1295,11 +1320,11 @@ configure_attachment() (
     }
     [[ $subdir != . ]] || subdir=""
     if [[ $type == vm && -n $guest_path ]]; then
-        validate_guest_path "$guest_path" || { err "Invalid VM guest path."; return 2; }
+        [[ $guest_path == /mnt/* && $guest_path != *\\* ]] && validate_guest_path "$guest_path" || { err "Invalid VM guest path."; return 2; }
     fi
     if [[ "$type" == lxc ]]; then
         [[ -n "$guest_path" ]] || prompt_value "Guest mount path (absolute): " guest_path || return 2
-        validate_guest_path "$guest_path" || { err "Guest path must be absolute and cannot contain commas or newlines."; return 2; }
+        [[ $guest_path == /mnt/* && $guest_path != *\\* ]] && validate_guest_path "$guest_path" || { err "Guest path must be under /mnt and cannot contain commas or newlines."; return 2; }
     fi
 
     require_local_guest "$type" "$vmid" || return 1
@@ -1374,6 +1399,7 @@ attach_configured_attachment() (
     # The subshell owns the lock FD; exit closes it without leaking a RETURN trap.
     local id="$1" guest_config="" slot="" node="" dirid="" host_path="" real_mount="" real_path="" current=""
     load_attachment "$id" || return $?
+    [[ ( $TYPE == vm && -z $GUEST_PATH ) || ( $GUEST_PATH == /mnt/* && $GUEST_PATH != *\\* ) ]] && { [[ -z $GUEST_PATH ]] || validate_guest_path "$GUEST_PATH"; } || { err "Guest mount must be under /mnt."; return 1; }
     require_local_guest "$TYPE" "$VMID" || return 1
     require_attachment_instance || return 1
     if [[ ${2:-} == --require-stopped ]]; then require_stopped_attachment_guest "$TYPE" "$VMID" || return 1; fi
@@ -1384,6 +1410,7 @@ attach_configured_attachment() (
     local saved_id="$ATTACHMENT_ID" saved_type="$TYPE" saved_vmid="$VMID" saved_share_id="$SHARE_ID" saved_subdir="${SUBDIR:-}" saved_guest_path="${GUEST_PATH:-}"
     load_share_config "$saved_share_id" || return 1
     [[ "$SHARE_ID" == "$saved_share_id" ]] || { err "Configured share identity mismatch."; return 1; }
+    [[ "$MOUNT_POINT" == "$MOUNT_BASE"/* && "$MOUNT_POINT" == "$(realpath -m -- "$MOUNT_POINT")" ]] || { err "Host share outside managed mount root."; return 1; }
     mountpoint -q "$MOUNT_POINT" || { err "Share '$SHARE_NAME' is not mounted. Run: $SCRIPT_PATH mount $SHARE_ID"; return 1; }
     verify_share_mount || { err "Refusing to attach: host mount does not contain the configured SMB share."; return 1; }
     real_mount="$(realpath -e "$MOUNT_POINT")" || return 1

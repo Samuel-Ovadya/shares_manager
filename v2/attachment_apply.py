@@ -205,6 +205,7 @@ def execute(action,node,aid,check_request,observe=watcher.observe,lock=cm.local_
             record=next((r for r in definitions() if r["id"]==aid),None)
             need(record is not None,"attachment-not-defined")
             am.validate(record)
+            need(action in am.CLEANUP_ACTIONS or am.secure_guest_path(record["guest_path"],record["type"]),"guest-path-must-be-under-mnt")
             need(am.allowed_on(record,node) or action in am.CLEANUP_ACTIONS,"guest-owner-not-allowed")
             records=cm.list_definitions(cm.DEFAULT_DIRECTORY) if shares is None else shares()
             share=next((r for r in records if r["id"]==record["share_id"]),None)

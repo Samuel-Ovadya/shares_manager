@@ -187,3 +187,17 @@ or malformed snapshots or unmount due to an API failure. Neither endpoint
 liveness check invokes Proxmox or the NAS. This control plane does not
 transport SMB data. Existing startup ordering and forced-remount behavior
 are unchanged.
+
+## Share permissions and mount boundaries
+
+Optional paired file_mode/dir_mode fields in the revisioned global share
+definition override the legacy local values at the next host mount. Mode
+updates use the existing authenticated write route, compare-and-swap
+publication and cluster transaction lock. Existing definitions without
+these fields continue using their local registration modes. No live chmod,
+remount or guest restart is triggered by saving the fields. Host mount
+preflight requires the managed /mnt/nas root, safe ancestors, an empty
+mount target and verified catalog identity. Guest paths for new attachments
+are limited to /mnt descendants; unsafe legacy records remain available
+for cleanup rather than being silently removed. The guest reconciler
+continues its stricter local root and mount ownership checks.

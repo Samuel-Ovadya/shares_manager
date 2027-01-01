@@ -9,7 +9,7 @@ import {validateConfig,loadPairedTrust,pairedOptions} from './node-client.mjs';
 
 const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
 const GUEST_READ_COMMANDS=new Set(["resolve-guest","guest-agent-config","guest-agent-catalog"]);
-const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
+const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','set-share-modes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
 export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdentity=null){

@@ -215,6 +215,9 @@ function showShareEdit(n,s,mode){
   set('share-edit-note',canEdit?'Endpoint edits require no local credentials, mounts or attachments.':
     mode==='clustered'?'Endpoint editing requires verified decommission on every assigned node; not enabled on clusters yet.':
     'Detach/remove attachments, unmount, disable startup and remove local registration before editing the endpoint.');
+  for(const id of ['share-edit-file-mode','share-edit-dir-mode','share-edit-modes-save'])el(id).disabled=true;
+  el('share-edit-file-mode').value='';el('share-edit-dir-mode').value='';
+  set('share-edit-mode-note','Loading desired permissions…');
   el('share-edit-nodes').replaceChildren();
   set('share-edit-node-note','Loading current assignments…');
   el('share-edit-nodes-save').disabled=true;
@@ -226,6 +229,10 @@ function showShareEdit(n,s,mode){
     if(!record||record.revision!==s.desired_revision)throw Error('Share changed; refresh and reopen Edit');
     const members=memberNodes(last);
     const selected=new Set(record.distribution==='selected-nodes'?Object.keys(record.nodes):members.map(x=>x.node));
+    el('share-edit-file-mode').value=record.file_mode??'';
+    el('share-edit-dir-mode').value=record.dir_mode??'';
+    for(const id of ['share-edit-file-mode','share-edit-dir-mode','share-edit-modes-save'])el(id).disabled=false;
+    set('share-edit-mode-note',record.file_mode?'Saved modes apply on next mount; live mounts unchanged.':'Using local registration modes. Enter both values to select an explicit global policy.');
     target.record=record;target.selection=selected;target.original=new Set(selected);
     const locked=new Set();
     if(record.distribution!=='selected-nodes'||mode==='standalone'||!clusterEffects){
@@ -283,6 +290,19 @@ el('share-edit-nodes-save').addEventListener('click',async()=>{
     }catch(e){throw Error('Assignment update '+(done.length?'partially saved ('+done.join('; ')+')':'not confirmed')+': '+e.message);}
   });
   if(provision)showCredentialDialog({node:available[0]},provision,false,available);
+});
+function validMode(value){return typeof value==='string'&&/^0[0-7]{3}$/.test(value);}
+el('share-edit-modes-save').addEventListener('click',async()=>{
+  if(writeBusy||!shareEditTarget?.record)return;
+  const {n,s,record}=shareEditTarget;
+  const file_mode=el('share-edit-file-mode').value,dir_mode=el('share-edit-dir-mode').value;
+  if(!validMode(file_mode)||!validMode(dir_mode)){set('share-edit-mode-note','Enter both four-digit octal modes (e.g. 0666 and 0777).');return;}
+  if(!window.confirm('Save permissions for the next mount? Existing mounts and guests will remain unchanged.'))return;
+  el('share-edit-dialog').close();
+  await writeFlow(async()=>{
+    await operation({command:'set-share-modes',node:n.node,share_id:s.id,expected_revision:record.revision,file_mode,dir_mode});
+    set('write-result','Permissions saved. Applies on the next mount; no remount was performed.');
+  });
 });
 el('share-edit-form').addEventListener('submit',e=>{
   e.preventDefault();
@@ -801,6 +821,10 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     if(!route||!validSelection(data,selected))throw Error('Select a current guest node');
     const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
     if(!guest.guest_instance)throw Error('Guest enrollment required: add a Share Manager instance tag in Proxmox.');
+    const guestPath=el('attach-path').value;
+    if(!((guest.type==='vm'&&guestPath==='')||(guestPath.startsWith('/mnt/')&&!guestPath.endsWith('/')&&
+      !guestPath.split('/').slice(1).some(p=>!p||p==='.'||p==='..')&&!/[\x00-\x1f\x7f,\\]/.test(guestPath))))
+      throw Error('Guest mount path must be below /mnt, for example /mnt/nas/work.');
     const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
     if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
     if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Missing share assignments will be added automatically. The guest device is not attached until requested.'))return;
@@ -809,7 +833,7 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     let r;
     try{
       r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
-        vmid,guest_instance:guest.guest_instance,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
+        vmid,guest_instance:guest.guest_instance,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:guestPath});
     }catch(e){throw Error((added.length?'Share assignments added ('+added.join(', ')+'); attachment creation not confirmed: ':'Attachment creation not confirmed: ')+e.message);}
     el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
     credentials=await attachmentCredentials(data,share,selected);
@@ -822,12 +846,14 @@ el('create-share').addEventListener('submit',async e=>{
   if(writeBusy||!createSelected||!validSelection(last,createSelected))return;
   const selected=[...createSelected],route=routeNode(last,createSelected),available=provisionableNodes(last,selected);
   const name=el('create-name').value,server=el('create-server').value,policy=el('create-policy').value;
+  const file_mode=el('create-file-mode').value||'0666',dir_mode=el('create-dir-mode').value||'0777';
+  if(!validMode(file_mode)||!validMode(dir_mode)){set('write-result','Invalid octal permission mode.');return;}
   if(!window.confirm('Create share on '+selected.join(', ')+'? Registration follows after credentials are provisioned. No mount will occur.'))return;
   let created=null;
   await writeFlow(async()=>{
     const bytes=crypto.getRandomValues(new Uint8Array(16));
     const share_id=[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
-    const r=await operation({command:'create-share',node:route.node,nodes:selected,share_id,name,server,policy});
+    const r=await operation({command:'create-share',node:route.node,nodes:selected,share_id,name,server,policy,file_mode,dir_mode});
     created={id:r.share.id,name:r.share.name,desired_revision:r.share.revision};
     set('write-result','Definition created on '+selected.join(', ')+'. Offline nodes will need credentials when reachable.');
     el('create-name').value='';el('create-server').value='';

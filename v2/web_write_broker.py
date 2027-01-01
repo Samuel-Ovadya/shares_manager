@@ -49,6 +49,7 @@ COMMANDS = {
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
+    "set-share-modes": {"share_id", "expected_revision", "file_mode", "dir_mode"},
     "edit-share": {"share_id", "expected_revision", "name", "server"},
     "delete-share": {"share_id", "expected_revision"},
     "set-share-nodes": {"share_id", "expected_revision", "nodes"},
@@ -76,7 +77,8 @@ def validate(message):
          "invalid-command")
     cmd = message["command"]
     need(cmd in COMMANDS and (set(message) == {"command", "node"} | COMMANDS[cmd]
-         or (cmd == "create-share" and set(message) == {"command", "node", "nodes"} | COMMANDS[cmd])
+         or (cmd == "create-share" and set(message)-{"nodes"} == {"command","node"} | COMMANDS[cmd])
+         or (cmd == "create-share" and set(message)-{"nodes"} == {"command","node"} | COMMANDS[cmd] | cm.MODE_FIELDS)
          or (cmd == "create-attachment" and set(message)-{"guest_type","nodes"} == {"command", "node"} | (COMMANDS[cmd]-{"guest_type"}))),
          "invalid-command-fields")
     need(cm.matches(cm.NODE, message["node"]), "invalid-node")
@@ -95,6 +97,8 @@ def validate(message):
         need(isinstance(nodes,list) and 1<=len(nodes)<=256
              and all(cm.matches(cm.NODE,n) for n in nodes)
              and len(set(nodes))==len(nodes),"invalid-node-selection")
+    if cm.MODE_FIELDS & set(message):
+        need(cm.MODE_FIELDS <= set(message) and all(cm.matches(cm.MODE,message[k]) for k in cm.MODE_FIELDS),"invalid-share-modes")
     if "policy" in message:
         need(isinstance(message["policy"], str) and message["policy"] in cm.POLICIES,
              "invalid-policy")
@@ -180,7 +184,7 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
         state="waiting"
         if not item["desired_attached"]:
             state="detached"
-        elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,eligible) is not None and tags.count(tag)==1:
+        elif am.secure_guest_path(item["guest_path"],"vm") and share and am.allowed_on(item,node) and cm.effective_policy(share,node,eligible) is not None and tags.count(tag)==1:
             try:
                 mapping=mappings[tag]
                 maps=mapping["map"]
@@ -210,6 +214,7 @@ def attachment_record(message, node, roster, eligible):
     need(guest["node"]==node,"guest-owner-not-local")
     need(cm.matches(gi.INSTANCE,guest["guest_instance"]) and message["guest_instance"]==guest["guest_instance"],"guest-instance-marker-required-or-changed")
     placement = {"allowed_nodes":sorted(message["nodes"])} if "nodes" in message else {}
+    need(am.secure_guest_path(message["guest_path"],guest["type"]),"guest-path-must-be-under-mnt")
     return am.validate({**placement,"schema_version":1,"revision":1,"id":message["attachment_id"],
         "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],"guest_instance":guest["guest_instance"],
         "subdir":message["subdir"],"guest_path":message["guest_path"],
@@ -233,6 +238,7 @@ def create_record(message, node):
         "schema_version": 1, "revision": 1, "id": sid, "name": name,
         "protocol": "smb", "server": message["server"], "credential_ref": sid,
         "mount_point": "/mnt/nas/" + name + "-" + sid,
+        **({k:message[k] for k in cm.MODE_FIELDS} if cm.MODE_FIELDS <= set(message) else {}),
         "distribution": "selected-nodes", "default_mount_policy": message["policy"] if "nodes" in message else "on-demand",
         "nodes": {n: {"mount_policy": message["policy"]} for n in message.get("nodes",[node])},
     })
@@ -443,6 +449,10 @@ def dispatch(message, *, check_node=cm.check_standalone,
         need(message["nodes"]==[node],"standalone-assignment-must-be-local")
         candidate=selected_nodes_record(record,message["nodes"],{node})
         return {"share":public_record(publish(candidate,record["revision"]))}
+    if cmd == "set-share-modes":
+        record=current(catalog(),message["share_id"],message["expected_revision"])
+        need(cm.effective_policy(record,node,{node}) is not None,"share-not-assigned")
+        return {"share":public_record(publish(cm.validate_share({**record,**{k:message[k] for k in cm.MODE_FIELDS},"revision":record["revision"]+1}),record["revision"]))}
     if cmd == "set-policy":
         record = current(catalog(), message["share_id"], message["expected_revision"])
         candidate = policy_record(record, node, message["policy"])
@@ -599,9 +609,11 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         need(set(message.get("nodes",[scope.node]))<=scope.members,"node-selection-not-in-membership")
         candidate=create_record(message,scope.node)
         revision=0
-    elif cmd in ("set-policy","assign-node","set-share-nodes"):
+    elif cmd in ("set-policy","assign-node","set-share-nodes","set-share-modes"):
         record=current(catalog(),message["share_id"],message["expected_revision"])
-        if cmd=="set-share-nodes":
+        if cmd=="set-share-modes":
+            candidate=cm.validate_share({**record,**{k:message[k] for k in cm.MODE_FIELDS},"revision":record["revision"]+1})
+        elif cmd=="set-share-nodes":
             candidate=selected_nodes_record(record,message["nodes"],scope.members)
         elif cmd=="assign-node":
             need(record["distribution"]=="selected-nodes" and scope.node not in record["nodes"],

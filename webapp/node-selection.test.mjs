@@ -71,7 +71,7 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
   assert.equal(check('create-nodes','offline').checked,true);
   el('create-name').value='work';el('create-server').value='nas.invalid';el('create-policy').value='always';
   await el('create-share').emit('submit');
-  assert.deepEqual(messages[0],{command:'create-share',node:'a',nodes:['a','b','offline'],share_id:sid,name:'work',server:'nas.invalid',policy:'always'});
+  assert.deepEqual(messages[0],{command:'create-share',node:'a',nodes:['a','b','offline'],share_id:sid,name:'work',server:'nas.invalid',policy:'always',file_mode:'0666',dir_mode:'0777'});
   assert.equal(el('credential-dialog').open,true);
   assert.match(el('credential-target').textContent,/a, b/);
   assert.doesNotMatch(el('credential-target').textContent,/offline/);

@@ -31,6 +31,11 @@ def valid_subdir(value):
         and not any(unicodedata.category(c).startswith("C") or c in ",\\" for c in value)))
 
 
+def secure_guest_path(path, kind):
+    # Legacy unsafe paths remain readable for cleanup, never for new mounts.
+    return (kind=="vm" and path=="") or (cm.valid_path(path) and path.startswith("/mnt/"))
+
+
 def validate(record):
     need(isinstance(record, dict) and FIELDS <= set(record) <= FIELDS | {"allowed_nodes", "guest_instance"}, "invalid-attachment-fields")
     need(type(record["schema_version"]) is int and record["schema_version"] == 1
@@ -301,6 +306,8 @@ def proposed(records, candidate, expected, shares):
     old = next((r for r in records if r["id"] == candidate["id"]), None)
     need((old is None and expected == 0) or (old is not None and old["revision"] == expected),
          "attachment-revision-conflict")
+    if old is None or (candidate["desired_attached"] and not old["desired_attached"]) or (candidate["startup_enabled"] and not old["startup_enabled"]):
+        need(secure_guest_path(candidate["guest_path"],candidate["type"]),"guest-path-must-be-under-mnt")
     need(cm.matches(gi.INSTANCE,candidate.get("guest_instance")) and (old is None or (same_identity(old, candidate) and old.get("guest_instance")==candidate.get("guest_instance"))), "attachment-identity-immutable")
     need(any(s["id"] == candidate["share_id"] for s in shares), "share-definition-missing")
     return validate_collection([r for r in records if r["id"] != candidate["id"]]+[candidate])

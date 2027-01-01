@@ -29,6 +29,8 @@ mkdir -p "$CONFIG_DIR" "$CREDENTIALS_DIR" "$LOCK_DIR" "$MOUNT_BASE" "$SYSTEMD_DI
 install_dependencies() { :; }
 create_systemd_service() { :; }
 mountpoint() { return 32; }
+# This fixture isolates shell parsing; Python mount preflight is tested separately.
+mount_preflight_modes() { printf "%s %s\n" "$FILE_MODE" "$DIR_MODE"; }
 mount() { printf '%s\n' "$@" > "$CAPTURE"; return 1; }
 # No command may use a real mount or service.
 systemctl() { return 99; }

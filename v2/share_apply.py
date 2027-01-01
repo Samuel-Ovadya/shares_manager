@@ -82,6 +82,8 @@ def config_bytes(record):
               "SHARE_NAME": record["name"], "MOUNT_POINT": record["mount_point"],
               # Legacy presence-only field; CIFS reads the bound credential file.
               "USERNAME": "provisioned"}
+    if cm.MODE_FIELDS <= set(record):
+        fields.update(FILE_MODE=record["file_mode"],DIR_MODE=record["dir_mode"])
     return "".join(k + "=" + quote(v) + "\n" for k, v in fields.items()).encode()
 
 

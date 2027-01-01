@@ -1022,3 +1022,47 @@ network or proxy failures. Rollback requires restoring both node and WebApp
 code from the printed backups while management is paused; disable the new
 socket only if it was not present previously. Keep guest code and tokens
 unchanged during rollback (the guest API schema is compatible).
+
+### Share permissions and safe mount locations
+
+After the guest read queue upgrade (61456be), apply the coordinated permission
+upgrade on the Proxmox host:
+
+```bash
+git pull --ff-only
+bash deploy/update-share-permissions.sh CTID
+```
+
+For a cluster, stop the WebApp first, pause native operations, use
+`--node-only` on every participating node and finish with `--web-only CTID`.
+Do not save new mode fields until every node is upgraded. Older readers
+reject definitions containing the new fields. The updater backs up only code,
+requires an idle operation queue and restarts management services; it does not
+change share definitions, permissions of existing files, native guest devices
+or current mounts.
+
+In the WebApp, create a share with file and directory modes, or open Edit
+share and Save permissions. Values must be four-digit octal (0000–0777);
+setuid/setgid/sticky bits and arbitrary mount options are rejected. Existing
+share definitions without explicit modes retain local registration values
+(including customized modes). The edit dialog shows those inherited values
+as unset, not as guessed defaults. Explicit modes apply on the next host
+CIFS mount on assigned nodes, including startup. No forced remount or chmod
+is performed. CIFS client presentation is not a substitute for NAS ACLs;
+all attachments sharing a host mount share its presentation. New mounts
+also use nosuid,nodev.
+
+Host mounts are restricted to descendants of /mnt/nas. The unmounted
+directory must be empty, root-owned and not writable by non-root users,
+with safe, non-symlink ancestors and no overlapping mount. New guest
+targets are restricted to descendants of /mnt; an empty VM path retains
+the existing generated /mnt/share-ID default. Existing unsafe attachment
+records remain visible for cleanup but cannot be newly attached or enabled.
+The Linux guest agent still enforces its configured mount root, safe
+ancestors and empty directories. Native LXC mount validation remains
+Proxmox's responsibility; a root administrator can independently change
+native configuration outside this application.
+
+Rollback before saving new mode fields by restoring the printed code
+backups. Once explicit fields are saved, older code cannot read them;
+do not downgrade without a separately reviewed catalog migration.
