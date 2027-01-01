@@ -7,13 +7,19 @@ import {createHash} from 'node:crypto';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
-import {createGuestAgents,createAgentServer} from './guest-agents.mjs';
+import {createGuestAgents,createAgentServer,createGuestReadQueue} from './guest-agents.mjs';
 const A='a'.repeat(32),B='b'.repeat(32);
 const item=id=>({id,name:'work',tag:'sm'+id.slice(0,12),guest_path:'/mnt/work',device_state:'ready',revision:1});
 test('enroll, scoped configuration, policies, revocation and separate listener',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'pveshare-agent-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
   let now=10000;const calls=[];
-  const path=join(dir,'agents.json'),writer={request:async m=>{calls.push(m);return {status:200,data:{ok:true,vmid:m.vmid,attachments:[item(m.vmid==='102'?A:B)]}};}};
+  const path=join(dir,'agents.json'),writer={guestRead:async m=>{
+    calls.push(m);
+    const guest_instance=createHash('sha256').update(m.vmid).digest('hex');
+    if(m.command==='resolve-guest')return {status:200,data:{ok:true,guest:{node:m.node,vmid:m.vmid,type:'vm',guest_instance}}};
+    assert.ok(['guest-agent-config','guest-agent-catalog'].includes(m.command));
+    return {status:200,data:{ok:true,vmid:m.vmid,guest_instance,attachments:[item(m.vmid==='102'?A:B)]}};
+  }};
   const archive=join(dir,'agent.tar.gz');
   execFileSync('bash',[fileURLToPath(new URL('../deploy/build-guest-agent-bundle.sh',import.meta.url)),archive]);
   const bundle=readFileSync(archive);
@@ -32,8 +38,8 @@ test('enroll, scoped configuration, policies, revocation and separate listener',
   const cfg=await agents.configuration('Bearer '+token);
   assert.equal(cfg.vmid,'102');assert.equal(cfg.attachments[0].id,A);assert.equal(cfg.attachments[0].policy,'automatic');
   assert.equal((await agents.configuration('Bearer '+other.token)).attachments[0].id,B);
-  assert.throws(()=>agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:B,state:'mounted'}]}));
-  agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:A,state:'mounted'}]});
+  await assert.rejects(agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:B,state:'mounted'}]}));
+  await agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:A,state:'mounted'}]});
   const server=createAgentServer(agents);await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
   const url='http://127.0.0.1:'+server.address().port;
   assert.equal((await fetch(url+'/api/v1/ops',{method:'POST'})).status,404);
@@ -51,7 +57,7 @@ test('enroll, scoped configuration, policies, revocation and separate listener',
   await agents.admin({...base,action:'revoke'});now+=6000;
   assert.equal((await fetch(url+'/api/v1/agent/config',{headers:{Authorization:'Bearer '+token}})).status,401);
   assert.equal((await fetch(url+'/api/v1/agent/install.tar.gz',{headers:{Authorization:'Bearer '+token}})).status,401);
-  assert.ok(calls.every(c=>c.command==='guest-agent-config'));
+  assert.ok(calls.every(c=>['resolve-guest','guest-agent-config','guest-agent-catalog'].includes(c.command)));
 });
 
 test('generated enrollment command downloads, verifies and installs without a checkout', t=>{
@@ -84,4 +90,68 @@ test('generated enrollment command downloads, verifies and installs without a ch
   assert.notEqual(bad.status,0);
   assert.equal(existsSync(marker),false);
   assert.throws(()=>command(endpoint,'102','invalid'));
+});
+
+
+test('machine health is unauthenticated, exact and independent of agent concurrency',async t=>{
+  let release;const pending=new Promise(r=>{release=r;});
+  let started=0;
+  const server=createAgentServer({configuration:async()=>{started++;await pending;return {ok:true};}});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>{release();server.closeAllConnections();server.close();});
+  const url='http://127.0.0.1:'+server.address().port;
+  const requests=Array.from({length:12},()=>fetch(url+'/api/v1/agent/config'));
+  try{
+    for(let i=0;i<100&&started<12;i++)await new Promise(r=>setTimeout(r,10));
+    assert.equal(started,12);
+    assert.equal((await fetch(url+'/api/v1/agent/config')).status,429);
+    const health=await fetch(url+'/api/v1/health');
+    assert.equal(health.status,200);
+    assert.equal(health.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await health.json(),{ok:true});
+    assert.equal(started,12);
+    assert.equal((await fetch(url+'/api/v1/health?extra=1')).status,404);
+    assert.equal((await fetch(url+'/api/v1/health',{method:'POST'})).status,405);
+    assert.equal((await fetch(url+'/api/v1/ops',{method:'POST'})).status,404);
+  }finally{release();await Promise.all(requests);}
+});
+
+test('bounded FIFO, expiry, cancellation, and no caching of results',async()=>{
+  const queue=createGuestReadQueue({workers:1,backlog:2,waitMs:50});
+  let release;const gate=new Promise(r=>{release=r;});
+  const first=queue.run(()=>gate);
+  const abort=new AbortController();
+  const second=queue.run(()=>assert.fail('cancelled job ran'),abort.signal);
+  const third=queue.run(()=>assert.fail('expired job ran'));
+  const checkSecond=assert.rejects(second,/queue-expired/);
+  const checkThird=assert.rejects(third,/queue-expired/);
+  await assert.rejects(queue.run(()=>0),/queue-full/);
+  abort.abort();await checkSecond;await checkThird;
+  release();await first;
+  assert.equal(await queue.run(()=>42),42);
+});
+
+test('configuration single flight; failed pulls allow retry; rotation invalidates in-flight snapshot',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'pveshare-agent-queue-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const instance='e'.repeat(64),base={node:'pve1',vmid:'102'};
+  let blocked=false,failNext=false,release;
+  const writer={guestRead:async m=>{
+    if(m.command==='resolve-guest')return {status:200,data:{ok:true,guest:{...base,type:'vm',guest_instance:instance}}};
+    if(m.command==='guest-agent-config'){
+      if(failNext){failNext=false;return {status:503,data:{ok:false}};}
+      if(blocked)await new Promise(r=>{release=r;});
+    }
+    return {status:200,data:{ok:true,vmid:'102',guest_instance:instance,attachments:[item(A)]}};
+  }};
+  const agents=createGuestAgents({path:join(dir,'agents.json'),endpoint:'https://agent.example.test',writer,bundle:Buffer.from('test')});
+  const {token}=await agents.admin({...base,action:'enroll'}),header='Bearer '+token;
+  failNext=true;await assert.rejects(agents.configuration(header),/config-unavailable/);
+  blocked=true;const pending=agents.configuration(header);
+  await assert.rejects(agents.configuration(header),/in-progress/);
+  for(let i=0;!release&&i<20;i++)await new Promise(r=>setTimeout(r,1));
+  assert.ok(release);
+  const rotated=await agents.admin({...base,action:'rotate'});
+  release();await assert.rejects(pending,/unauthorized/);
+  blocked=false;assert.equal((await agents.configuration('Bearer '+rotated.token)).vmid,'102');
+  await assert.rejects(agents.configuration('Bearer '+rotated.token),/rate-limited/);
 });

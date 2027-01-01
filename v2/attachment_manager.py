@@ -13,6 +13,7 @@ import tempfile
 import unicodedata
 
 import config_manager as cm
+import guest_identity as gi
 
 DIRECTORY = cm.PVE_ROOT / "share-manager" / "attachment-definitions"
 VMID = re.compile(r"[1-9][0-9]{0,8}")
@@ -30,8 +31,13 @@ def valid_subdir(value):
         and not any(unicodedata.category(c).startswith("C") or c in ",\\" for c in value)))
 
 
+def secure_guest_path(path, kind):
+    # Legacy unsafe paths remain readable for cleanup, never for new mounts.
+    return (kind=="vm" and path=="") or (cm.valid_path(path) and path.startswith("/mnt/"))
+
+
 def validate(record):
-    need(isinstance(record, dict) and set(record) in (FIELDS, FIELDS | {"allowed_nodes"}), "invalid-attachment-fields")
+    need(isinstance(record, dict) and FIELDS <= set(record) <= FIELDS | {"allowed_nodes", "guest_instance"}, "invalid-attachment-fields")
     need(type(record["schema_version"]) is int and record["schema_version"] == 1
          and type(record["revision"]) is int and 1 <= record["revision"] <= 2**53 - 1,
          "invalid-attachment-revision")
@@ -43,6 +49,8 @@ def validate(record):
          (record["type"] == "vm" and record["guest_path"] == ""), "invalid-guest-path")
     need(type(record["desired_attached"]) is bool and type(record["startup_enabled"]) is bool
          and (not record["startup_enabled"] or record["desired_attached"]), "invalid-attachment-policy")
+    if "guest_instance" in record:
+        need(cm.matches(gi.INSTANCE,record["guest_instance"]), "invalid-guest-instance")
     if "allowed_nodes" in record:
         nodes = record["allowed_nodes"]
         need(isinstance(nodes, list) and 1 <= len(nodes) <= 256
@@ -93,7 +101,7 @@ def guest_catalog(roster, eligible, root=cm.PVE_ROOT):
 
 
 def same_identity(a, b):
-    return all(a[k] == b[k] for k in IDENTITY)
+    return all(a[k] == b[k] for k in IDENTITY) and a.get("guest_instance")==b.get("guest_instance")
 
 
 def conflicts(a, b):
@@ -191,7 +199,9 @@ def guest_owners(path=None):
 
 def owner(record, owners):
     item = owners.get(record["vmid"])
-    return item[0] if item and item[1] == record["type"] else None
+    if not item or item[1] != record["type"] or not cm.matches(gi.INSTANCE,record.get("guest_instance")):
+        return None
+    return item[0] if gi.lookup(item[0],item[1],record["vmid"]) == record["guest_instance"] else None
 
 
 def compare(records, shares, observation, owners, eligible):
@@ -226,7 +236,7 @@ def compare(records, shares, observation, owners, eligible):
             assignment = "not-allowed"
             findings.append("guest-owner-not-allowed")
         if current is None:
-            findings.append("guest-owner-unknown")
+            findings.append("guest-instance-unbound-or-mismatch")
         if legacy is None:
             # Absence of an observed execution record is not proof of no guest mapping.
             registration = "not-observed"
@@ -277,11 +287,13 @@ def preview_import(observation, shares, records):
                  and (not a["configured"] or a["type"] == "lxc" or a["mapping_matches"] is True)
                  and type(a["service_enabled"]) is bool, "attachment-observation-unverified")
             record = {k:a[k] for k in IDENTITY}
-            record.update(schema_version=1, revision=1, desired_attached=a["configured"],
+            instance=gi.current(observation["node"],a["type"],a["vmid"])
+            need(a.get("guest_instance")==instance,"legacy-instance-not-adopted")
+            record.update(schema_version=1, revision=1, guest_instance=instance, desired_attached=a["configured"],
                           startup_enabled=a["service_enabled"])
             validate_collection(records+candidates+[record])
             candidates.append(record)
-        except cm.ConfigError:
+        except (cm.ConfigError,OSError,ValueError):
             skipped.append({"id":sid,"reason":"attachment-needs-review"})
     return {"preview":True,"attachments":candidates,"skipped":skipped}
 
@@ -294,7 +306,9 @@ def proposed(records, candidate, expected, shares):
     old = next((r for r in records if r["id"] == candidate["id"]), None)
     need((old is None and expected == 0) or (old is not None and old["revision"] == expected),
          "attachment-revision-conflict")
-    need(old is None or same_identity(old, candidate), "attachment-identity-immutable")
+    if old is None or (candidate["desired_attached"] and not old["desired_attached"]) or (candidate["startup_enabled"] and not old["startup_enabled"]):
+        need(secure_guest_path(candidate["guest_path"],candidate["type"]),"guest-path-must-be-under-mnt")
+    need(cm.matches(gi.INSTANCE,candidate.get("guest_instance")) and (old is None or (same_identity(old, candidate) and old.get("guest_instance")==candidate.get("guest_instance"))), "attachment-identity-immutable")
     need(any(s["id"] == candidate["share_id"] for s in shares), "share-definition-missing")
     return validate_collection([r for r in records if r["id"] != candidate["id"]]+[candidate])
 

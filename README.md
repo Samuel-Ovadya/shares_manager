@@ -2,9 +2,9 @@
 
 Manage Synology DSM SMB3 shares on Proxmox VE hosts and expose existing share directories to LXC containers and Linux VMs using native Proxmox configuration.
 
-**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand node HTTP API, independent guarded queue worker, and a lightweight WebApp with live observed-state controls, guarded automatic registration and explicit mount/attachment actions. Standalone installation, metadata/queue smoke, disposable LXC and VM lifecycle tests, and WebApp attachment/share deletion have been validated by the operator. A clean install at the final revision and real multi-node validation remain outstanding.
+**Current implementation:** root-operated per-node CLI, global desired share/attachment catalogs, local credential guard, on-demand pinned-HTTPS node API, independent guarded queue worker, and a lightweight WebApp with live observed-state controls, guarded automatic registration and explicit mount/attachment actions. Standalone installation, metadata/queue smoke, disposable LXC and VM lifecycle tests, and WebApp attachment/share deletion have been validated by the operator. A clean install at the final revision and real multi-node validation remain outstanding.
 
-**Architecture:** one unprivileged WebApp LXC, demand-driven private HTTP node API, durable queue, shared pmxcfs intent and bounded results. Network access is restricted by the operator and the reverse proxy handles authentication. No SSH, continuous NAS/VM probing, database, automatic mount/device repair or guest-start veto. HA and actual multi-node effects are not live-validated.
+**Architecture:** one unprivileged WebApp LXC with administrator password sessions, separate browser and machine listeners, pinned HTTPS to each enrolled node, durable queue, and shared pmxcfs desired-state catalogs. Network access and HTTPS reverse proxy ingress are restricted by the operator. No SSH, continuous NAS/VM probing, database, automatic mount/device repair or guest-start veto. HA and actual multi-node effects are not live-validated.
 
 ## Fresh installation — WebApp and node services
 
@@ -17,11 +17,8 @@ cd shares_manager
 bash deploy/install.sh
 ```
 
-Accept the WebApp defaults of **64 MiB RAM / 2 GiB disk / 1 core** or select more RAM if needed.
-The installer bootstraps an unprivileged Alpine CT, installs host services, optionally enrolls the node,
-and runs an HTTP smoke test. For write and real SMB/guest lifecycle tests, follow the deployment guide.
-The node API and WebApp use private HTTP with no built-in authentication; restrict direct network access
-and protect browser ingress with your reverse proxy. Cluster mode is experimental.
+Accept the WebApp defaults of **256 MiB RAM / 2 GiB disk / 1 core**. Lower RAM options remain available for constrained environments, but are not recommended without monitoring resource pressure.
+The installer bootstraps an unprivileged Alpine CT, installs host services, creates the pinned anchor identity, and configures administrator authentication. Supply exact HTTPS origins for browser and machine ingress. No automatic smoke or enrollment requests are sent; verify the services and browser login using the deployment guide. Direct CT HTTP is for the trusted reverse proxy only. Additional nodes enroll explicitly. Cluster mode is experimental.
 
 ## Migrate standalone to a cluster
 
@@ -33,20 +30,20 @@ The experimental [two-phase migration procedure](deploy/README.md#convert-standa
 - Mount/unmount from live status; choose Always, Manual or Auto per assigned node. Select a guest by name/ID, choose allowed nodes and create an attachment; missing share assignments and credentials are handled by the setup flow.
 - Attach/detach and toggle startup separately. Auto/Always can mount the dependency before explicit attach; Manual requires a separate mount. On standalone, attaching a running guest offers an explicitly approved graceful shutdown/attach/start, or a non-disruptive deferred VirtIO-FS VM device. Pending VM configuration activates on a full stop/start and can be cancelled before activation. LXC deferred staging is not enabled until native hotplug behavior is validated; declining shutdown saves desired intent for manual attachment while stopped. Clustered power operations remain disabled. Linux VM Guest setup provides the verified tag, manual mount, optional systemd fstab entry and desktop link; no guest commands are executed by the manager.
 - Remove an attachment, including any startup unit and device configuration; an already-detached definition can be removed without shutting down the guest. Delete a share after removing attachments, unmounting and disabling startup. No NAS files are deleted.
-- Existing standalone deployments from the WebApp development branch can use `bash deploy/update-attachment-placement.sh CTID` after updating their checkout. Do not clean or reinstall a working deployment just to change branches.
+- Existing deployments should follow the version-specific update steps in the deployment guide. Do not clean or reinstall a working deployment just to change branches.
 
-## Optional Linux VM guest agent (standalone)
+## Optional Linux VM guest agent
 
 Install once inside a Linux VM to pull only its own attachment configuration over
 HTTPS and reconcile VirtIO-FS guest mounts using a systemd oneshot timer. Enabled
 explicitly on a separate guest-only listener (8081), with per-VM revocable tokens.
-The existing manual Guest setup remains available. See
+The guest reads cluster-wide desired attachment state from the verified current owner; it does not depend on an open dashboard. Clustered guest synchronization is regression-tested in simulation, not live-validated. The existing manual Guest setup remains available. See
 [guest-agent setup](guest-agent/README.md) and [deployment](deploy/README.md#optional-linux-vm-guest-agent).
 
 ## Start developing here
 
 - [Architecture](docs/architecture.md) — canonical design and component boundaries.
-- [Deployment and operations](deploy/README.md) — active private HTTP WebApp and node API.
+- [Deployment and operations](deploy/README.md) — current secure installation and operations.
 - [Node API runtime and live validation](docs/node-api-runtime.md) — historical read-only TLS pilot.
 - [Development status / handoff](docs/development-status.md) — implemented features, validation, branch inventory, milestones, next tasks.
 - [Commit history index](docs/commit-history.md) — historical commits and purposes.

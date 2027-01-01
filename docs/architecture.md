@@ -1,33 +1,40 @@
 # Architecture
 
-## Current implemented architecture — 2026-12-22
+## Current implemented architecture
 
-The standalone WebApp release realizes the control-plane design. The earlier CLI diagram and approved target below remain historical context. The active deployment deliberately uses **private HTTP**, not the earlier read-only mTLS pilot. The operator protects browser access through an authenticated HTTPS reverse proxy, restricts direct CT/host access, and configures exact browser origins. Both internal HTTP links are unencrypted; SMB credential provisioning transmits secrets over the private WebApp-to-node link. No built-in login, CA, SSH, external database or periodic infrastructure polling is required.
+The WebApp runs in one unprivileged Alpine LXC. Browser requests go through a trusted HTTPS reverse proxy to port 8080 and require an administrator session for protected operations. Machine requests use a separate HTTPS origin forwarded to port 8081, with scoped guest tokens or enrollment proofs. Both listeners expose a minimal unauthenticated GET health endpoint. Restrict direct CT ingress to the trusted proxy. The private WebApp-to-node link uses pinned TLS and a per-node bearer credential on port 9080; legacy explicitly configured HTTP is compatibility-only.
 
 ```mermaid
 flowchart TD
-    Admin[Administrator browser] --> Proxy[Operator reverse proxy]
-    Proxy --> Web[Unprivileged Alpine CT: Node.js WebApp]
-    Web -->|Private HTTP 9080| API[Unprivileged per-node Python API]
-    API -->|Unix socket| Read[Observer broker]
-    API -->|Unix socket| Write[Restricted root write broker]
-    Read --> CLI[Live CLI evidence]
-    Write --> FS[pmxcfs desired catalogs and queue]
+    Admin[Administrator browser] -->|HTTPS| Proxy[Trusted reverse proxy]
+    Guest[Linux guest timer] -->|HTTPS guest token| Proxy
+    Proxy -->|Private HTTP 8080| Web[WebApp browser session]
+    Proxy -->|Private HTTP 8081| Machine[Machine API and bounded read queue]
+    Web -->|Pinned HTTPS 9080| API[Per-node API]
+    Machine -->|Pinned HTTPS 9080| API
+    API -->|Unix socket| Observer[Read-only inventory broker]
+    API -->|Unix socket| Reader[Dedicated guest reader]
+    API -->|Unix socket| Write[Restricted write broker]
+    Reader --> FS[Shared pmxcfs desired catalogs]
+    Reader --> PVE[Current native guest ownership and devices]
+    Observer --> PVE
+    Write --> FS
     Write --> Cred[Node-local credential guard]
     FS --> Worker[Independent guarded queue worker]
-    Worker --> CLI
-    CLI --> PVE[Native guest configs and systemd]
-    CLI --> NAS[Host CIFS mounts and NAS]
+    Worker --> PVE
+    Worker --> NAS[Host CIFS mounts and NAS]
 ```
 
-- **WebApp:** serves the dashboard and aggregates the verified enrolled-node roster. Browser refresh reads live CLI evidence; unavailable evidence stays unknown. Writes publish definitions or enqueue guarded target-node operations via the broker. The WebApp serves HTTP on 8080 and never mounts NAS shares.
-- **Watcher and worker:** observer is read-only and demand-driven. The worker independently discovers eligible registrations using idle metadata checks; published definitions plus provisioned credentials allow guarded registration. Failed/uncertain actions are not automatically retried. Ordinary polling never auto-mounts or repairs devices. Explicit Attach may first queue a mount for Auto/Always; Manual requires operator mount.
-- **State:** desired share and attachment JSON plus durable operation history are on pmxcfs; local share execution records, systemd units and credentials remain node-local. The legacy attachment execution records are separate from desired metadata. Credentials are not replicated through the catalog or queue.
-- **Policies and deletion:** per-node Always/Manual/Auto mount policies, explicit guest attachment/startup controls and revision-checked edit/removal. A configured device attach/detach requires a stopped guest; already-detached metadata can be deleted on a running guest after safety checks. Share deletion requires decommission and no dependencies; NAS data is never deleted. No guest-start or migration veto.
-- **Cluster path (experimental):** native pmxcfs domain transaction serializes cooperating catalog/queue writers; each node executes its own approved effects. The allowed-node attachment list and owner change can trigger a scoped destination mount, but no automatic detach/reattach, source teardown, guaranteed pre-migration mount, or HA guarantee. Live multi-node validation is outstanding.
+### Sources of truth and synchronization
 
-See the [deployment guide](../deploy/README.md) for install, smoke tests and day-to-day operation; [cluster write architecture](cluster-write-progress.md) for experimental coordination; and [development status](development-status.md) for exact standalone evidence and limitations.
+- **Desired state:** `/etc/pve/share-manager/shares/` and `/etc/pve/share-manager/attachment-definitions/` are the cluster-wide desired catalog. Native pmxcfs transactions serialize cooperating writes; revisions are checked before publication. There is no WebApp replica of the desired catalog.
+- **Node-local execution:** credentials, local share records, mounts and systemd units remain local; secrets are not replicated through the catalog or queue. The worker independently handles approved effects and eligible registration.
+- **Guest policy and trust:** the WebApp stores guest token hashes and per-attachment guest mount preferences (manual/automatic, read-only, shortcut), separate from global share/attachment intent. The owner and guest instance are determined by native Proxmox evidence, not supplied by the guest. In clustered mode the pinned anchor resolves the owner and the current owner's root reader reads shared desired records and validates scope, ownership, instance, placement and mount/mapping evidence. Each response rechecks the relevant state. Standalone uses the single local node.
+- **Independent guest reads:** the guest-read queue routes only the restricted read commands through currently enrolled, pinned endpoints. It does not use expiring dashboard observations, run periodic infrastructure polls or cache wanted state. The browser write gate still requires fresh dashboard evidence for dynamically enrolled nodes. A registry change during a guest read invalidates the result; unavailable or inconsistent native evidence fails closed. Existing guest mounts are preserved on configuration failure.
+- **Security:** explicit enrollment checks the quorate roster and shared catalog evidence, pins the node certificate, and supports signed address changes, rotation and retirement. New mounts are restricted to approved host/guest paths. Never treat guest read-only policy as enforcement against root inside that guest.
+- **Lifecycle:** explicit attach/detach, startup and share changes remain guarded; no guest-start or migration veto. Cluster migration can trigger a narrowly scoped destination mount when placement and policy permit, not automatic guest-device repair or guaranteed pre-migration mount.
 
+See [deployment](../deploy/README.md) for installation and upgrade procedures. Live multi-node and HA validation remain outstanding; offline regression tests exercise the routing, native scope, catalog and authentication contracts.
 
 ## Historical architecture and target (2026-12-20)
 
@@ -155,3 +162,49 @@ One minimal unprivileged Alpine LXC, planned HA-managed, hosts static frontend a
 ### Open design decisions (not authority to expand scope)
 
 The exact supported HTTP implementation, TLS identity/provisioning/trust bootstrap, restricted privilege broker, node endpoint discovery and admission, cluster writer synchronization and HA/migration compatibility require design and targeted validation before delivery. Proposed read endpoints and refresh rules are in [node API design](node-api-design.md). Do not introduce SSH as an interim solution. Existing periodic watcher and queue worker are unchanged by this documentation; removal of the periodic service is a later validated migration.
+
+## Guest control-plane availability (paired deployment)
+
+The guest-facing 8081 listener and browser 8080 listener share one Node.js
+process, but guest metadata and administrative mutations now have independent
+execution lanes. The authenticated WebApp schedules a bounded ephemeral FIFO
+with two workers, an eight-job backlog, and a two-second queue wait. It
+does not persist or cache a configuration snapshot. Duplicate in-flight
+configuration pulls for one token receive a retryable 429. Configuration
+cooldown starts only after a successful authoritative response.
+
+The pinned HTTPS node API accepts the fixed read-only
+`/api/v1/guest-read` route, backed by the separate
+`pveshare-guest-reader.socket` (two concurrent root broker instances,
+12-second service runtime). Only resolve-guest, guest-agent-catalog and
+guest-agent-config are allowed, with exact command fields and peer
+credentials. No arbitrary argv, mutation dispatch, SMB secrets, or guest
+execution is available. The write broker and durable operation queue retain
+their existing exclusive serialization. Inventory observations remain
+independent of the new reader. Identity, owner, catalog and scope checks
+are revalidated before responding; unverified results are not authoritative.
+The VM device list and directory mapping list require at most two native
+API commands per configuration, rather than one command per attachment.
+
+Policy editing uses identity-scoped catalog-only metadata, not a runtime
+device probe. Guest runtime status is advisory and timestamped separately
+from configuration contact. The guest reconciler retries one transient
+configuration GET with bounded jitter; it does not retry rejected identity
+or malformed snapshots or unmount due to an API failure. Neither endpoint
+liveness check invokes Proxmox or the NAS. This control plane does not
+transport SMB data. Existing startup ordering and forced-remount behavior
+are unchanged.
+
+## Share permissions and mount boundaries
+
+Optional paired file_mode/dir_mode fields in the revisioned global share
+definition override the legacy local values at the next host mount. Mode
+updates use the existing authenticated write route, compare-and-swap
+publication and cluster transaction lock. Existing definitions without
+these fields continue using their local registration modes. No live chmod,
+remount or guest restart is triggered by saving the fields. Host mount
+preflight requires the managed /mnt/nas root, safe ancestors, an empty
+mount target and verified catalog identity. Guest paths for new attachments
+are limited to /mnt descendants; unsafe legacy records remain available
+for cleanup rather than being silently removed. The guest reconciler
+continues its stricter local root and mount ownership checks.

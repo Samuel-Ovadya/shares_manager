@@ -10,7 +10,7 @@ import attachment_startup as p
 import config_manager as cm
 import operation_queue as q
 import queue_worker as worker
-from test_attachment_manager import definition
+from test_attachment_manager import definition, IdentityFixture
 from test_watcher import AID,NODE,SID,NOW,attachment,desired,inventory,compare,share
 
 
@@ -85,7 +85,7 @@ class Policy(unittest.TestCase):
             self.assertEqual([c.args for c in command.call_args_list],[("disable",name),("daemon-reload",)])
 
 
-class Execution(unittest.TestCase):
+class Execution(IdentityFixture):
     @contextmanager
     def lock(self,path):
         self.held.append(path)

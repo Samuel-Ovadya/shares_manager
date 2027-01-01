@@ -4,8 +4,8 @@ set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo 'Run on Proxmox as root.'; exit 1; }
 [[ ${1:-} == '' || ${1:-} == --apply ]] || { echo 'Usage: cleanup.sh [--apply]'; exit 2; }
-units=(pveshare-api.service pveshare-write-broker.socket pveshare-api-broker.socket pveshare-queue-worker.service pveshare-watcher.service)
-files=(pveshare-api.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-queue-worker.service pveshare-watcher.service)
+units=(pveshare-guest-reader.socket pveshare-api.service pveshare-write-broker.socket pveshare-api-broker.socket pveshare-queue-worker.service pveshare-watcher.service)
+files=(pveshare-guest-reader.socket pveshare-guest-reader@.service pveshare-api.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-queue-worker.service pveshare-watcher.service)
 paths=(/opt/pveshare-api /opt/pveshare-watcher /etc/pveshare-api /etc/share_manager /etc/pve/share-manager /usr/local/sbin/pveshare /run/pveshare-api)
 echo 'Project paths (no credential contents):'
 for p in "${paths[@]}"; do [[ ! -e $p && ! -L $p ]] || ls -ld -- "$p"; done
@@ -59,7 +59,7 @@ QUEUE
   )
 fi
 # Socket-activated instances can still be running. Wait for administrator inspection.
-if systemctl list-units --state=running --no-legend 'pveshare-api-broker@*' 'pveshare-write-broker@*' | grep -q .; then die 'Broker instances running; retry after they exit.'; fi
+if systemctl list-units --state=running --no-legend 'pveshare-api-broker@*' 'pveshare-write-broker@*' 'pveshare-guest-reader@*' | grep -q .; then die 'Broker instances running; retry after they exit.'; fi
 backup=$(mktemp -d /root/pveshare-cleanup.XXXXXX)
 archive=()
 for p in "${paths[@]}"; do [[ ! -e $p && ! -L $p ]] || archive+=("${p#/}"); done

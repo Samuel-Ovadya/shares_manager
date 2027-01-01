@@ -13,9 +13,11 @@ from test_watcher import desired, share, inventory, compare, NODE, SID, NOW
 
 
 def obs(state):
+    enabled=state=="enabled"
+    if enabled: state="absent"
     rows = [] if state == "unregistered" else [
-        share(mount_state=state, mounted=state == "matching", service_enabled=False,
-              unit_file_state="disabled", service_active="inactive")]
+        share(mount_state=state, mounted=state == "matching", service_enabled=enabled,
+              unit_file_state="enabled" if enabled else "disabled", service_active="inactive")]
     return compare(obs=inventory(shares=rows, attachments=[]))
 
 
@@ -50,10 +52,10 @@ class Executor(unittest.TestCase):
 
     def test_register_only_under_all_locks(self):
         self.create.side_effect = lambda *_: self.assertEqual(tuple(self.held), a.startup_apply.LOCKS)
-        self.assertEqual(self.run_action("share-register", ["unregistered", "absent"]),
+        self.assertEqual(self.run_action("share-register", ["unregistered", "absent", "enabled"], set_startup=Mock()),
                          ("succeeded", "share-registered", {"share_id": SID, "changed": True}))
         self.mount.assert_not_called()
-        self.unit.assert_called_once()
+        self.assertEqual(self.unit.call_count,2)
 
     def test_register_idempotent(self):
         self.assertEqual(self.run_action("share-register", ["absent"])[1], "share-already-registered")

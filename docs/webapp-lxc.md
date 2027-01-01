@@ -1,6 +1,6 @@
 # WebApp LXC bootstrap — 2026-12-21
 
-> Historical bootstrap design; the current full private HTTP installation is documented in [deploy/README.md](../deploy/README.md). TLS/mTLS below describes the earlier pilot, not the current installer.
+> Historical bootstrap design; the current secure installation is documented in [deploy/README.md](../deploy/README.md). The TLS/mTLS details below describe the earlier pilot, not the current paired HTTPS installer.
 
 ## Scope and design
 

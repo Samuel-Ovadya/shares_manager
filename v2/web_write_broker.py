@@ -6,6 +6,9 @@ The network-facing HTTP integration must explicitly enable this separate socket.
 All queue effects remain executed by the existing independent worker.
 """
 import json
+import hashlib
+import hmac
+import stat
 from contextlib import ExitStack
 import os
 import pwd
@@ -18,6 +21,7 @@ import time
 import config_manager as cm
 import credential_guard
 import attachment_manager as am
+import guest_identity as gi
 import attachment_apply
 import cluster_catalog as cc
 import cluster_transaction as ct
@@ -41,10 +45,11 @@ COMMANDS = {
     "guest-catalog": set(),
     "guest-agent-config": {"vmid"},
     "set-attachment-nodes": {"attachment_id", "expected_revision", "nodes"},
-    "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path"},
+    "create-attachment": {"attachment_id", "share_id", "guest_type", "vmid", "subdir", "guest_path", "guest_instance"},
     "set-attachment-policy": {"attachment_id", "expected_revision", "desired_attached", "startup_enabled"},
     "prepare-attachment-action": {"attachment_id", "expected_revision", "action"},
     "create-share": {"share_id", "name", "server", "policy"},
+    "set-share-modes": {"share_id", "expected_revision", "file_mode", "dir_mode"},
     "edit-share": {"share_id", "expected_revision", "name", "server"},
     "delete-share": {"share_id", "expected_revision"},
     "set-share-nodes": {"share_id", "expected_revision", "nodes"},
@@ -72,7 +77,8 @@ def validate(message):
          "invalid-command")
     cmd = message["command"]
     need(cmd in COMMANDS and (set(message) == {"command", "node"} | COMMANDS[cmd]
-         or (cmd == "create-share" and set(message) == {"command", "node", "nodes"} | COMMANDS[cmd])
+         or (cmd == "create-share" and set(message)-{"nodes"} == {"command","node"} | COMMANDS[cmd])
+         or (cmd == "create-share" and set(message)-{"nodes"} == {"command","node"} | COMMANDS[cmd] | cm.MODE_FIELDS)
          or (cmd == "create-attachment" and set(message)-{"guest_type","nodes"} == {"command", "node"} | (COMMANDS[cmd]-{"guest_type"}))),
          "invalid-command-fields")
     need(cm.matches(cm.NODE, message["node"]), "invalid-node")
@@ -82,6 +88,8 @@ def validate(message):
     if "expected_revision" in message:
         rev = message["expected_revision"]
         need(type(rev) is int and 1 <= rev < 2**53-1, "invalid-revision")
+    if "guest_instance" in message:
+        need(cm.matches(gi.INSTANCE,message["guest_instance"]),"invalid-guest-instance")
     if "vmid" in message:
         need(cm.matches(am.VMID,message["vmid"]),"invalid-guest-id")
     if "nodes" in message:
@@ -89,6 +97,8 @@ def validate(message):
         need(isinstance(nodes,list) and 1<=len(nodes)<=256
              and all(cm.matches(cm.NODE,n) for n in nodes)
              and len(set(nodes))==len(nodes),"invalid-node-selection")
+    if cm.MODE_FIELDS & set(message):
+        need(cm.MODE_FIELDS <= set(message) and all(cm.matches(cm.MODE,message[k]) for k in cm.MODE_FIELDS),"invalid-share-modes")
     if "policy" in message:
         need(isinstance(message["policy"], str) and message["policy"] in cm.POLICIES,
              "invalid-policy")
@@ -124,7 +134,7 @@ def resolve_guest(message, roster, eligible):
     need(item is not None and item[0] in eligible,"guest-not-found-or-owner-unverified")
     if "guest_type" in message:
         need(message["guest_type"]==item[1],"guest-type-mismatch")
-    return {"vmid":message["vmid"],"node":item[0],"type":item[1]}
+    return {"vmid":message["vmid"],"node":item[0],"type":item[1],"guest_instance":gi.lookup(item[0],item[1],message["vmid"])}
 
 
 def agent_native_json(args):
@@ -135,19 +145,36 @@ def agent_native_json(args):
     return cm.strict_json(result.stdout,cm.MAX_DOCUMENT)
 
 
-def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json):
-    """Standalone owner-scoped metadata; never call full inventory or guest agent."""
+def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json,eligible=None,metadata_only=False):
+    """Owner- and instance-scoped metadata; no guest execution."""
     roster=owners()
     need(roster.get(vmid)==(node,"vm"),"agent-guest-unverified")
+    instance=gi.current(node,"vm",vmid)
+    eligible={node} if eligible is None else eligible
     records=attachments()
     shares=catalog()
-    selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm"]
+    selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm" and r.get("guest_instance")==instance]
     need(len(selected)<=64,"agent-attachment-limit")
-    # Native current config is distinct from the merged pending configuration.
-    config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
-    need(isinstance(config,dict),"agent-native-config-unverified")
-    tags=[str(v).split(",",1)[0].removeprefix("dirid=")
-          for k,v in config.items() if re.fullmatch(r"virtiofs[0-9]",k)]
+    # Administrative policy reads need only the verified catalog, not devices.
+    tags=[]
+    mappings={}
+    if not metadata_only and any(item["desired_attached"] for item in selected):
+        config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
+        need(isinstance(config,dict),"agent-native-config-unverified")
+        tags=[str(v).split(",",1)[0].removeprefix("dirid=")
+              for k,v in config.items() if re.fullmatch(r"virtiofs[0-9]",k)]
+        if any("sm"+item["id"][:12] in tags for item in selected):
+            # One native call for all mappings; duplicates or malformed data
+            # cannot become ready. Unavailable mappings never mean detached.
+            try:
+                rows=native(["/cluster/mapping/dir"])
+                need(isinstance(rows,list),"agent-mapping-unverified")
+                for row in rows:
+                    need(isinstance(row,dict) and isinstance(row.get("id"),str)
+                         and row["id"] not in mappings,"agent-mapping-unverified")
+                    mappings[row["id"]]=row
+            except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+                mappings={}
     by_share={r["id"]:r for r in shares}
     result=[]
     for item in selected:
@@ -157,9 +184,9 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
         state="waiting"
         if not item["desired_attached"]:
             state="detached"
-        elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,{node}) is not None and tags.count(tag)==1:
+        elif am.secure_guest_path(item["guest_path"],"vm") and share and am.allowed_on(item,node) and cm.effective_policy(share,node,eligible) is not None and tags.count(tag)==1:
             try:
-                mapping=native(["/cluster/mapping/dir/"+tag])
+                mapping=mappings[tag]
                 maps=mapping["map"]
                 need(isinstance(maps,list) and len(maps)==1,"agent-mapping-unverified")
                 row=maps[0]
@@ -176,18 +203,20 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
         result.append({"id":item["id"],"name":share["name"] if share else "share",
             "tag":tag,"guest_path":item["guest_path"] or "/mnt/share-"+item["id"],
             "device_state":state,"revision":item["revision"]})
-    need(roster==owners() and records==attachments() and shares==catalog(),
+    need(roster==owners() and records==attachments() and shares==catalog() and gi.current(node,"vm",vmid)==instance,
          "agent-catalog-changed")
-    return {"vmid":vmid,"attachments":result}
+    return {"vmid":vmid,"guest_instance":instance,"attachments":result}
 
 
 
 def attachment_record(message, node, roster, eligible):
     guest=resolve_guest(message,roster,eligible)
     need(guest["node"]==node,"guest-owner-not-local")
+    need(cm.matches(gi.INSTANCE,guest["guest_instance"]) and message["guest_instance"]==guest["guest_instance"],"guest-instance-marker-required-or-changed")
     placement = {"allowed_nodes":sorted(message["nodes"])} if "nodes" in message else {}
+    need(am.secure_guest_path(message["guest_path"],guest["type"]),"guest-path-must-be-under-mnt")
     return am.validate({**placement,"schema_version":1,"revision":1,"id":message["attachment_id"],
-        "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],
+        "share_id":message["share_id"],"type":guest["type"],"vmid":guest["vmid"],"guest_instance":guest["guest_instance"],
         "subdir":message["subdir"],"guest_path":message["guest_path"],
         "desired_attached":False,"startup_enabled":False})
 
@@ -209,6 +238,7 @@ def create_record(message, node):
         "schema_version": 1, "revision": 1, "id": sid, "name": name,
         "protocol": "smb", "server": message["server"], "credential_ref": sid,
         "mount_point": "/mnt/nas/" + name + "-" + sid,
+        **({k:message[k] for k in cm.MODE_FIELDS} if cm.MODE_FIELDS <= set(message) else {}),
         "distribution": "selected-nodes", "default_mount_policy": message["policy"] if "nodes" in message else "on-demand",
         "nodes": {n: {"mount_policy": message["policy"]} for n in message.get("nodes",[node])},
     })
@@ -419,6 +449,10 @@ def dispatch(message, *, check_node=cm.check_standalone,
         need(message["nodes"]==[node],"standalone-assignment-must-be-local")
         candidate=selected_nodes_record(record,message["nodes"],{node})
         return {"share":public_record(publish(candidate,record["revision"]))}
+    if cmd == "set-share-modes":
+        record=current(catalog(),message["share_id"],message["expected_revision"])
+        need(cm.effective_policy(record,node,{node}) is not None,"share-not-assigned")
+        return {"share":public_record(publish(cm.validate_share({**record,**{k:message[k] for k in cm.MODE_FIELDS},"revision":record["revision"]+1}),record["revision"]))}
     if cmd == "set-policy":
         record = current(catalog(), message["share_id"], message["expected_revision"])
         candidate = policy_record(record, node, message["policy"])
@@ -486,7 +520,11 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         return provision_credentials(message,scope.node,clustered=True)
     if cmd=="catalog":
         return {"shares":[public_record(r) for r in catalog()]}
-    if cmd in ("attachment-power-state","guest-agent-config"):
+    if cmd=="guest-agent-config":
+        result=guest_agent_config(scope.node,message["vmid"],attachments,catalog,owners,eligible=scope.members)
+        need(read_scope()==scope,"cluster-scope-changed")
+        return result
+    if cmd=="attachment-power-state":
         raise cm.ConfigError("guest-power-operation-unsupported")
     if cmd == "resolve-guest":
         return {"guest":resolve_guest(message,owners(),scope.members)}
@@ -571,9 +609,11 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
         need(set(message.get("nodes",[scope.node]))<=scope.members,"node-selection-not-in-membership")
         candidate=create_record(message,scope.node)
         revision=0
-    elif cmd in ("set-policy","assign-node","set-share-nodes"):
+    elif cmd in ("set-policy","assign-node","set-share-nodes","set-share-modes"):
         record=current(catalog(),message["share_id"],message["expected_revision"])
-        if cmd=="set-share-nodes":
+        if cmd=="set-share-modes":
+            candidate=cm.validate_share({**record,**{k:message[k] for k in cm.MODE_FIELDS},"revision":record["revision"]+1})
+        elif cmd=="set-share-nodes":
             candidate=selected_nodes_record(record,message["nodes"],scope.members)
         elif cmd=="assign-node":
             need(record["distribution"]=="selected-nodes" and scope.node not in record["nodes"],
@@ -589,25 +629,95 @@ def cluster_metadata(message, read_scope=cc.scope, catalog=lambda:cm.list_defini
     return {"share":public_record(result["share"])}
 
 
+APPROVAL_KEY = Path("/etc/pveshare-api/queue-approval.key")
+APPROVAL_WINDOW = 300
+
+
+def approval_key():
+    # Dedicated root-only key, independent of the transport token and TLS key.
+    fd = os.open(APPROVAL_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and
+             stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1 and
+             st.st_size == 32, "unsafe-queue-approval-key")
+        key = f.read(33)
+        need(len(key) == 32, "invalid-queue-approval-key")
+        return key
+
+
+def approval_mac(key, request, window):
+    payload = ("pveshare-web-approval-v1:" + str(window) + ":" + q.digest(request)).encode("ascii")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
 def production_dispatch(message):
+    # Bind browser preparation to the root broker without changing the
+    # persisted queue format or the local root CLI/worker digest contract.
+    if not isinstance(message, dict):
+        raise cm.ConfigError("invalid-command")
+    cmd = message.get("command")
+    preparing = isinstance(cmd, str) and cmd in (
+        "prepare-action", "prepare-attachment-action", "prepare-preview", "prepare-startup-apply")
+    if cmd == "enqueue":
+        req = q.validate_request(message.get("request"))
+        supplied = message.get("approval_digest")
+        need(cm.matches(q.SHA, supplied), "explicit-approval-required")
+        key = approval_key()
+        window = int(time.time()) // APPROVAL_WINDOW
+        need(any(hmac.compare_digest(supplied, approval_mac(key, req, w))
+                 for w in (window, window - 1)), "explicit-approval-required")
+        message = {**message, "approval_digest": q.digest(req)}
+    elif preparing:
+        key = approval_key()
     # This gate must be deliberately enabled on a reviewed cluster installation.
     if os.environ.get("PVESHARE_CLUSTER_CATALOG")=="1" and cc.scope().mode=="clustered":
-        return cluster_metadata(message,effects=os.environ.get("PVESHARE_CLUSTER_EFFECTS")=="1")
-    return dispatch(message)
+        result = cluster_metadata(message,effects=os.environ.get("PVESHARE_CLUSTER_EFFECTS")=="1")
+    else:
+        result = dispatch(message)
+    if preparing:
+        req = result["request"]
+        result = {**result, "approval_digest": approval_mac(key, req, int(time.time()) // APPROVAL_WINDOW)}
+    return result
 
 
-def read_message(conn):
+GUEST_READ_COMMANDS = frozenset(("resolve-guest", "guest-agent-config", "guest-agent-catalog"))
+
+
+def production_guest_read(message):
+    """Dedicated read-only broker; never calls the mutation dispatcher."""
+    need(isinstance(message,dict) and set(message)=={"command","node","vmid"}
+         and isinstance(message["command"],str) and message["command"] in GUEST_READ_COMMANDS
+         and cm.matches(cm.NODE,message["node"]) and cm.matches(am.VMID,message["vmid"]),
+         "invalid-guest-read")
+    scope=cc.scope()
+    need(scope.node==message["node"],"wrong-target-node")
+    if message["command"]=="resolve-guest":
+        roster=am.guest_owners()
+        guest=resolve_guest(message,roster,scope.members)
+        need(roster==am.guest_owners() and gi.lookup(guest["node"],guest["type"],guest["vmid"])==guest["guest_instance"],
+             "guest-identity-changed")
+        result={"guest":guest}
+    else:
+        result=guest_agent_config(scope.node,message["vmid"],am.list_definitions,
+            lambda:cm.list_definitions(cm.DEFAULT_DIRECTORY),am.guest_owners,
+            eligible=scope.members,metadata_only=message["command"]=="guest-agent-catalog")
+    need(cc.scope()==scope,"guest-scope-changed")
+    return result
+
+
+def read_message(conn, maximum=MAX_REQUEST):
     deadline = time.monotonic() + 2
     raw = bytearray()
     while True:
         remaining = deadline-time.monotonic()
         need(remaining > 0, "request-timeout")
         conn.settimeout(remaining)
-        part = conn.recv(min(4096, MAX_REQUEST+1-len(raw)))
+        part = conn.recv(min(4096, maximum+1-len(raw)))
         if not part:
-            return cm.strict_json(bytes(raw), MAX_REQUEST)
+            return cm.strict_json(bytes(raw), maximum)
         raw.extend(part)
-        need(len(raw) <= MAX_REQUEST, "request-too-large")
+        need(len(raw) <= maximum, "request-too-large")
 
 
 def handle(conn, uid, run=production_dispatch):
@@ -615,7 +725,7 @@ def handle(conn, uid, run=production_dispatch):
         return
     message = None
     try:
-        message = read_message(conn)
+        message = read_message(conn,512) if run is production_guest_read else read_message(conn)
         result = {"ok": True, "schema_version": 1, **run(message)}
     except cm.ConfigError as exc:
         # Only fixed, non-secret deletion reason codes are exposed.
@@ -637,13 +747,14 @@ def handle(conn, uid, run=production_dispatch):
 
 
 def main():
-    if os.geteuid() != 0:
+    import sys
+    if os.geteuid() != 0 or sys.argv[1:] not in ([], ["--guest-read-only"]):
         return 1
     uid = pwd.getpwnam("pveshare-api").pw_uid
     if uid == 0:
         return 1
     with socket.socket(fileno=0) as conn:
-        handle(conn, uid)
+        handle(conn, uid, run=production_guest_read if sys.argv[1:] else production_dispatch)
     return 0
 
 

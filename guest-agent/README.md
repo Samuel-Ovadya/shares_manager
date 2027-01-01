@@ -117,3 +117,30 @@ Stops/disables the service, removes program, units, config and token, but
 preserves mounted filesystems and ownership history. If desired, first disable
 the policies and let normal unmount finish; revoke the token in the WebApp
 afterwards. Review any retained state before reinstalling for a different VM.
+
+### Upgrade an installed agent without changing its token
+
+The new authenticated archive is advertised via the existing WebApp dialog.
+Reinstall with the existing token, unchanged mount root and desktop users, or
+copy the reviewed `guest-agent/agent.py` from the updated trusted checkout to
+the VM and compare its SHA-256 with the repository deployment manifest.
+After confirming no synchronization is active, install the reviewed file:
+
+```bash
+sudo systemctl stop pveshare-guest-agent.timer
+if sudo systemctl is-active --quiet pveshare-guest-agent.service; then
+  echo 'Synchronization in progress; wait for it to finish before updating.'
+  sudo systemctl start pveshare-guest-agent.timer
+else
+  sudo install -o root -g root -m 0755 guest-agent/agent.py /usr/local/sbin/pveshare-guest-agent
+  sudo systemctl start pveshare-guest-agent.timer
+fi
+```
+
+The executable-only update preserves config, token, ownership, and existing
+mounts. Sync after updating if needed. Status now observes the kernel mount
+table and labels the previous report separately; legacy reports without a
+path cannot prove a current matching mount. A failed configuration request
+does not authorize any destructive action. The client retries one transient
+429/502/503/504 or transport error with bounded backoff; invalid response
+data and rejected authentication are not retried.

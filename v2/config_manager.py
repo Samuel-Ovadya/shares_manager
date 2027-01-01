@@ -32,6 +32,8 @@ NODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 POLICIES = {"manual", "always", "on-demand"}
 DISTRIBUTIONS = {"all-eligible-nodes", "selected-nodes"}
+MODE_FIELDS = {"file_mode", "dir_mode"}
+MODE = re.compile(r"0[0-7]{3}")
 FIELDS = {
     "schema_version", "revision", "id", "name", "protocol", "server",
     "credential_ref", "mount_point", "distribution", "default_mount_policy", "nodes",
@@ -117,7 +119,7 @@ def valid_path(value):
 
 
 def validate_share(record):
-    require(isinstance(record, dict) and set(record) == FIELDS,
+    require(isinstance(record, dict) and set(record) in (FIELDS, FIELDS | MODE_FIELDS),
             "Share fields must exactly match schema version 1")
     require(type(record["schema_version"]) is int and record["schema_version"] == 1,
             "Unsupported share schema")
@@ -126,6 +128,8 @@ def validate_share(record):
     require(matches(ID, record["id"]), "Invalid global share ID")
     require(matches(NAME, record["name"]) and record["name"] not in {".", ".."}
             and not record["name"].startswith("--"), "Invalid share name")
+    if MODE_FIELDS <= set(record):
+        require(all(matches(MODE,record[k]) for k in MODE_FIELDS), "Invalid octal permission mode")
     require(record["protocol"] == "smb", "Unsupported protocol")
     require(valid_server(record["server"]), "Invalid NAS server")
     require(matches(ID, record["credential_ref"]), "Invalid opaque credential reference ID")
@@ -145,6 +149,22 @@ def validate_share(record):
         require(isinstance(policy["mount_policy"], str)
                 and policy["mount_policy"] in POLICIES, "Invalid node mount policy")
     return record
+
+
+def mount_modes(sid, name, server, path, file_mode, dir_mode, directory=DEFAULT_DIRECTORY):
+    """A managed definition takes precedence only when explicitly configured.
+    Legacy records retain their local values; mismatched evidence fails closed."""
+    require(all(matches(MODE,v) for v in (file_mode,dir_mode)), "Invalid local mode")
+    if not matches(ID,sid):
+        return file_mode,dir_mode
+    require(directory.is_dir() and not directory.is_symlink(),"Share catalog unavailable")
+    target=directory/(sid+".json")
+    if not os.path.lexists(target):
+        return file_mode,dir_mode
+    record=validate_share(read_json(target))
+    require((record["id"],record["name"],record["server"],record["mount_point"])==
+            (sid,name,server,path),"Share definition identity mismatch")
+    return record.get("file_mode",file_mode),record.get("dir_mode",dir_mode)
 
 
 def effective_policy(record, node, eligible_nodes):

@@ -1,6 +1,12 @@
 'use strict';
 const el=id=>document.getElementById(id);
+async function managementFetch(url,options){
+  const r=await fetch(url,options);
+  if(r.status===401){location.reload();throw Error('Sign-in required');}
+  return r;
+}
 const label=x=>x==null?'Unknown':String(x);
+let nodeEnrollmentEnabled=false,nodeEnrollmentTarget=null,nodeEnrollmentBusy=false;
 let guestAgentEnabled=false,agentTarget=null,agentBusy=false;
 let pending=false, timer=null, configured=false, last=null, writeEnabled=false, clusterCatalog=false, clusterEffects=false, writeBusy=false, credentialTarget=null, refreshAgain=false, shareEditTarget=null,createSelected=null,credentialNodes=null,attachSelected=null,guestInventory=null,guestShares=[],guestLoading=false,guestLoadError=null,attachmentEditTarget=null;
 function set(id,value){el(id).textContent=value;}
@@ -16,7 +22,7 @@ function state(s,current){if(!current)return pill('Unverified','warn');return pi
 function clear(message){
   last=null;if(writeEnabled){el('create-share').querySelector('button').disabled=true;el('attach-submit').disabled=true;}['node-count','share-count','mount-count','attachment-count'].forEach(x=>set(x,'—'));
   set('node-detail','Membership unverified');set('timestamp','No current observations');set('mode','No verified live inventory');
-  rows('node-rows',[],5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
+  rows('node-rows',[],nodeEnrollmentEnabled?6:5,message);rows('share-rows',[],writeEnabled?7:6,message);rows('attachment-rows',[],writeEnabled?9:8,message);
 }
 function memberNodes(data){
   if(!data?.roster_verified||!(data.mode==='standalone'||data.mode==='clustered'&&clusterCatalog))return [];
@@ -74,7 +80,7 @@ function render(data){
   set('mount-count',current.length?(complete?'':'≥ ')+shares.filter(s=>s.mount_state==='matching').length:'—');
   set('attachment-count',current.length?(complete?'':'≥ ')+attachments.length:'—');
   set('timestamp','Snapshot '+time(data.generated_at));
-  rows('node-rows',nodes.map(n=>[n.node,boolean(n.member_online,'Online','Offline'),n.current?pill('Current','good'):pill(n.error??'Unverified','warn'),time(n.observed_at),n.warning_count]),5,'No node evidence.');
+  rows('node-rows',nodes.map(n=>[n.node,boolean(n.member_online,'Online','Offline'),n.current?pill('Current','good'):pill(n.error??'Unverified','warn'),time(n.observed_at),n.warning_count,...(nodeEnrollmentEnabled?[nodeEnrollmentActions(n,data)]:[])]),nodeEnrollmentEnabled?6:5,'No node evidence.');
   for(const filter of ['share-node-filter','attachment-node-filter']){
     if(el(filter))options(el(filter),[['','All nodes'],...nodes.map(n=>[n.node,n.node])]);
   }
@@ -94,7 +100,7 @@ async function refresh(extended=false){
   pending=true;clearTimeout(timer);el('refresh').disabled=true;el('extended').disabled=true;
   set('notice',extended?'Checking node connectivity…':'Requesting fresh observations…');
   try{
-    const res=await fetch('/api/v1/dashboard'+(extended?'?extended=true':''),{headers:{'X-PVEShare-UI':'1'},cache:'no-store'});
+    const res=await managementFetch('/api/v1/dashboard'+(extended?'?extended=true':''),{headers:{'X-PVEShare-UI':'1'},cache:'no-store'});
     const data=await res.json();
     if(!res.ok){if(data.error==='node-source-not-configured')configured=false;throw Error(data.error??'unavailable');}
     configured=true;render(data);
@@ -108,11 +114,16 @@ el('refresh').addEventListener('click',()=>{refresh(false);if(writeEnabled)loadG
 el('extended').addEventListener('click',()=>refresh(true));
 for(const id of ['share-node-filter','attachment-node-filter'])el(id).addEventListener('change',()=>{if(last)render(last);});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);timer=null;}else if(configured)refresh(false);});
-async function operation(message){
-  const response=await fetch('/api/v1/ops',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
-  const result=await response.json();
-  if(!response.ok||result.ok!==true)throw Error(result.error??'Operation unavailable or uncertain');
+async function managementResult(response,fallback){
+  let result;
+  try{result=await response.json();}
+  catch{throw Error(fallback+' (HTTP '+response.status+'). Inspect current state before retrying.');}
+  if(!response.ok||result?.ok!==true)throw Error(typeof result?.error==='string'?result.error:fallback+' (HTTP '+response.status+')');
   return result;
+}
+async function operation(message){
+  const response=await managementFetch('/api/v1/ops',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  return managementResult(response,'Operation unavailable or uncertain');
 }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function awaitOperation(node,id){
@@ -204,6 +215,9 @@ function showShareEdit(n,s,mode){
   set('share-edit-note',canEdit?'Endpoint edits require no local credentials, mounts or attachments.':
     mode==='clustered'?'Endpoint editing requires verified decommission on every assigned node; not enabled on clusters yet.':
     'Detach/remove attachments, unmount, disable startup and remove local registration before editing the endpoint.');
+  for(const id of ['share-edit-file-mode','share-edit-dir-mode','share-edit-modes-save'])el(id).disabled=true;
+  el('share-edit-file-mode').value='';el('share-edit-dir-mode').value='';
+  set('share-edit-mode-note','Loading desired permissions…');
   el('share-edit-nodes').replaceChildren();
   set('share-edit-node-note','Loading current assignments…');
   el('share-edit-nodes-save').disabled=true;
@@ -215,6 +229,10 @@ function showShareEdit(n,s,mode){
     if(!record||record.revision!==s.desired_revision)throw Error('Share changed; refresh and reopen Edit');
     const members=memberNodes(last);
     const selected=new Set(record.distribution==='selected-nodes'?Object.keys(record.nodes):members.map(x=>x.node));
+    el('share-edit-file-mode').value=record.file_mode??'';
+    el('share-edit-dir-mode').value=record.dir_mode??'';
+    for(const id of ['share-edit-file-mode','share-edit-dir-mode','share-edit-modes-save'])el(id).disabled=false;
+    set('share-edit-mode-note',record.file_mode?'Saved modes apply on next mount; live mounts unchanged.':'Using local registration modes. Enter both values to select an explicit global policy.');
     target.record=record;target.selection=selected;target.original=new Set(selected);
     const locked=new Set();
     if(record.distribution!=='selected-nodes'||mode==='standalone'||!clusterEffects){
@@ -272,6 +290,19 @@ el('share-edit-nodes-save').addEventListener('click',async()=>{
     }catch(e){throw Error('Assignment update '+(done.length?'partially saved ('+done.join('; ')+')':'not confirmed')+': '+e.message);}
   });
   if(provision)showCredentialDialog({node:available[0]},provision,false,available);
+});
+function validMode(value){return typeof value==='string'&&/^0[0-7]{3}$/.test(value);}
+el('share-edit-modes-save').addEventListener('click',async()=>{
+  if(writeBusy||!shareEditTarget?.record)return;
+  const {n,s,record}=shareEditTarget;
+  const file_mode=el('share-edit-file-mode').value,dir_mode=el('share-edit-dir-mode').value;
+  if(!validMode(file_mode)||!validMode(dir_mode)){set('share-edit-mode-note','Enter both four-digit octal modes (e.g. 0666 and 0777).');return;}
+  if(!window.confirm('Save permissions for the next mount? Existing mounts and guests will remain unchanged.'))return;
+  el('share-edit-dialog').close();
+  await writeFlow(async()=>{
+    await operation({command:'set-share-modes',node:n.node,share_id:s.id,expected_revision:record.revision,file_mode,dir_mode});
+    set('write-result','Permissions saved. Applies on the next mount; no remount was performed.');
+  });
 });
 el('share-edit-form').addEventListener('submit',e=>{
   e.preventDefault();
@@ -578,8 +609,23 @@ for(const key of ['manual','fstab','desktop']){
   });
 }
 async function agentAdmin(message){
-  const r=await fetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
-  const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
+  const inspect=message.action==='inspect';
+  const options={method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'};
+  for(let attempt=0;;attempt++){
+    let r;
+    try{r=await managementFetch('/api/v1/agent/admin',options);}
+    catch(e){
+      if(inspect&&attempt===0&&e instanceof TypeError){await sleep(1000);continue;}
+      if(e instanceof TypeError)throw Error(inspect?'Guest agent inspection unavailable; refresh to retry.':'Guest agent request outcome uncertain; refresh and verify before retrying.');
+      throw e;
+    }
+    // Inspection is read-only; enrollment, rotation, revocation and policy
+    // writes must never be automatically replayed after an uncertain response.
+    if(inspect&&attempt===0&&[429,502,503,504].includes(r.status)){
+      await r.text().catch(()=>{});await sleep(1000);continue;
+    }
+    return managementResult(r,inspect?'Guest agent inspection unavailable':'Guest agent request unavailable or uncertain');
+  }
 }
 function guestAgentInstallCommand(endpoint,vmid,digest){
   if(!/^[a-f0-9]{64}$/.test(digest??''))throw Error('Agent installer unavailable; update the WebApp.');
@@ -599,33 +645,58 @@ function guestAgentInstallCommand(endpoint,vmid,digest){
   ].join('\n');
   return 'sudo bash -c '+shellQuote(script)+' -- '+shellQuote(endpoint)+' '+shellQuote(vmid);
 }
+function disableAgentActions(){
+  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save','agent-policy','agent-read-only','agent-shortcut'])el(id).disabled=true;
+}
 async function refreshAgentDialog(){
   if(!agentTarget)return;
   const target=agentTarget;
-  const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
-  if(agentTarget!==target)return;
-  const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
-  el('agent-policy').value=settings.policy;
-  el('agent-read-only').checked=settings.read_only;
-  el('agent-shortcut').checked=settings.shortcut;
-  el('agent-enroll').disabled=d.enrolled;
-  el('agent-rotate').disabled=!d.enrolled;
-  el('agent-revoke').disabled=!d.enrolled;
-  el('agent-save').disabled=!d.enrolled;
-  const seen=d.status?.last_seen;
-  set('agent-state',!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
-  const reported=d.status?.attachments?.find(a=>a.id===target.id);
-  set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
-  el('agent-install-command').value=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
+  disableAgentActions();
+  el('agent-refresh').disabled=true;
+  set('agent-state','Verifying guest enrollment and attachment…');
+  set('agent-runtime','');
+  try{
+    const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
+    if(agentTarget!==target)return;
+    const attachment=Array.isArray(d.attachments)&&d.attachments.some(a=>a.id===target.id);
+    const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
+    const install=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
+    el('agent-policy').value=settings.policy;
+    el('agent-read-only').checked=settings.read_only;
+    el('agent-shortcut').checked=settings.shortcut;
+    el('agent-enroll').disabled=d.enrolled!==false;
+    el('agent-rotate').disabled=d.enrolled!==true;
+    el('agent-revoke').disabled=d.enrolled!==true;
+    const editable=d.enrolled===true&&d.requires_rotation===false&&attachment;
+    for(const id of ['agent-save','agent-policy','agent-read-only','agent-shortcut'])el(id).disabled=!editable;
+    const seen=d.status?.last_seen;
+    set('agent-state',d.requires_rotation===true?'Re-enrollment required: rotate guest token before saving policy':!d.enrolled?'Not enrolled; enroll VM before saving policy':!attachment?'Attachment identity not verified; policy read-only':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
+    const reported=d.status?.attachments?.find(a=>a.id===target.id);
+    const reportedAt=d.status?.report_at;
+    const stale=!reportedAt||Date.now()-reportedAt>180000;
+    set('agent-runtime',reported?(stale?'Current mount unknown; last guest report: ':'Guest self-report: ')+reported.state:'No guest runtime report for this attachment');
+    el('agent-install-command').value=install;
+  }catch(e){
+    if(agentTarget===target){disableAgentActions();set('agent-state','Guest enrollment unverified; refresh to retry.');el('agent-install-command').value='';}
+    throw e;
+  }finally{if(agentTarget===target)el('agent-refresh').disabled=false;}
+}
+async function inspectAgentDialog(){
+  if(agentBusy||!agentTarget)return;
+  const target=agentTarget;
+  agentBusy=true;
+  set('agent-note','');
+  try{await refreshAgentDialog();}catch(e){if(agentTarget===target)set('agent-note',e.message);}
+  finally{agentBusy=false;}
 }
 async function openAgentDialog(n,a){
   if(agentBusy)return;
   agentTarget={node:n.node,vmid:String(a.vmid),id:a.id};
   set('agent-target',guestLabel(a.vmid)+' · '+(n.shares?.find(s=>s.id===a.share_id)?.name??a.share_id));
   set('agent-note','');el('agent-install-command').value='';el('agent-token').value='';el('agent-token-row').hidden=true;
-  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save'])el(id).disabled=true;
+  disableAgentActions();
   el('agent-settings-dialog').showModal();
-  try{await refreshAgentDialog();}catch(e){set('agent-note',e.message);}
+  await inspectAgentDialog();
 }
 async function agentChange(action){
   if(agentBusy||!agentTarget)return;
@@ -633,25 +704,27 @@ async function agentChange(action){
   if(action==='rotate'||action==='revoke'){
     if(!window.confirm(action==='rotate'?'Rotate this VM token? The old agent must be re-enrolled.':'Revoke this VM token? Existing guest mounts are preserved.'))return;
   }
-  agentBusy=true;
+  const message={action,node:target.node,vmid:target.vmid};
+  if(action==='set-policy'){
+    if(el('agent-save').disabled)return;
+    message.attachment_id=target.id;
+    message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
+  }
+  agentBusy=true;disableAgentActions();el('agent-refresh').disabled=true;
   try{
-    const message={action,node:target.node,vmid:target.vmid};
-    if(action==='set-policy'){
-      message.attachment_id=target.id;
-      message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
-    }
     const d=await agentAdmin(message);
     if(agentTarget!==target)return;
     if(d.token){el('agent-token').value=d.token;el('agent-token-row').hidden=false;}
     else if(action==='revoke'){el('agent-token').value='';el('agent-token-row').hidden=true;}
-    set('agent-note',action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.');
-    await refreshAgentDialog();
-  }catch(e){set('agent-note',e.message);}
-  finally{agentBusy=false;}
+    const note=action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.';
+    set('agent-note',note);
+    try{await refreshAgentDialog();}catch(e){if(agentTarget===target)set('agent-note',note+' Refresh failed: '+e.message);}
+  }catch(e){if(agentTarget===target){set('agent-state','Guest enrollment unverified; refresh before retrying.');set('agent-note',e.message);}}
+  finally{agentBusy=false;if(agentTarget===target)el('agent-refresh').disabled=false;}
 }
 for(const [id,action] of [['agent-enroll','enroll'],['agent-rotate','rotate'],['agent-revoke','revoke'],['agent-save','set-policy']])
   el(id).addEventListener('click',()=>agentChange(action));
-el('agent-refresh').addEventListener('click',()=>refreshAgentDialog().catch(e=>set('agent-note',e.message)));
+el('agent-refresh').addEventListener('click',inspectAgentDialog);
 el('agent-close').addEventListener('click',()=>el('agent-settings-dialog').close());
 el('agent-settings-dialog').addEventListener('close',()=>{agentTarget=null;el('agent-token').value='';el('agent-token-row').hidden=true;});
 for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-install','agent-install-command']])
@@ -659,7 +732,7 @@ for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-ins
 function attachmentActions(n,a,mode){
   const wrap=document.createElement('div');wrap.className='share-actions';
   if(!(mode==='standalone'||(mode==='clustered'&&clusterCatalog))||!n.current||a.owner_node!==n.node||!Number.isInteger(a.desired_revision)){
-    wrap.textContent='Unavailable';return wrap;
+    wrap.textContent=a.findings?.includes('guest-instance-unbound-or-mismatch')?'Guest identity unverified — adopt or review on Proxmox':'Unavailable';return wrap;
   }
   const effects=mode==='standalone'||clusterEffects;
   const base={node:n.node,attachment_id:a.id,expected_revision:a.desired_revision};
@@ -677,7 +750,7 @@ function attachmentActions(n,a,mode){
     }
   }
   const share=n.shares?.find(s=>s.id===a.share_id);
-  if(guestAgentEnabled&&mode==='standalone'&&a.type==='vm'){
+  if(guestAgentEnabled&&(mode==='standalone'||mode==='clustered'&&clusterCatalog)&&a.type==='vm'){
     const b=document.createElement('button');b.className='secondary';b.textContent='Guest agent';
     b.disabled=writeBusy;b.addEventListener('click',()=>openAgentDialog(n,a));wrap.append(b);
   }
@@ -747,6 +820,11 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     const route=routeNode(data,selected);
     if(!route||!validSelection(data,selected))throw Error('Select a current guest node');
     const {guest}=await operation({command:'resolve-guest',node:route.node,vmid});
+    if(!guest.guest_instance)throw Error('Guest enrollment required: add a Share Manager instance tag in Proxmox.');
+    const guestPath=el('attach-path').value;
+    if(!((guest.type==='vm'&&guestPath==='')||(guestPath.startsWith('/mnt/')&&!guestPath.endsWith('/')&&
+      !guestPath.split('/').slice(1).some(p=>!p||p==='.'||p==='..')&&!/[\x00-\x1f\x7f,\\]/.test(guestPath))))
+      throw Error('Guest mount path must be below /mnt, for example /mnt/nas/work.');
     const owner=memberNodes(data).find(n=>n.node===guest.node&&n.current&&selected.has(n.node));
     if(!owner)throw Error('Guest '+vmid+' is owned by '+guest.node+'; select its current node and refresh');
     if(!window.confirm('Create attachment for guest '+vmid+' on '+guest.node+'? Missing share assignments will be added automatically. The guest device is not attached until requested.'))return;
@@ -755,7 +833,7 @@ el('create-attachment').addEventListener('submit',async e=>{e.preventDefault();
     let r;
     try{
       r=await operation({command:'create-attachment',node:guest.node,share_id,attachment_id,
-        vmid,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:el('attach-path').value});
+        vmid,guest_instance:guest.guest_instance,nodes:[...selected],subdir:el('attach-subdir').value,guest_path:guestPath});
     }catch(e){throw Error((added.length?'Share assignments added ('+added.join(', ')+'); attachment creation not confirmed: ':'Attachment creation not confirmed: ')+e.message);}
     el('attach-vmid').value='';attachSelected=null;refreshAttachmentOptions(last);el('attach-subdir').value='';el('attach-path').value='';
     credentials=await attachmentCredentials(data,share,selected);
@@ -768,20 +846,157 @@ el('create-share').addEventListener('submit',async e=>{
   if(writeBusy||!createSelected||!validSelection(last,createSelected))return;
   const selected=[...createSelected],route=routeNode(last,createSelected),available=provisionableNodes(last,selected);
   const name=el('create-name').value,server=el('create-server').value,policy=el('create-policy').value;
+  const file_mode=el('create-file-mode').value||'0666',dir_mode=el('create-dir-mode').value||'0777';
+  if(!validMode(file_mode)||!validMode(dir_mode)){set('write-result','Invalid octal permission mode.');return;}
   if(!window.confirm('Create share on '+selected.join(', ')+'? Registration follows after credentials are provisioned. No mount will occur.'))return;
   let created=null;
   await writeFlow(async()=>{
     const bytes=crypto.getRandomValues(new Uint8Array(16));
     const share_id=[...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
-    const r=await operation({command:'create-share',node:route.node,nodes:selected,share_id,name,server,policy});
+    const r=await operation({command:'create-share',node:route.node,nodes:selected,share_id,name,server,policy,file_mode,dir_mode});
     created={id:r.share.id,name:r.share.name,desired_revision:r.share.revision};
     set('write-result','Definition created on '+selected.join(', ')+'. Offline nodes will need credentials when reachable.');
     el('create-name').value='';el('create-server').value='';
   });
   if(created&&available.length)showCredentialDialog({node:available[0]},created,false,available);
 });
+function nodeEnrollmentActions(n,data){
+  const wrap=document.createElement('div');wrap.className='share-actions';
+  const state=n.enrollment?.state??'unknown';
+  if(n.enrollment?.rotation_pending)wrap.append(pill('Rotation staged','warn'));
+  wrap.append(pill(state==='paired'?'Paired':state==='enrolled'?'Enrolled':state==='pending'?'Invitation pending':state==='revoked'?'Revoked':'Not enrolled',['paired','enrolled'].includes(state)?'good':'warn'));
+  const b=document.createElement('button');b.type='button';b.className='secondary';
+  b.textContent=['paired','enrolled'].includes(state)?'Manage enrollment':'Enroll';
+  b.disabled=state==='unknown'||(!['paired','enrolled','pending'].includes(state)&&!(data.roster_verified&&data.mode==='clustered'&&n.member_online===true));
+  b.addEventListener('click',()=>openNodeEnrollment(n,data));wrap.append(b);return wrap;
+}
+function openNodeEnrollment(n,data){
+  if(nodeEnrollmentBusy)return;
+  nodeEnrollmentTarget={node:n.node};
+  set('node-enrollment-target',n.node);
+  const state=n.enrollment?.state;
+  set('node-enrollment-status',state==='paired'?'Manually paired. Rotation requires administrator approval and the existing node key.':state==='enrolled'?'Enrolled with its own certificate and node credential.':state==='pending'?'An invitation is pending. A new invitation cancels the old one.':state==='revoked'?'WebApp trust revoked. Re-enrollment requires a fresh certificate key and token.':'Not enrolled.');
+  const known=['paired','enrolled'].includes(state)&&n.enrollment?.endpoint;
+  if(n.enrollment?.rotation_pending)set('node-enrollment-status','Rotation staged. Resume the node rotation helper; do not manually revert identity.');
+  el('node-enrollment-rotate').hidden=!known||n.enrollment?.rotation_pending===true;
+  el('node-enrollment-cancel-rotation').hidden=n.enrollment?.rotation_invited!==true;
+  el('node-enrollment-rotate').disabled=el('node-enrollment-cancel-rotation').disabled=location.protocol!=='https:';
+  el('node-address-row').hidden=!known||n.enrollment?.rotation_pending===true;
+  set('node-current-address',known?'Current API address: '+n.enrollment.host:'');
+  el('node-address-command').value=known?'bash deploy/announce-paired-node-address.sh '+shellQuote(n.enrollment.endpoint)+' NEW_LOCAL_IP':'';
+  el('node-enrollment-ip-row').hidden=['paired','enrolled'].includes(state);
+  el('node-enrollment-ip').value='';
+  el('node-enrollment-invite').hidden=['paired','enrolled'].includes(state);
+  el('node-enrollment-invite').disabled=location.protocol!=='https:'||!data.roster_verified||data.mode!=='clustered'||n.member_online!==true;
+  el('node-enrollment-cancel').hidden=state!=='pending';
+  el('node-enrollment-revoke').hidden=n.enrollment?.managed!==true;
+  el('node-retirement-row').hidden=!known;
+  el('node-retirement-command').value=known?'bash deploy/retire-paired-node.sh '+shellQuote(n.node):'';
+  set('node-retirement-note',n.enrollment?.managed?'Run the local retirement command after revoking WebApp trust.':'Root-paired node: local API shutdown only; changing fixed WebApp trust requires coordinated offline recovery.');
+  el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=location.protocol!=='https:';
+  el('node-enrollment-secret').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';
+  set('node-enrollment-note',location.protocol!=='https:'?'Open the HTTPS WebApp URL to manage invitations.':'');
+  el('node-enrollment-dialog').showModal();
+}
+async function nodeEnrollmentChange(action){
+  if(!nodeEnrollmentTarget||nodeEnrollmentBusy)return;
+  const target=nodeEnrollmentTarget;
+  if(action==='rotate'&&!window.confirm('Rotate certificate and token for '+target.node+'? Pause management activity; run the helper on that node.'))return;
+  if(action==='revoke'&&!window.confirm('Revoke WebApp trust for '+target.node+' (including any staged replacement)? This does not stop the node API. Run the local retirement helper to disable it. Existing mounts and queued operations remain unchanged.'))return;
+  const message={action,node:target.node};
+  if(action==='invite'){
+    message.host=el('node-enrollment-ip').value.trim();
+    if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(message.host)){set('node-enrollment-note','Enter the node management IPv4 address.');return;}
+  }
+  nodeEnrollmentBusy=true;
+  for(const id of ['node-enrollment-invite','node-enrollment-cancel','node-enrollment-revoke','node-enrollment-rotate','node-enrollment-cancel-rotation'])el(id).disabled=true;
+  try{
+    const response=await managementFetch('/api/v1/nodes/enrollment/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+    const d=await response.json();if(!response.ok||d.ok!==true)throw Error(d.error??'Enrollment unavailable');
+    if(nodeEnrollmentTarget!==target)return;
+    if(action==='invite'||action==='rotate'){
+      el('node-enrollment-token').value=d.token;
+      el('node-enrollment-command').value=(action==='rotate'?'bash deploy/rotate-paired-node.sh ':'bash deploy/enroll-paired-node.sh ')+shellQuote(d.endpoint);
+      el('node-enrollment-secret').hidden=false;
+      el(action==='rotate'?'node-enrollment-cancel-rotation':'node-enrollment-cancel').hidden=false;
+      set('node-enrollment-status','Invitation pending until '+time(d.expires_at)+'.');
+      set('node-enrollment-note',action==='rotate'?'Run on the already paired node. Paste the invitation at the hidden prompt. If interrupted, resume using the helper with --resume.':'Prepare and activate paired HTTPS on the new node first, then run the command from its repository. Paste the invitation only at the hidden prompt.');
+    }else{
+      el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+      el('node-enrollment-dialog').close();
+    }
+    refresh(false);
+  }catch(e){if(nodeEnrollmentTarget===target)set('node-enrollment-note',e.message);}
+  finally{
+    nodeEnrollmentBusy=false;
+    if(nodeEnrollmentTarget===target){
+      const n=last?.nodes?.find(x=>x.node===target.node),state=n?.enrollment?.state;
+      el('node-enrollment-invite').disabled=location.protocol!=='https:'||!last?.roster_verified||last.mode!=='clustered'||n?.member_online!==true||['paired','enrolled'].includes(state);
+      el('node-enrollment-cancel').disabled=el('node-enrollment-revoke').disabled=el('node-enrollment-rotate').disabled=el('node-enrollment-cancel-rotation').disabled=location.protocol!=='https:';
+    }
+  }
+}
+for(const action of ['invite','cancel','revoke','rotate','cancel-rotation'])el('node-enrollment-'+action).addEventListener('click',()=>nodeEnrollmentChange(action));
+el('node-enrollment-close').addEventListener('click',()=>el('node-enrollment-dialog').close());
+el('node-enrollment-dialog').addEventListener('close',()=>{
+  nodeEnrollmentTarget=null;el('node-retirement-command').value='';el('node-retirement-row').hidden=true;el('node-address-command').value='';el('node-address-row').hidden=true;el('node-enrollment-token').value='';el('node-enrollment-command').value='';el('node-enrollment-secret').hidden=true;
+});
+el('node-retirement-copy').addEventListener('click',async()=>{const field=el('node-retirement-command');try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied local retirement command.');}catch{field.select();}});
+el('node-address-copy').addEventListener('click',async()=>{const field=el('node-address-command');try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied. Replace NEW_LOCAL_IP with the node address.');}catch{field.select();}});
+for(const id of ['token','command'])el('node-enrollment-copy-'+id).addEventListener('click',async()=>{
+  const field=el('node-enrollment-'+id);
+  try{await navigator.clipboard.writeText(field.value);set('node-enrollment-note','Copied.');}
+  catch{field.select();set('node-enrollment-note','Select and copy manually.');}
+});
+
+async function authPost(action,message){
+  const response=await fetch('/api/v1/auth/'+action,{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
+  const d=await response.json();
+  if(!response.ok||d.ok!==true)throw Error(d.error??'Authentication unavailable');
+  return d;
+}
+function showLogin(note='',unavailable=false){
+  el('admin-http-warning').hidden=location.protocol==='https:';
+  set('admin-login-note',note);
+  el('admin-login-submit').disabled=unavailable;el('admin-retry').hidden=!unavailable;
+  if(!el('admin-login-dialog').open)el('admin-login-dialog').showModal();
+}
+el('admin-login-dialog').addEventListener('cancel',e=>e.preventDefault());
+el('admin-retry').addEventListener('click',()=>location.reload());
+el('admin-login-form').addEventListener('submit',async e=>{
+  e.preventDefault();const button=el('admin-login-submit');if(button.disabled)return;button.disabled=true;
+  const password=el('admin-login-password').value;el('admin-login-password').value='';
+  try{await authPost('login',{password});location.reload();}
+  catch(e){set('admin-login-note',e.message);button.disabled=false;}
+});
+el('admin-change-open').addEventListener('click',()=>{
+  el('admin-change-form').reset();set('admin-change-note','');el('admin-change-dialog').showModal();
+});
+el('admin-change-close').addEventListener('click',()=>el('admin-change-dialog').close());
+el('admin-change-dialog').addEventListener('close',()=>{el('admin-change-form').reset();set('admin-change-note','');});
+el('admin-change-form').addEventListener('submit',async e=>{
+  e.preventDefault();const button=el('admin-change-submit');if(button.disabled)return;
+  const current_password=el('admin-current-password').value,new_password=el('admin-new-password').value;
+  if(new_password!==el('admin-confirm-password').value){set('admin-change-note','New passwords do not match.');return;}
+  button.disabled=true;el('admin-change-form').reset();
+  try{await authPost('change',{current_password,new_password});location.reload();}
+  catch(e){set('admin-change-note',e.message);button.disabled=false;}
+});
+el('admin-logout').addEventListener('click',async()=>{
+  const button=el('admin-logout');button.disabled=true;
+  try{await authPost('logout',{});location.reload();}
+  catch(e){set('notice',e.message);button.disabled=false;}
+});
 async function initialize(){
+  try{
+    const r=await fetch('/api/v1/auth/status',{cache:'no-store'}),a=await r.json();
+    if(!r.ok||typeof a.enabled!=='boolean'||typeof a.authenticated!=='boolean')throw Error('Authentication unavailable.');
+    if(a.enabled&&!a.authenticated){showLogin();return;}
+    el('admin-change-open').hidden=!a.enabled;el('admin-logout').hidden=!a.enabled;
+    el('dashboard-sidebar').hidden=false;el('overview').hidden=false;
+  }catch{showLogin('Authentication status unavailable. Retry after checking the WebApp service.',true);return;}
   try{const r=await fetch('/api/v1/health',{cache:'no-store'});const h=await r.json();
+    nodeEnrollmentEnabled=h.node_enrollment_enabled===true;el('node-enrollment-heading').hidden=!nodeEnrollmentEnabled;
     guestAgentEnabled=h.guest_agent_enabled===true;writeEnabled=h.write_enabled===true;clusterCatalog=h.cluster_catalog_enabled===true;clusterEffects=clusterCatalog&&h.cluster_effects_enabled===true;
     el('write-panel').hidden=!writeEnabled;el('action-heading').hidden=!writeEnabled;el('attachment-action-heading').hidden=!writeEnabled;
     set('sidebar-mode',writeEnabled?'Share management':'Read-only dashboard');set('footer-mode',writeEnabled?'Live observations · Queued operations':'Live discovery only');

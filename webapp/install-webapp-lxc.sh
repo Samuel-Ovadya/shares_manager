@@ -11,8 +11,8 @@ Usage (as root on the chosen Proxmox node):
   bash install-webapp-lxc.sh           # interactive new CT creation + live checks
   bash install-webapp-lxc.sh --verify CTID  # read-only checks, running managed CT
   bash install-webapp-lxc.sh --resume CTID RAM # retry interrupted package bootstrap
-Creates an unprivileged Alpine CT: 1 core, 64 MiB RAM and 2 GiB disk by default.
-Optional RAM: 128/256/512 MiB; disk: 4 GiB. Package bootstrap uses at least 256 MiB.
+Creates an unprivileged Alpine CT: 1 core, 256 MiB RAM and 2 GiB disk by default.
+Optional RAM: 64/128/512 MiB; disk: 4 GiB. Package bootstrap uses at least 256 MiB.
 Select storage, template and network explicitly; no app listener or HA yet.
 HELP
 }
@@ -203,8 +203,8 @@ assert g in a.network and g != a.ip, 'Gateway must be on-link and distinct'
 PY
     net="$net,gw=$gateway"
 fi
-read -rp "Runtime RAM in MiB (64/128/256/512) [64]: " ram
-ram=${ram:-64}
+read -rp "Runtime RAM in MiB (64/128/256/512) [256]: " ram
+ram=${ram:-256}
 [[ $ram =~ ^(64|128|256|512)$ ]] || die "Unsupported RAM selection"
 read -rp "Root filesystem GiB (2/4) [2]: " disk
 disk=${disk:-2}

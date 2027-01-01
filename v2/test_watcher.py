@@ -35,7 +35,7 @@ def share(**changes):
 
 def attachment(**changes):
     d = {"id": AID, "share_id": SID, "type": "vm", "vmid": "102",
-         "owner_node": NODE, "ownership": "local", "subdir": "", "guest_path": "",
+         "owner_node": NODE, "ownership": "local", "subdir": "", "guest_path": "", "guest_instance": "e"*64,
          "recorded_attached": True, "configured": True, "mapping_matches": True,
          "slot_conflict": False, "attached": True, "runtime": "matching",
          "observed_guest_paths": ["/mnt/nas/work"], "service_enabled": False,

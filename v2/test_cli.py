@@ -25,6 +25,7 @@ if [[ $BARRIER == 1 ]]; then
 
 initialize_directories() { :; }
 install_dependencies() { :; }
+mount_preflight_modes() { printf "%s %s\n" "$FILE_MODE" "$DIR_MODE"; }
 systemctl() {
     echo "$*" >> calls
     if [[ $LOCK_CHECK == 1 ]]; then
@@ -73,6 +74,22 @@ with tempfile.TemporaryDirectory() as tmp:
     for d in 'shares creds attachments system locks mnt'.split():
         (root/d).mkdir()
     (root/'cli').write_text(script)
+    (root/'guest_identity.py').write_text("""import json, sys, hashlib
+from pathlib import Path
+def lookup(node, kind, vmid):
+    try:
+        row=json.loads(Path('pve/.vmlist').read_text())['ids'][vmid]
+        if row['node']==node and row['type']==('qemu' if kind=='vm' else 'lxc'):
+            return hashlib.sha256((kind+':'+vmid).encode()).hexdigest()
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
+if __name__=='__main__':
+    result=lookup(*sys.argv[2:])
+    if result is None:
+        sys.exit(1)
+    print(result)
+""")
     (root/'pve').mkdir()
     owners=root/'pve'/'.vmlist'
     local_node='test-node'
@@ -129,7 +146,7 @@ esac
         assert add("Media")["ok"]
         row=inventory()[0]
         sid,path=row["id"],row["mount_point"]
-        result=cli("attachment","--share",sid,"--type","lxc","--vmid","101","--guest-path","/data")
+        result=cli("attachment","--share",sid,"--type","lxc","--vmid","101","--guest-path","/mnt/data")
         assert result["ok"],result
         aid=result["resource"]["id"]
         (root/"mountinfo").write_text(f"1 0 0:1 / / rw - ext4 /dev/root rw\n2 1 0:4 / {path} rw - cifs //nas/Media rw\n")
@@ -165,7 +182,7 @@ esac
     (root/'mountinfo').write_text('')
     check('Inspection failure cannot confirm unmounted',not cli('unmount',sid,MP='1')['ok'])
     check('Busy noninteractive unmount fails safely',not cli('unmount',sid,MP='0')['ok'] and calls.read_text().strip()=='umount')
-    opts=['attachment','--share',sid,'--type','lxc','--vmid','101','--guest-path','/data']
+    opts=['attachment','--share',sid,'--type','lxc','--vmid','101','--guest-path','/mnt/data']
     check('Reject parent traversal',not cli(*opts,'--subdir','../outside')['ok'])
     reg=cli(*opts)
     check('Register attachment without guest mutation',reg['ok'] and not calls.read_text())
@@ -231,7 +248,7 @@ esac
     check('Attach to free slot',cli('attach',aid,MP='0',APPLY='1')['ok'] and 'pct set 101 --mp0 ' in calls.read_text())
     base='1 0 0:1 / / rw - ext4 /dev/root rw\n'
     (root/'mountinfo').write_text(base+f'2 1 0:4 / {path} rw - cifs //nas/Media rw\n')
-    (root/'runtime').write_text(base+'2 1 0:4 / /data rw - cifs //nas/Media rw\n')
+    (root/'runtime').write_text(base+'2 1 0:4 / /mnt/data rw - cifs //nas/Media rw\n')
     observed=cli('status',UNIT='enabled')
     check('Exact host and guest identity',observed['shares'][0]['mounted'] and observed['attachments'][0]['runtime']=='matching')
     (root/'runtime').write_text(base)
@@ -242,20 +259,20 @@ esac
     data=cli('attachments')
     check('Structured attachment inventory',isinstance(data.get('attachments'),list))
     check('Empty guest config overrides recorded attachment',data['attachments'][0]['configured'] is False and data['attachments'][0]['runtime']=='unknown' and 'pct config' in calls.read_text())
-    guest.write_text(f'mp0: {path}-other,mp=/data2\n')
+    guest.write_text(f'mp0: {path}-other,mp=/mnt/data2\n')
     check('Reject prefix-only LXC identity',not cli('attach',aid,MP='0')['ok'])
     check('Refuse mismatched LXC detach',not cli('detach',aid)['ok'] and 'pct set' not in calls.read_text())
-    guest.write_text(f'mp0: {path},mp=/data\n')
+    guest.write_text(f'mp0: {path},mp=/mnt/data\n')
     check('Failed guest edit retains attachment',not cli('detach',aid,SET='1')['ok'] and 'ATTACHED=1' in record.read_text())
     check('Detect unchanged guest after successful command',not cli('detach',aid)['ok'])
     check('Verified detach',cli('detach',aid,APPLY='1')['ok'] and 'ATTACHED=0' in record.read_text())
-    guest.write_text(f'mp0: {path},mp=/data\\n')
+    guest.write_text(f'mp0: {path},mp=/mnt/data\\n')
     check('Recheck detached record before reporting success',not cli('detach',aid)['ok'] or 'pct config' in calls.read_text())
     guest.write_text('')
     check('Successful command with unchanged attach target fails',not cli('attach',aid,MP='0')['ok'])
     # Exercise the nested detach -> disable -> remove call chain. A leaked
     # RETURN trap previously closed stdout after the inner function returned.
-    cleanup_opts=['attachment','--share',sid,'--type','lxc','--vmid','104','--guest-path','/cleanup']
+    cleanup_opts=['attachment','--share',sid,'--type','lxc','--vmid','104','--guest-path','/mnt/cleanup']
     check('Register cleanup test attachment',cli(*cleanup_opts)['ok'])
     cleanup_record=next(f for f in (root/'attachments').glob('*.conf') if f!=record)
     cleanup_id=cleanup_record.stem
@@ -267,7 +284,7 @@ esac
     result=cli('remove-attachment',cleanup_id,LOCK_CHECK='1')
     check('Remove attachment preserves stdout and confirms deletion',result['ok'] and 'configuration removed' in result.get('output','') and not cleanup_record.exists() and not cleanup_unit.exists())
     guest.write_text('')
-    vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/files']
+    vmopts=['attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/mnt/files']
     check('Register VM guest path',cli(*vmopts)['ok'])
     vmfile=next(f for f in (root/'attachments').glob('*.conf') if f!=record)
     tag='sm'+vmfile.stem[:12]
@@ -285,20 +302,20 @@ esac
     check('Unavailable agent leaves runtime unknown',vm('--probe-vms')['runtime']=='unknown')
     def agent(table, truncated=False):
         (root/'agent').write_text(json.dumps({'exitcode':0,'out-data':table,'out-truncated':truncated}))
-    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    agent(base+f'3 1 0:8 / /mnt/files rw - virtiofs {tag} rw\n')
     check('VM runtime verified by exact tag and path',vm('--probe-vms')['runtime']=='matching')
     agent(base, True)
     check('Truncated guest response cannot imply absence',vm('--probe-vms')['runtime']=='unknown')
     agent(base)
     check('Manual VM unmount detected',vm('--probe-vms')['runtime']=='absent')
-    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    agent(base+f'3 1 0:8 / /mnt/files rw - virtiofs {tag} rw\n')
     item=vm('--probe-vms')
-    check('Runtime inspection reports observed paths',item['observed_guest_paths']==['/files'])
-    vmfile.write_text(vmfile.read_text().replace('GUEST_PATH=/files',"GUEST_PATH=''"))
-    check('Empty registered path is discovered from exact tag',vm('--probe-vms')['runtime']=='matching' and vm('--probe-vms')['observed_guest_paths']==['/files'])
-    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag}other rw\n')
+    check('Runtime inspection reports observed paths',item['observed_guest_paths']==['/mnt/files'])
+    vmfile.write_text(vmfile.read_text().replace('GUEST_PATH=/mnt/files',"GUEST_PATH=''"))
+    check('Empty registered path is discovered from exact tag',vm('--probe-vms')['runtime']=='matching' and vm('--probe-vms')['observed_guest_paths']==['/mnt/files'])
+    agent(base+f'3 1 0:8 / /mnt/files rw - virtiofs {tag}other rw\n')
     check('Similar tag does not match',vm('--probe-vms')['runtime']=='absent' and vm('--probe-vms')['observed_guest_paths']==[])
-    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n')
+    agent(base+f'3 1 0:8 / /mnt/files rw - virtiofs {tag} rw\n')
     obj=cli('status','--probe-vms',UNIT='not-found')
     check('Missing systemd unit is observed rather than a probe failure',all(x['service_enabled'] is False and x['unit_file_state']=='not-found' for x in obj['shares']+obj['attachments']) and not any('systemctl' in e for e in obj['errors']))
     direct=root/'pve'/'local'/'qemu-server'
@@ -312,12 +329,12 @@ esac
     (dirmap/'directory.cfg').write_text('unexpected format\n')
     check('Unrecognized direct mapping falls back to API',vm()['mapping_matches'] and 'pvesh get /cluster/mapping/dir ' in calls.read_text())
     # Two independent attachments on the same VM must share a single read-only guest probe.
-    check('Register second VM attachment for inspection',cli('attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/second')['ok'])
+    check('Register second VM attachment for inspection',cli('attachment','--share',sid,'--type','vm','--vmid','102','--guest-path','/mnt/second')['ok'])
     second=next(f for f in (root/'attachments').glob('*.conf') if f not in (record,vmfile))
     secondtag='sm'+second.stem[:12]
     (direct/'102.conf').write_text(f'agent: 1\nvirtiofs2: dirid={tag}\nvirtiofs3: dirid={secondtag}\n')
     (dirmap/'directory.cfg').write_text(f'{tag}\n        map node={node},path={path}\n{secondtag}\n        map node={node},path={path}\n')
-    agent(base+f'3 1 0:8 / /files rw - virtiofs {tag} rw\n4 1 0:9 / /second rw - virtiofs {secondtag} rw\n')
+    agent(base+f'3 1 0:8 / /mnt/files rw - virtiofs {tag} rw\n4 1 0:9 / /mnt/second rw - virtiofs {secondtag} rw\n')
     rows=[x for x in cli('status','--probe-vms')['attachments'] if x['type']=='vm']
     check('One guest probe for two VM attachments',len(rows)==2 and all(x['runtime']=='matching' and x['mapping_matches'] for x in rows) and calls.read_text().count('qm guest exec')==1)
     (dirmap/'directory.cfg').write_text('invalid data\n')
@@ -348,7 +365,7 @@ esac
     check('Reject reusing explicit ID for another endpoint',not add('Cluster','nas2','--id',explicit,'--overwrite')['ok'])
     check('Explicit same-ID overwrite allowed',add('Cluster','nas','--id',explicit,'--overwrite')['ok'])
     attachment_id='e'*32
-    explicit_opts=['attachment','--share',explicit,'--type','lxc','--vmid','104','--guest-path','/cluster']
+    explicit_opts=['attachment','--share',explicit,'--type','lxc','--vmid','104','--guest-path','/mnt/cluster']
     result=cli(*explicit_opts,'--id',attachment_id)
     check('Explicit attachment ID preserved',result['ok'] and result['resource']=={'type':'attachment','id':attachment_id})
     check('Explicit attachment ID collision refused',not cli(*explicit_opts,'--subdir','other','--id',attachment_id)['ok'])
@@ -376,7 +393,7 @@ esac
     check('Shared mount target rejected',not add('Duplicate','nas','--mount-point',spaced)['ok'])
     legacy=root/'attachments'/'legacy.conf'
     selected=next(x for x in inventory() if x['id']==sid)
-    legacy.write_text(f"TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH={selected['mount_point']}/dir\nSHARE_ID={sid}\nGUEST_PATH=/files\n")
+    legacy.write_text(f"TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH={selected['mount_point']}/dir\nSHARE_ID={sid}\nGUEST_PATH=/mnt/files\n")
     check('Migration requires explicit apply',not cli('migrate-attachments')['ok'] and legacy.exists())
     check('Explicit migration preserves subdirectory',cli('migrate-attachments','--apply')['ok'] and not legacy.exists() and any(a['subdir']=='dir' for a in cli('status')['attachments']))
     (root/'shares'/'zz.conf').write_text('SHARE_ID=zz\nSHARE_NAME=Last\nUSERNAME=test\nDSM_IP=nas\nMOUNT_POINT=/mnt/last\n')
@@ -386,7 +403,7 @@ esac
     check('Invalid file reported without execution',not (root/'rejected').exists() and any('invalid.conf' in e for e in obj['errors']))
     check('Incomplete record cannot borrow another share identity',not any(x['id']=='broken' and x.get('mount_point') for x in obj.get('shares',[])))
     legacy=root/'attachments'/'old.conf'
-    legacy.write_text('TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH=/test\nSHARE_ID=old\nGUEST_PATH=/files\n')
+    legacy.write_text('TYPE=lxc\nVMID=104\nSLOT=0\nHOST_PATH=/test\nSHARE_ID=old\nGUEST_PATH=/mnt/files\n')
     obj=cli('status')
     check('List leaves legacy data untouched',legacy.exists())
     check('Single JSON document with legacy records','raw' not in obj)

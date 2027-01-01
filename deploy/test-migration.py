@@ -141,7 +141,13 @@ class MigrationTests(unittest.TestCase):
                 events.append(("smoke",))
                 if smoke_fails:
                     raise m.cm.ConfigError("smoke-failed")
+            current_web=[self.raw]
+            def pct(*args):
+                events.append(args)
+                if args[1:]==("cat",m.WEB):
+                    return current_web[0]
             def put_web(ctid,raw):
+                current_web[0]=raw
                 events.append(("web", json.loads(raw).get("enable_cluster_effects",False)))
             def transact(msg):
                 if msg["command"]=="check":
@@ -156,7 +162,7 @@ class MigrationTests(unittest.TestCase):
                  patch("builtins.input",return_value="MIGRATE"), \
                  patch.object(m,"save_state",side_effect=lambda r:phases.append(r["phase"])), \
                  patch.object(m,"system",side_effect=system), \
-                 patch.object(m,"pct",side_effect=lambda *a:events.append(a)), \
+                 patch.object(m,"pct",side_effect=pct), \
                  patch.object(m,"put_web",side_effect=put_web), \
                  patch.object(m,"verify_cluster_http",side_effect=smoke), \
                  patch.object(m,"single_scope",return_value=self.scope), \

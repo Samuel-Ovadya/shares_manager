@@ -1,21 +1,26 @@
 // Opt-in browser-to-node forwarding for an explicitly configured private HTTP node.
 // The caller must enforce the configured browser origin; this is not user auth.
 import http from 'node:http';
+import https from 'node:https';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {isIP} from 'node:net';
-import {validateConfig} from './node-client.mjs';
+import {validateConfig,loadPairedTrust,pairedOptions} from './node-client.mjs';
 
 const MAX_BODY=32768,MAX_RESPONSE=4*1024*1024;
-const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
+const GUEST_READ_COMMANDS=new Set(["resolve-guest","guest-agent-config","guest-agent-catalog"]);
+const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','set-share-modes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
-export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
+export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdentity=null,getGuestTarget=null){
   let config;
   try{config=JSON.parse(readFileSync(resolve(configDir,'nodes.json'),'utf8'));}
   catch(e){if(e.code==='ENOENT')return null;throw e;}
   if(config.enable_writes!==true)return null;
-  if(config.transport!=='http')throw fail('explicit-http-write-config-required');
+  if(!['http','paired-https'].includes(config.transport))throw fail('explicit-write-transport-required');
+  const paired=config.transport==='paired-https';
+  if(paired&&(config.registration?.enabled===true||Boolean(getConfig)!==Boolean(getIdentity)))throw fail('invalid-paired-registry');
+  if((getGuestTarget&&!getIdentity)||(!paired&&getIdentity))throw fail('invalid-paired-registry');
   // A browser origin includes its scheme, host and non-default port.
   // Preserve the original single-origin configuration for existing deployments.
   if(Object.hasOwn(config,'write_origins')&&Object.hasOwn(config,'write_origin'))throw fail('ambiguous-write-origins');
@@ -29,12 +34,29 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
   const allowedOrigins=new Set(origins);
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
-  return {allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,request(message){
+  const trust=paired&&!getIdentity?loadPairedTrust(configDir,fixed):null;
+  return {anchor:config.anchor,allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,async guestRead(message){
+    if(!paired||!message||!GUEST_READ_COMMANDS.has(message.command)||
+      Object.keys(message).sort().join(',')!=='command,node,vmid')return Promise.reject(fail('invalid-guest-read'));
+    const target=()=>{
+      if(getGuestTarget)return getGuestTarget(message.node);
+      const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
+      return endpoint?{endpoint,identity:getIdentity?getIdentity(endpoint.node):trust.get(endpoint.node)}:null;
+    };
+    const selected=target();
+    if(!selected?.identity)throw fail('invalid-target-node');
+    const response=await requestWrite(selected.endpoint,message,selected.identity,true,true);
+    // Discard in-flight results if enrollment, address or pin changed.
+    const latest=target();
+    if(!latest||latest.endpoint!==selected.endpoint||latest.identity!==selected.identity)
+      throw fail('guest-read-unavailable');
+    return response;
+  },request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));
     const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
     if(!endpoint)return Promise.reject(fail('invalid-target-node'));
-    return requestWrite(endpoint,message).then(r=>{
+    return requestWrite(endpoint,message,paired?(getIdentity?getIdentity(endpoint.node):trust.get(endpoint.node)):null,paired).then(r=>{
       if(message.command==='credential-status'){
         const c=r.data.credential;
         if(r.status===200&&r.data.ok===true&&['missing','invalid','unverified','provisioned'].includes(c?.readiness)&&
@@ -54,22 +76,25 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null){
     });
   }};
 }
-export function requestWrite(endpoint,message){
+export function requestWrite(endpoint,message,identity=null,paired=false,guestRead=false){
+  if(guestRead&&(!paired||!GUEST_READ_COMMANDS.has(message.command)))return Promise.reject(fail("invalid-guest-read"));
+  const unavailable=guestRead?"guest-read-unavailable":"write-unavailable-or-uncertain";
+  const options=paired?pairedOptions(identity):{};
   const body=Buffer.from(JSON.stringify(message));
   if(body.length>MAX_BODY)return Promise.reject(fail('request-too-large'));
   return new Promise((resolve,reject)=>{
     let done=false,timeout;
     const finish=(err,value)=>{if(done)return;done=true;clearTimeout(timeout);err?reject(err):resolve(value);};
-    const req=http.request({hostname:endpoint.host,port:endpoint.port,path:'/api/v1/write',method:'POST',agent:false,
-      headers:{'Content-Type':'application/json','Content-Length':body.length,Connection:'close'}},res=>{
+    const req=(paired?https:http).request({hostname:endpoint.host,port:endpoint.port,path:guestRead?'/api/v1/guest-read':'/api/v1/write',method:'POST',agent:false,...options,
+      headers:{'Content-Type':'application/json','Content-Length':body.length,Connection:'close',...(paired?{Authorization:'Bearer '+identity.token}:{})}},res=>{
       let size=0;const chunks=[];
-      if(!/^application\/json(?:\s*;|$)/i.test(res.headers['content-type']??'')){finish(fail('write-unavailable-or-uncertain'));res.destroy();return;}
-      res.on('data',chunk=>{size+=chunk.length;if(size>MAX_RESPONSE){finish(fail('write-unavailable-or-uncertain'));res.destroy();}else chunks.push(chunk);});
-      res.on('aborted',()=>finish(fail('write-unavailable-or-uncertain')));
-      res.on('error',()=>finish(fail('write-unavailable-or-uncertain')));
-      res.on('end',()=>{try{const data=JSON.parse(Buffer.concat(chunks));if(typeof data.ok!=='boolean')throw Error();finish(null,{status:res.statusCode,data});}catch{finish(fail('write-unavailable-or-uncertain'));}});
+      if(!/^application\/json(?:\s*;|$)/i.test(res.headers['content-type']??'')){finish(fail(unavailable));res.destroy();return;}
+      res.on('data',chunk=>{size+=chunk.length;if(size>(guestRead?512*1024:MAX_RESPONSE)){finish(fail(unavailable));res.destroy();}else chunks.push(chunk);});
+      res.on('aborted',()=>finish(fail(unavailable)));
+      res.on('error',()=>finish(fail(unavailable)));
+      res.on('end',()=>{try{const data=JSON.parse(Buffer.concat(chunks));if(typeof data.ok!=='boolean')throw Error();finish(null,{status:res.statusCode,data});}catch{finish(fail(unavailable));}});
     });
-    timeout=setTimeout(()=>{finish(fail('write-unavailable-or-uncertain'));req.destroy();},90000);
-    req.on('error',()=>finish(fail('write-unavailable-or-uncertain')));req.end(body);
+    timeout=setTimeout(()=>{finish(fail(unavailable));req.destroy();},guestRead?(message.command==="guest-agent-config"?14000:3500):90000);
+    req.on('error',()=>finish(fail(unavailable)));req.end(body);
   });
 }

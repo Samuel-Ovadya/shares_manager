@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PVE Share Manager</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><aside class="sidebar"><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot" id="sidebar-mode">Read-only dashboard</div></aside>
-<main id="overview"><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
+<body><aside class="sidebar" id="dashboard-sidebar" hidden><div class="brand"><span class="mark">P</span><div><strong>PVE Share Manager</strong><small>Datacenter storage</small></div></div><nav><a class="selected" href="#overview">Overview</a><a href="#nodes">Nodes</a><a href="#shares">Shares</a><a href="#attachments">Attachments</a></nav><div class="sidebar-foot" id="sidebar-mode">Read-only dashboard</div></aside>
+<main id="overview" hidden><header><div><div class="crumb">Datacenter / Overview</div><h1>Share inventory</h1><p id="mode">Waiting for node observations</p></div><div class="actions"><button id="admin-change-open" class="secondary" hidden>Change password</button><button id="admin-logout" class="secondary" hidden>Sign out</button><button id="extended" class="secondary">Check connectivity</button><button id="refresh">Refresh</button></div></header>
 <div id="notice" class="notice" role="status" aria-live="polite">Loading configuration…</div>
 <section class="metrics"><article><span>Current nodes</span><strong id="node-count">—</strong><small id="node-detail">Membership unverified</small></article><article><span>Observed shares</span><strong id="share-count">—</strong><small>Per-node registrations</small></article><article><span>Matching mounts</span><strong id="mount-count">—</strong><small>Current evidence only</small></article><article><span>Local attachments</span><strong id="attachment-count">—</strong><small>Current owner-local records</small></article></section>
-<section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
+<section id="nodes"><div class="section-heading"><h2>Nodes</h2><span id="timestamp">No observations</span></div><div class="table-wrap"><table><thead><tr><th>Node</th><th>Membership</th><th>Evidence</th><th>Observed</th><th>Warnings</th><th id="node-enrollment-heading" hidden>Enrollment</th></tr></thead><tbody id="node-rows"><tr><td colspan="5" class="empty">No observations yet.</td></tr></tbody></table></div></section>
 <section id="write-panel" hidden><div class="section-heading"><h2>Manage shares</h2><small>Standalone node operations</small></div>
-<form id="create-share"><fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="create-nodes"></div></fieldset><label>SMB share name<input id="create-name" required maxlength="128" placeholder="media"></label><label>NAS server<input id="create-server" required maxlength="253" placeholder="nas.example.internal"></label><label>Mount policy<select id="create-policy"><option value="on-demand">Auto</option><option value="manual">Manual</option><option value="always">Always</option></select></label><button type="submit" disabled>Add share definition</button></form>
-<form id="create-attachment"><div class="guest-picker"><label>Guest<select id="attach-vmid" required><option value="">Select a guest</option></select></label><button type="button" class="secondary" id="refresh-guests">Refresh guests</button></div><fieldset class="node-checklist"><legend>Allowed nodes (current owner required)</legend><div id="attach-nodes"></div></fieldset><label>Share<select id="attach-share" required></select></label><p id="attach-note" class="operation-note"></p><label>Share subdirectory<input id="attach-subdir" placeholder="Optional"></label><label>Guest path<input id="attach-path" placeholder="/mnt/media"></label><button type="submit" id="attach-submit" disabled>Add attachment definition</button></form>
+<form id="create-share"><fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="create-nodes"></div></fieldset><label>SMB share name<input id="create-name" required maxlength="128" placeholder="media"></label><label>NAS server<input id="create-server" required maxlength="253" placeholder="nas.example.internal"></label><label>Mount policy<select id="create-policy"><option value="on-demand">Auto</option><option value="manual">Manual</option><option value="always">Always</option></select></label><label>File permissions<input id="create-file-mode" value="0666" pattern="0[0-7]{3}" maxlength="4" list="file-mode-options" required></label><label>Directory permissions<input id="create-dir-mode" value="0777" pattern="0[0-7]{3}" maxlength="4" list="dir-mode-options" required></label><button type="submit" disabled>Add share definition</button></form>
+<form id="create-attachment"><div class="guest-picker"><label>Guest<select id="attach-vmid" required><option value="">Select a guest</option></select></label><button type="button" class="secondary" id="refresh-guests">Refresh guests</button></div><fieldset class="node-checklist"><legend>Allowed nodes (current owner required)</legend><div id="attach-nodes"></div></fieldset><label>Share<select id="attach-share" required></select></label><p id="attach-note" class="operation-note"></p><label>Share subdirectory<input id="attach-subdir" placeholder="Optional"></label><label>Guest path (under /mnt)<input id="attach-path" placeholder="/mnt/nas/media"></label><button type="submit" id="attach-submit" disabled>Add attachment definition</button></form>
 <p class="operation-note" id="write-result" role="status" aria-live="polite">Switches display verified node state. Updates may take a few seconds.</p></section>
 <section id="shares"><div class="section-heading"><h2>Shares</h2><label>Node <select id="share-node-filter"><option value="">All nodes</option></select></label></div><div class="table-wrap"><table><thead><tr><th>Share</th><th>Node</th><th>Mount path</th><th>Mount status</th><th>Startup</th><th>NAS</th><th id="action-heading" hidden>Actions</th></tr></thead><tbody id="share-rows"><tr><td colspan="6" class="empty">No observations yet.</td></tr></tbody></table></div></section>
 <section id="attachments"><div class="section-heading"><h2>Attachments</h2><label>Node <select id="attachment-node-filter"><option value="">All nodes</option></select></label></div><div class="table-wrap"><table><thead><tr><th>Guest</th><th>Owner / source</th><th>Share ID</th><th>Guest path</th><th>Configured</th><th>Runtime</th><th>Desired</th><th>Startup</th><th id="attachment-action-heading" hidden>Actions</th></tr></thead><tbody id="attachment-rows"><tr><td colspan="8" class="empty">No observations yet.</td></tr></tbody></table></div></section>
@@ -18,6 +18,13 @@
 <label>SMB share name<input id="share-edit-name" required maxlength="128"></label>
 <label>NAS server<input id="share-edit-server" required maxlength="253"></label>
 <p id="share-edit-note" class="operation-note"></p>
+<fieldset><legend>Permissions (next mount)</legend>
+<label>File permissions<input id="share-edit-file-mode" pattern="0[0-7]{3}" maxlength="4" list="file-mode-options" placeholder="Local mode" disabled></label>
+<label>Directory permissions<input id="share-edit-dir-mode" pattern="0[0-7]{3}" maxlength="4" list="dir-mode-options" placeholder="Local mode" disabled></label>
+<p id="share-edit-mode-note" class="operation-note">Current mounts are not changed.</p>
+<button id="share-edit-modes-save" type="button" disabled>Save permissions</button></fieldset>
+<datalist id="file-mode-options"><option value="0666" label="Read/write"></option><option value="0766" label="Owner execute"></option><option value="0777" label="All execute"></option><option value="0644" label="Owner write"></option></datalist>
+<datalist id="dir-mode-options"><option value="0777" label="Full access"></option><option value="0755" label="Owner write, all traverse"></option><option value="0700" label="Owner only"></option></datalist>
 <fieldset class="node-checklist"><legend>Assigned nodes</legend><div id="share-edit-nodes"></div></fieldset>
 <p id="share-edit-node-note" class="operation-note"></p>
 <div class="actions"><button id="share-edit-cancel" type="button" class="secondary">Close</button><button id="share-edit-credentials" type="button" class="secondary">Change credentials</button><button id="share-edit-nodes-save" type="button">Save nodes</button><button id="share-edit-save" type="submit">Save endpoint</button></div>
@@ -68,4 +75,35 @@
 <p>Manual preserves existing mounts. Disabled unmounts agent-owned mounts only. Changing read-only mode on a mounted device requires manual review.</p>
 <div class="actions"><button type="button" id="agent-save">Save policy</button><button id="agent-refresh" type="button" class="secondary">Refresh</button><button id="agent-close" type="button" class="secondary">Close</button></div>
 <p id="agent-note" role="status"></p>
-</dialog></body></html>
+</dialog><dialog id="node-enrollment-dialog" aria-labelledby="node-enrollment-title">
+<h2 id="node-enrollment-title">Node enrollment</h2>
+<p id="node-enrollment-target"></p><p id="node-enrollment-status"></p>
+<div id="node-enrollment-ip-row" hidden><label>Node management IPv4<input id="node-enrollment-ip" maxlength="15" placeholder="192.168.x.x" autocomplete="off"></label></div>
+<div class="actions"><button type="button" id="node-enrollment-invite">Generate invitation</button><button type="button" id="node-enrollment-cancel" class="secondary" hidden>Cancel invitation</button><button type="button" id="node-enrollment-rotate" class="secondary" hidden>Rotate node identity</button><button type="button" id="node-enrollment-cancel-rotation" class="secondary" hidden>Cancel rotation invitation</button><button type="button" id="node-enrollment-revoke" class="secondary" hidden>Revoke node</button></div>
+<div id="node-enrollment-secret" hidden>
+<label>One-time invitation (shown once)<input id="node-enrollment-token" type="text" readonly autocomplete="off" spellcheck="false"></label><button id="node-enrollment-copy-token" type="button">Copy invitation</button>
+<label>Run on the selected Proxmox node<textarea id="node-enrollment-command" readonly rows="3"></textarea></label><button id="node-enrollment-copy-command" type="button">Copy command</button>
+</div>
+<div id="node-address-row" hidden><p id="node-current-address"></p><label>Update address from the Proxmox node<textarea id="node-address-command" readonly rows="3"></textarea></label><button type="button" id="node-address-copy" class="secondary">Copy address-update command</button></div>
+<div id="node-retirement-row" hidden><p id="node-retirement-note"></p><label>Disable local node API<textarea id="node-retirement-command" rows="2" readonly></textarea></label><button type="button" class="secondary" id="node-retirement-copy">Copy retirement command</button></div>
+<p class="operation-note" id="node-enrollment-note" role="status"></p>
+<button type="button" id="node-enrollment-close" class="secondary">Close</button>
+</dialog><dialog id="admin-login-dialog" aria-labelledby="admin-login-title">
+<form id="admin-login-form" method="post">
+<h2 id="admin-login-title">Share Manager</h2>
+<label>Administrator password<input id="admin-login-password" type="password" autocomplete="current-password" required maxlength="256"></label>
+<p id="admin-http-warning" class="operation-note" hidden>HTTP is unencrypted. Use the HTTPS address for administration when possible.</p>
+<p id="admin-login-note" class="operation-note" role="status" aria-live="polite"></p>
+<button id="admin-login-submit" type="submit">Sign in</button>
+<button type="button" class="secondary" id="admin-retry" hidden>Retry</button>
+</form></dialog>
+<dialog id="admin-change-dialog" aria-labelledby="admin-change-title">
+<form id="admin-change-form" method="post">
+<h2 id="admin-change-title">Change administrator password</h2>
+<label>Current password<input type="password" id="admin-current-password" autocomplete="current-password" required maxlength="256"></label>
+<label>New password<input type="password" id="admin-new-password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+<label>Confirm new password<input type="password" id="admin-confirm-password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+<p class="operation-note">Changing the password signs out all browser sessions. Node and guest credentials are unchanged.</p>
+<p id="admin-change-note" class="operation-note" role="status" aria-live="polite"></p>
+<div class="actions"><button type="button" class="secondary" id="admin-change-close">Cancel</button><button id="admin-change-submit" type="submit">Change password</button></div>
+</form></dialog></body></html>

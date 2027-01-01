@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from test_attachment_manager import IdentityFixture, INSTANCE
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,11 +15,12 @@ import web_write_broker as w
 SID="a"*32
 AID="b"*32
 
-class PlacementTest(unittest.TestCase):
+class PlacementTest(IdentityFixture):
     def setUp(self):
+        super().setUp()
         self.share=w.create_record(dict(share_id=SID,name="media",server="nas.invalid",policy="on-demand"),"a")
         self.share["nodes"]["b"]={"mount_policy":"on-demand"}
-        self.item=dict(schema_version=1,revision=1,id=AID,share_id=SID,type="vm",vmid="111",subdir="",guest_path="",desired_attached=True,startup_enabled=False,allowed_nodes=["a","b"])
+        self.item=dict(schema_version=1,revision=1,id=AID,share_id=SID,type="vm",vmid="111",guest_instance=INSTANCE,subdir="",guest_path="",desired_attached=True,startup_enabled=False,allowed_nodes=["a","b"])
         self.roster={"111":("a","vm")}
         self.scope=SimpleNamespace(mode="clustered",node="b",members={"a","b","c"})
         self.row=dict(id=SID,assignment="assigned",registration="present",identity_matches=True,
