@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import pwd
 import re
+import random
+import time
 import ssl
 import stat
 import subprocess
@@ -99,10 +101,58 @@ def request(c,token,route,body=None):
     req=urllib.request.Request(c["endpoint"]+"/api/v1/agent/"+route,data=data,
         headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"} if data is not None
         else {"Authorization":"Bearer "+token})
-    with opener.open(req,timeout=12) as response:
+    with opener.open(req,timeout=22 if route=="config" else 12) as response:
         require(response.status==200 and response.headers.get_content_type()=="application/json")
         raw=response.read(LIMIT+1);require(len(raw)<=LIMIT)
     return strict_json(raw)
+
+
+def fetch_configuration(c,token,fetch=request,sleep=time.sleep):
+    """Retry one transient GET only; never retry rejected identity or bad data."""
+    for attempt in range(2):
+        try:
+            return fetch(c,token,"config")
+        except urllib.error.HTTPError as exc:
+            status=exc.code
+            retry=exc.headers.get("Retry-After","") if exc.headers else ""
+            exc.close()
+            print("Configuration HTTP status:",status,file=sys.stderr)
+            if status not in (429,502,503,504) or attempt:
+                raise
+            delay=min(5,int(retry)) if retry.isascii() and retry.isdigit() and len(retry)<=3 else 2
+        except (urllib.error.URLError,TimeoutError,ConnectionError) as exc:
+            if isinstance(getattr(exc,"reason",None),ssl.SSLError) or attempt:
+                raise
+            print("Transient configuration transport failure",file=sys.stderr)
+            delay=2
+        sleep(max(1,delay)+random.uniform(0,1))
+
+
+def local_status():
+    """Last report is historical; mountinfo is the current observation."""
+    try:
+        saved=strict_json(private_read(STATE/"status.json"))
+    except FileNotFoundError:
+        saved={"attachments":[]}
+    table=mount_table()
+    boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    paths=saved.get("paths",{})
+    observed=[]
+    for row in saved.get("attachments",[]):
+        aid=row["id"]
+        require(isinstance(aid,str) and ID.fullmatch(aid))
+        path=paths.get(aid)
+        tag="sm"+aid[:12]
+        if isinstance(path,str):
+            rows=table.get(path,[])
+            state="mounted" if matches(rows,tag) else ("conflict" if rows else "not-mounted")
+        else:
+            # Legacy status does not record paths, so do not claim a match.
+            state="unknown" if any(r["type"]=="virtiofs" and r["tag"]==tag
+                 for rows in table.values() for r in rows) else "not-mounted"
+        observed.append({"id":aid,"state":state,"last_reported_state":row["state"]})
+    return {"schema_version":1,"last_report_at":saved.get("observed_at"),
+        "last_report_current_boot":saved.get("boot_id")==boot,"attachments":observed}
 
 
 def decode(s):
@@ -289,14 +339,14 @@ def main():
     st=STATE.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077)
     if args.command=="status":
-        print(json.dumps(strict_json(private_read(STATE/"status.json")),indent=2));return 0
+        print(json.dumps(local_status(),indent=2));return 0
     with os.fdopen(os.open(STATE/"lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600),"w") as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return 0
         c=config();token=private_read(TOKEN,128).decode().strip()
         require(TOKEN_FORMAT.fullmatch(token))
         try:
-            items=validate_snapshot(request(c,token,"config"),c)
+            items=validate_snapshot(fetch_configuration(c,token),c)
         except (OSError,ValueError,TypeError,KeyError,urllib.error.URLError):
             print("Configuration unavailable; existing mounts preserved",file=sys.stderr);return 1
         boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -305,7 +355,8 @@ def main():
             atomic(STATE/"mounts.json",{"schema_version":1,"vmid":c["vmid"],"endpoint":c["endpoint"],"mounts":d})
         states=reconcile(c,items,owned,boot,persist=persist)
         report={"schema_version":1,"attachments":states}
-        atomic(STATE/"status.json",report)
+        atomic(STATE/"status.json",{**report,"observed_at":int(time.time()),"boot_id":boot,
+            "paths":{aid:a["guest_path"] for aid,a in items.items()}})
         try:request(c,token,"status",report)
         except (OSError,ValueError,TypeError,KeyError,urllib.error.URLError):
             print("Status reporting unavailable",file=sys.stderr)

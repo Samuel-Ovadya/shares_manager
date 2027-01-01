@@ -141,7 +141,7 @@ def agent_native_json(args):
     return cm.strict_json(result.stdout,cm.MAX_DOCUMENT)
 
 
-def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json,eligible=None):
+def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_json,eligible=None,metadata_only=False):
     """Owner- and instance-scoped metadata; no guest execution."""
     roster=owners()
     need(roster.get(vmid)==(node,"vm"),"agent-guest-unverified")
@@ -151,11 +151,26 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
     shares=catalog()
     selected=[r for r in records if r["vmid"]==vmid and r["type"]=="vm" and r.get("guest_instance")==instance]
     need(len(selected)<=64,"agent-attachment-limit")
-    # Native current config is distinct from the merged pending configuration.
-    config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
-    need(isinstance(config,dict),"agent-native-config-unverified")
-    tags=[str(v).split(",",1)[0].removeprefix("dirid=")
-          for k,v in config.items() if re.fullmatch(r"virtiofs[0-9]",k)]
+    # Administrative policy reads need only the verified catalog, not devices.
+    tags=[]
+    mappings={}
+    if not metadata_only and any(item["desired_attached"] for item in selected):
+        config=native(["/nodes/"+node+"/qemu/"+vmid+"/config","--current","1"])
+        need(isinstance(config,dict),"agent-native-config-unverified")
+        tags=[str(v).split(",",1)[0].removeprefix("dirid=")
+              for k,v in config.items() if re.fullmatch(r"virtiofs[0-9]",k)]
+        if any("sm"+item["id"][:12] in tags for item in selected):
+            # One native call for all mappings; duplicates or malformed data
+            # cannot become ready. Unavailable mappings never mean detached.
+            try:
+                rows=native(["/cluster/mapping/dir"])
+                need(isinstance(rows,list),"agent-mapping-unverified")
+                for row in rows:
+                    need(isinstance(row,dict) and isinstance(row.get("id"),str)
+                         and row["id"] not in mappings,"agent-mapping-unverified")
+                    mappings[row["id"]]=row
+            except (cm.ConfigError,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+                mappings={}
     by_share={r["id"]:r for r in shares}
     result=[]
     for item in selected:
@@ -167,7 +182,7 @@ def guest_agent_config(node,vmid,attachments,catalog,owners,native=agent_native_
             state="detached"
         elif share and am.allowed_on(item,node) and cm.effective_policy(share,node,eligible) is not None and tags.count(tag)==1:
             try:
-                mapping=native(["/cluster/mapping/dir/"+tag])
+                mapping=mappings[tag]
                 maps=mapping["map"]
                 need(isinstance(maps,list) and len(maps)==1,"agent-mapping-unverified")
                 row=maps[0]
@@ -654,18 +669,43 @@ def production_dispatch(message):
     return result
 
 
-def read_message(conn):
+GUEST_READ_COMMANDS = frozenset(("resolve-guest", "guest-agent-config", "guest-agent-catalog"))
+
+
+def production_guest_read(message):
+    """Dedicated read-only broker; never calls the mutation dispatcher."""
+    need(isinstance(message,dict) and set(message)=={"command","node","vmid"}
+         and isinstance(message["command"],str) and message["command"] in GUEST_READ_COMMANDS
+         and cm.matches(cm.NODE,message["node"]) and cm.matches(am.VMID,message["vmid"]),
+         "invalid-guest-read")
+    scope=cc.scope()
+    need(scope.node==message["node"],"wrong-target-node")
+    if message["command"]=="resolve-guest":
+        roster=am.guest_owners()
+        guest=resolve_guest(message,roster,scope.members)
+        need(roster==am.guest_owners() and gi.lookup(guest["node"],guest["type"],guest["vmid"])==guest["guest_instance"],
+             "guest-identity-changed")
+        result={"guest":guest}
+    else:
+        result=guest_agent_config(scope.node,message["vmid"],am.list_definitions,
+            lambda:cm.list_definitions(cm.DEFAULT_DIRECTORY),am.guest_owners,
+            eligible=scope.members,metadata_only=message["command"]=="guest-agent-catalog")
+    need(cc.scope()==scope,"guest-scope-changed")
+    return result
+
+
+def read_message(conn, maximum=MAX_REQUEST):
     deadline = time.monotonic() + 2
     raw = bytearray()
     while True:
         remaining = deadline-time.monotonic()
         need(remaining > 0, "request-timeout")
         conn.settimeout(remaining)
-        part = conn.recv(min(4096, MAX_REQUEST+1-len(raw)))
+        part = conn.recv(min(4096, maximum+1-len(raw)))
         if not part:
-            return cm.strict_json(bytes(raw), MAX_REQUEST)
+            return cm.strict_json(bytes(raw), maximum)
         raw.extend(part)
-        need(len(raw) <= MAX_REQUEST, "request-too-large")
+        need(len(raw) <= maximum, "request-too-large")
 
 
 def handle(conn, uid, run=production_dispatch):
@@ -673,7 +713,7 @@ def handle(conn, uid, run=production_dispatch):
         return
     message = None
     try:
-        message = read_message(conn)
+        message = read_message(conn,512) if run is production_guest_read else read_message(conn)
         result = {"ok": True, "schema_version": 1, **run(message)}
     except cm.ConfigError as exc:
         # Only fixed, non-secret deletion reason codes are exposed.
@@ -695,13 +735,14 @@ def handle(conn, uid, run=production_dispatch):
 
 
 def main():
-    if os.geteuid() != 0:
+    import sys
+    if os.geteuid() != 0 or sys.argv[1:] not in ([], ["--guest-read-only"]):
         return 1
     uid = pwd.getpwnam("pveshare-api").pw_uid
     if uid == 0:
         return 1
     with socket.socket(fileno=0) as conn:
-        handle(conn, uid)
+        handle(conn, uid, run=production_guest_read if sys.argv[1:] else production_dispatch)
     return 0
 
 

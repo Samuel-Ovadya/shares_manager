@@ -40,9 +40,9 @@ WORKER = "pveshare-queue-worker.service"
 BROKER = "pveshare-write-broker@.service"
 DROP = UNIT / (BROKER + ".d")
 API = "pveshare-api.service"
-SOCKETS = ("pveshare-api-broker.socket", "pveshare-write-broker.socket")
+SOCKETS = ("pveshare-api-broker.socket", "pveshare-write-broker.socket", "pveshare-guest-reader.socket")
 SERVICES = (API, *SOCKETS, WORKER)
-TEMPLATES = ("pveshare-api-broker@.service", BROKER)
+TEMPLATES = ("pveshare-api-broker@.service", BROKER, "pveshare-guest-reader@.service")
 WEB = "/etc/pveshare-web/nodes.json"
 REG = "/var/lib/pveshare-web/registered-nodes.json"
 PAIRED_STATE = "/var/lib/pveshare-web/paired-registered-nodes.json"
@@ -399,7 +399,7 @@ def unit_preflight(paired=False):
 
 def active_instances():
     return system("list-units","--no-legend","--plain","--state=activating,active,deactivating",
-                  "pveshare-api-broker@*.service","pveshare-write-broker@*.service")
+                  "pveshare-api-broker@*.service","pveshare-write-broker@*.service","pveshare-guest-reader@*.service")
 
 
 def paused(ctid):

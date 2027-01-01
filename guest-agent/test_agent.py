@@ -104,3 +104,26 @@ class GuestPermissions(unittest.TestCase):
             self.assertEqual([args[2] for args in calls],["alice","bob"])
             self.assertEqual([args[-1] for args in calls],["/home/alice/Desktop/work-aaaaaaaa","/home/bob/Desktop/work-aaaaaaaa"])
             self.assertTrue(all(args[-2]=="/mnt/work" for args in calls))
+
+class AgentTransport(unittest.TestCase):
+    def test_transient_retry_only(self):
+        import urllib.error
+        transient=urllib.error.HTTPError(C["endpoint"],429,"limited",{"Retry-After":"2"},None)
+        fetch=Mock(side_effect=[transient,{"ok":True}])
+        sleep=Mock()
+        self.assertEqual(agent.fetch_configuration(C,"a"*64,fetch,sleep),{"ok":True})
+        self.assertEqual(fetch.call_count,2)
+        self.assertGreaterEqual(sleep.call_args.args[0],2)
+        rejected=urllib.error.HTTPError(C["endpoint"],401,"unauthorized",{},None)
+        fetch=Mock(side_effect=rejected)
+        with self.assertRaises(urllib.error.HTTPError):
+            agent.fetch_configuration(C,"a"*64,fetch,sleep)
+        fetch.assert_called_once()
+
+    def test_cached_mount_after_reboot_not_current(self):
+        report={"schema_version":1,"attachments":[{"id":A,"state":"mounted"}]}
+        with patch.object(agent,"private_read",return_value=json.dumps(report).encode()),patch.object(agent,"mount_table",return_value={}):
+            status=agent.local_status()
+        self.assertEqual(status["attachments"][0]["state"],"not-mounted")
+        self.assertEqual(status["attachments"][0]["last_reported_state"],"mounted")
+        self.assertFalse(status["last_report_current_boot"])

@@ -17,23 +17,54 @@ class GuestAgentConfigTest(unittest.TestCase):
     def test_owner_and_current_mapping_only(self):
         from test_attachment_manager import definition
         from test_watcher import desired, NODE, AID
-        item=definition(desired_attached=True)
+        item=definition(desired_attached=True,guest_instance="e"*64)
         share=desired()
         tag="sm"+AID[:12]
         native=Mock(side_effect=[{"virtiofs0":"dirid="+tag+",cache=auto"},
-            {"map":[{"node":NODE,"path":share["mount_point"]}]}])
-        with patch.object(w.share_teardown,"mount_safe"):
+            [{"id":tag,"map":[{"node":NODE,"path":share["mount_point"]}]}]])
+        with patch.object(w.share_teardown,"mount_safe"),patch.object(w.gi,"current",return_value="e"*64):
             result=w.guest_agent_config(NODE,"102",lambda:[item],lambda:[share],lambda:{"102":(NODE,"vm")},native)
         self.assertEqual(result["attachments"][0]["device_state"],"ready")
+        self.assertEqual(native.call_count,2)
         self.assertNotIn("server",result["attachments"][0])
         with self.assertRaises(cm.ConfigError):
             w.guest_agent_config(NODE,"103",lambda:[item],lambda:[share],lambda:{"102":(NODE,"vm")},native)
     def test_pending_or_absent_device_is_waiting(self):
         from test_attachment_manager import definition
         from test_watcher import desired, NODE
-        item=definition(desired_attached=True)
-        result=w.guest_agent_config(NODE,"102",lambda:[item],lambda:[desired()],lambda:{"102":(NODE,"vm")},Mock(return_value={}))
+        item=definition(desired_attached=True,guest_instance="e"*64)
+        with patch.object(w.gi,"current",return_value="e"*64):
+            result=w.guest_agent_config(NODE,"102",lambda:[item],lambda:[desired()],lambda:{"102":(NODE,"vm")},Mock(return_value={}))
         self.assertEqual(result["attachments"][0]["device_state"],"waiting")
+
+    def test_mapping_batch_constant_calls_and_duplicate_fails_closed(self):
+        from test_attachment_manager import definition
+        from test_watcher import desired, NODE, AID, OTHER
+        instance="e"*64
+        records=[definition(guest_instance=instance),definition(id=OTHER,guest_instance=instance,subdir="sub")]
+        share=desired()
+        tags=["sm"+r["id"][:12] for r in records]
+        config={f"virtiofs{i}":tag for i,tag in enumerate(tags)}
+        mappings=[{"id":tag,"map":[{"node":NODE,"path":str(Path(share["mount_point"])/r["subdir"])}]}
+                  for tag,r in zip(tags,records)]
+        with patch.object(w.gi,"current",return_value=instance),patch.object(w.share_teardown,"mount_safe"):
+            for rows,expected in ((mappings,["ready","ready"]),(mappings+[mappings[0]],["waiting","waiting"])):
+                native=Mock(side_effect=[config,rows])
+                result=w.guest_agent_config(NODE,"102",lambda:records,lambda:[share],lambda:{"102":(NODE,"vm")},native)
+                self.assertEqual([r["device_state"] for r in result["attachments"]],expected)
+                self.assertEqual(native.call_count,2)
+
+    def test_metadata_only_and_mutation_rejected(self):
+        from test_attachment_manager import definition
+        from test_watcher import desired, NODE
+        native=Mock(side_effect=AssertionError("native API must not run"))
+        with patch.object(w.gi,"current",return_value="e"*64):
+            result=w.guest_agent_config(NODE,"102",lambda:[definition(guest_instance="e"*64)],
+                lambda:[desired()],lambda:{"102":(NODE,"vm")},native,metadata_only=True)
+        self.assertEqual(result["attachments"][0]["device_state"],"waiting")
+        native.assert_not_called()
+        with self.assertRaises(cm.ConfigError):
+            w.production_guest_read({"command":"create-share","node":NODE,"vmid":"102"})
 
 
 class BrokerTest(unittest.TestCase):

@@ -967,3 +967,58 @@ automatically. Save remains unavailable until an inspection verifies the
 current enrollment and attachment identity. A failed write requires inspection
 of current state before retrying. This improves recovery and error reporting,
 but does not fix actual Traefik network or upstream availability failures.
+
+### Guest read queue and separate read-only broker
+
+For an existing **paired HTTPS guest-identity deployment at 405883e**, apply
+the coordinated upgrade rather than an older component-only updater:
+
+```bash
+git pull --ff-only
+bash deploy/update-guest-read-queue.sh CTID
+```
+
+On clustered deployments, pause native operations, stop the WebApp, run
+`bash deploy/update-guest-read-queue.sh --node-only` on **every** participating
+node, then `bash deploy/update-guest-read-queue.sh --web-only CTID` on the
+WebApp host. Do not mix old and new reader versions. Fresh installs include
+the new socket. Historical component upgrades should use their original
+pinned release, not this newer tree.
+
+The upgrade backs up modified code and the existing agent archive, restarts
+only management listeners, installs and enables
+`pveshare-guest-reader.socket`, and publishes the updated agent bundle.
+It does not rotate tokens, change policy, restart guests, remount shares,
+change credentials or replay the durable operation queue. Both local
+liveness endpoints are checked; they do not prove guest synchronization.
+
+The WebApp uses a small, in-memory FIFO exclusively for authenticated guest
+reads: two concurrent jobs, eight queued jobs, two seconds maximum queue
+wait. Expired jobs are discarded; no stale snapshot or mutation is replayed.
+Guest configuration is single-flight per token and a successful pull starts
+the five-second cooldown. Temporary failures return 429/503 and Retry-After.
+Node enrollment has separate admission capacity. The paired node's
+`/api/v1/guest-read` endpoint uses a distinct, peer-credential-checked root
+socket (two concurrent requests), with only identity, catalog, and device
+configuration commands; the write socket continues to serialize mutations.
+Policy editing uses catalog-only reads and does not require a running VM.
+Native directory mappings are collected in one call, and unverified
+mappings are waiting, not detached. No old HTTP guest-reader fallback.
+
+Existing installed guest agents remain protocol-compatible; to receive
+retry and current-status improvements, reinstall the new verified bundle
+using the existing guest token and unchanged local settings, or use the
+guest-side update procedure in [guest-agent/README.md](../guest-agent/README.md).
+No token rotation is necessary. Check:
+
+```bash
+systemctl status pveshare-guest-reader.socket --no-pager
+```
+
+Inside the guest, check `sudo /usr/local/sbin/pveshare-guest-agent status`,
+`findmnt -t virtiofs` and the synchronization journal. A real Traefik 502
+still needs proxy/upstream log correlation; the queue does not fix unrelated
+network or proxy failures. Rollback requires restoring both node and WebApp
+code from the printed backups while management is paused; disable the new
+socket only if it was not present previously. Keep guest code and tokens
+unchanged during rollback (the guest API schema is compatible).

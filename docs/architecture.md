@@ -155,3 +155,35 @@ One minimal unprivileged Alpine LXC, planned HA-managed, hosts static frontend a
 ### Open design decisions (not authority to expand scope)
 
 The exact supported HTTP implementation, TLS identity/provisioning/trust bootstrap, restricted privilege broker, node endpoint discovery and admission, cluster writer synchronization and HA/migration compatibility require design and targeted validation before delivery. Proposed read endpoints and refresh rules are in [node API design](node-api-design.md). Do not introduce SSH as an interim solution. Existing periodic watcher and queue worker are unchanged by this documentation; removal of the periodic service is a later validated migration.
+
+## Guest control-plane availability (paired deployment)
+
+The guest-facing 8081 listener and browser 8080 listener share one Node.js
+process, but guest metadata and administrative mutations now have independent
+execution lanes. The authenticated WebApp schedules a bounded ephemeral FIFO
+with two workers, an eight-job backlog, and a two-second queue wait. It
+does not persist or cache a configuration snapshot. Duplicate in-flight
+configuration pulls for one token receive a retryable 429. Configuration
+cooldown starts only after a successful authoritative response.
+
+The pinned HTTPS node API accepts the fixed read-only
+`/api/v1/guest-read` route, backed by the separate
+`pveshare-guest-reader.socket` (two concurrent root broker instances,
+12-second service runtime). Only resolve-guest, guest-agent-catalog and
+guest-agent-config are allowed, with exact command fields and peer
+credentials. No arbitrary argv, mutation dispatch, SMB secrets, or guest
+execution is available. The write broker and durable operation queue retain
+their existing exclusive serialization. Inventory observations remain
+independent of the new reader. Identity, owner, catalog and scope checks
+are revalidated before responding; unverified results are not authoritative.
+The VM device list and directory mapping list require at most two native
+API commands per configuration, rather than one command per attachment.
+
+Policy editing uses identity-scoped catalog-only metadata, not a runtime
+device probe. Guest runtime status is advisory and timestamped separately
+from configuration contact. The guest reconciler retries one transient
+configuration GET with bounded jitter; it does not retry rejected identity
+or malformed snapshots or unmount due to an API failure. Neither endpoint
+liveness check invokes Proxmox or the NAS. This control plane does not
+transport SMB data. Existing startup ordering and forced-remount behavior
+are unchanged.

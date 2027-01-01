@@ -22,7 +22,7 @@ else
   node=$(cd v2; /usr/bin/python3 -B -c 'import cluster_catalog as c; s=c.scope(); assert s.mode=="clustered"; print(s.node)')
 fi
 echo "Verified $mode node: $node"
-units=(pveshare-api.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-queue-worker.service)
+units=(pveshare-api.service pveshare-api-broker.socket pveshare-api-broker@.service pveshare-write-broker.socket pveshare-write-broker@.service pveshare-guest-reader.socket pveshare-guest-reader@.service pveshare-queue-worker.service)
 die(){ echo "$*" >&2; exit 1; }
 for p in /opt/pveshare-api /opt/pveshare-watcher /etc/pveshare-api /etc/share_manager /usr/local/sbin/pveshare /run/pveshare-api; do
   [[ ! -e $p && ! -L $p ]] || die "Existing installation path: $p"
@@ -206,7 +206,7 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema_version":1,"nodes":{a["
 PY
 fi
 systemctl daemon-reload
-systemctl enable --now pveshare-api-broker.socket pveshare-write-broker.socket pveshare-queue-worker.service pveshare-api.service
+systemctl enable --now pveshare-api-broker.socket pveshare-write-broker.socket pveshare-guest-reader.socket pveshare-queue-worker.service pveshare-api.service
 if [[ $node_only == 0 ]]; then
 # The parent umask is 077; root-owned application directories must be
 # traversable by the dedicated unprivileged WebApp account.

@@ -652,7 +652,9 @@ async function refreshAgentDialog(){
     const seen=d.status?.last_seen;
     set('agent-state',d.requires_rotation===true?'Re-enrollment required: rotate guest token before saving policy':!d.enrolled?'Not enrolled; enroll VM before saving policy':!attachment?'Attachment identity not verified; policy read-only':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
     const reported=d.status?.attachments?.find(a=>a.id===target.id);
-    set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
+    const reportedAt=d.status?.report_at;
+    const stale=!reportedAt||Date.now()-reportedAt>180000;
+    set('agent-runtime',reported?(stale?'Current mount unknown; last guest report: ':'Guest self-report: ')+reported.state:'No guest runtime report for this attachment');
     el('agent-install-command').value=install;
   }catch(e){
     if(agentTarget===target){disableAgentActions();set('agent-state','Guest enrollment unverified; refresh to retry.');el('agent-install-command').value='';}

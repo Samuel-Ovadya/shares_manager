@@ -57,23 +57,72 @@ function validatedConfig(d,vmid){
     ids.add(a.id);return a;
   });
 }
+// Ephemeral FIFO: queue only authenticated, read-only work. No cached
+// snapshots, secrets on disk, or replay of management operations.
+export function createGuestReadQueue({workers=2,backlog=8,waitMs=2000}={}){
+  let active=0;
+  const waiting=[];
+  const error=code=>Object.assign(Error(code),{status:429});
+  function drain(){
+    while(active<workers&&waiting.length){
+      const job=waiting.shift();
+      clearTimeout(job.timer);job.signal?.removeEventListener('abort',job.cancel);
+      if(job.signal?.aborted||Date.now()>=job.deadline){job.reject(error('guest-read-queue-expired'));continue;}
+      active++;
+      Promise.resolve().then(job.task).then(job.resolve,job.reject).finally(()=>{active--;drain();});
+    }
+  }
+  return {run(task,signal){
+    if(signal?.aborted)return Promise.reject(error('guest-read-queue-expired'));
+    if(active>=workers&&waiting.length>=backlog)return Promise.reject(error('guest-read-queue-full'));
+    return new Promise((resolve,reject)=>{
+      const job={task,resolve,reject,signal,deadline:Date.now()+waitMs};
+      job.cancel=()=>{
+        const i=waiting.indexOf(job);
+        if(i<0)return;
+        waiting.splice(i,1);clearTimeout(job.timer);signal?.removeEventListener('abort',job.cancel);
+        reject(error('guest-read-queue-expired'));
+      };
+      job.timer=setTimeout(job.cancel,waitMs);
+      signal?.addEventListener('abort',job.cancel,{once:true});
+      waiting.push(job);drain();
+    });
+  }};
+}
+
 export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.now()}){
   if(!Buffer.isBuffer(bundle)||bundle.length<1||bundle.length>256*1024)fail('agent-bundle-invalid',503);
   const bundleSha256=hash(bundle);
   let rows=readState(path),adminBusy=false;
+  const queue=createGuestReadQueue(),pulling=new Set();
+  const read=async message=>{
+    const started=Date.now();
+    let r;
+    try{r=await writer.guestRead(message);}
+    catch{
+      console.warn(JSON.stringify({event:'guest-reader-transport-failed',command:message.command,elapsed_ms:Date.now()-started}));
+      fail("guest-reader-unavailable",503);
+    }
+    if(r.status!==200||Date.now()-started>5000)console.warn(JSON.stringify({
+      event:'guest-reader-result',command:message.command,status:r.status,elapsed_ms:Date.now()-started}));
+    if(r.status===429)fail("guest-reader-busy",429);
+    return r;
+  };
   const runtime=new Map();
   const find=vmid=>rows.find(r=>r.vmid===vmid);
   const resolveGuest=async(node,vmid)=>{
     // In a cluster use the fixed trusted anchor, not addresses supplied by a guest.
-    const r=await writer.request({command:'resolve-guest',node:writer.clusterCatalog?writer.anchor:node,vmid});
+    const r=await read({command:'resolve-guest',node:writer.clusterCatalog?writer.anchor:node,vmid});
     const g=r.data?.guest;
     if(r.status!==200||r.data.ok!==true||!target(g?.node,g?.vmid)||g.vmid!==vmid||g.type!=='vm'||
        typeof g.guest_instance!=='string'||!TOKEN.test(g.guest_instance))fail('guest-instance-unavailable',503);
     return g;
   };
-  const snapshot=async(g)=>{
-    const r=await writer.request({command:'guest-agent-config',node:g.node,vmid:g.vmid});
-    if(r.status!==200||r.data.ok!==true||r.data.guest_instance!==g.guest_instance)fail('agent-config-unavailable',503);
+  const snapshot=async(g,metadata=false)=>{
+    const r=await read({command:metadata?'guest-agent-catalog':'guest-agent-config',node:g.node,vmid:g.vmid});
+    if(r.status!==200||r.data.ok!==true)fail('agent-config-unavailable',503);
+    if(typeof r.data.guest_instance==='string'&&TOKEN.test(r.data.guest_instance)&&r.data.guest_instance!==g.guest_instance)fail('guest-instance-changed',metadata?409:401);
+    if(r.data.guest_instance!==g.guest_instance)fail('agent-config-unavailable',503);
     return validatedConfig(r.data,g.vmid);
   };
   const status=a=>a?runtime.get(a.token_hash)??null:null;
@@ -100,7 +149,7 @@ export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.no
   }
   return {
     endpoint,
-    async download(header){const a=auth(header);await boundGuest(a);return bundle;},
+    async download(header,signal){const a=auth(header);await queue.run(()=>boundGuest(current(a)),signal);current(a);return bundle;},
     async admin(m){
       if(!obj(m)||!target(m.node,m.vmid)||!['inspect','enroll','rotate','revoke','set-policy'].includes(m.action))fail('invalid-agent-admin');
       if(!exact(m,m.action==='set-policy'?['action','node','vmid','attachment_id','settings']:['action','node','vmid']))fail('invalid-agent-admin');
@@ -109,9 +158,11 @@ export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.no
       try{
         const old=find(m.vmid);
         if(m.action==='revoke'){if(old)replace(old,null);return {ok:true,enrolled:false,endpoint};}
-        const g=await resolveGuest(m.node,m.vmid);
-        if(g.node!==m.node)fail('guest-owner-changed',409);
-        const items=await snapshot(g);
+        const {g,items}=await queue.run(async()=>{
+          const g=await resolveGuest(m.node,m.vmid);
+          if(g.node!==m.node)fail('guest-owner-changed',409);
+          return {g,items:await snapshot(g,true)};
+        });
         const bound=old?.instance===g.guest_instance;
         if(m.action==='inspect')return {ok:true,enrolled:!!old,requires_rotation:!!old&&!bound,endpoint,bundle_sha256:bundleSha256,settings:bound?old.policies:{},status:bound?status(old):null,attachments:items};
         if(m.action==='enroll'||m.action==='rotate'){
@@ -129,17 +180,26 @@ export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.no
         return {ok:true,enrolled:true,endpoint,settings:policies};
       }finally{adminBusy=false;}
     },
-    async configuration(header){
+    async configuration(header,signal){
       const a=auth(header),now=clock(),r=status(a);
+      if(pulling.has(a.token_hash))fail('agent-config-in-progress',429);
       if(r?.pull_at&&now-r.pull_at<5000)fail('agent-rate-limited',429);
-      runtime.set(a.token_hash,{...r,pull_at:now});
-      const g=await boundGuest(a);
-      const items=await snapshot(g);
-      const b=current(a),latest=status(b);
-      runtime.set(b.token_hash,{...latest,last_seen:clock(),ids:items.map(i=>i.id)});
-      return {schema_version:1,vmid:b.vmid,complete:true,attachments:items.map(i=>({...i,...(b.policies[i.id]??manual())}))};
+      pulling.add(a.token_hash);
+      try{
+        const items=await queue.run(async()=>{
+          current(a);
+          // In standalone the owner is the paired node itself. Snapshot
+          // independently checks ownership and instance; avoid a separate RPC.
+          const g=writer.clusterCatalog?await boundGuest(a):{node:a.node,vmid:a.vmid,guest_instance:a.instance};
+          return snapshot(g);
+        },signal);
+        const b=current(a),latest=status(b);
+        runtime.set(b.token_hash,{...latest,pull_at:clock(),last_seen:clock(),ids:items.map(i=>i.id),
+          attachments:latest?.attachments?.filter(r=>items.some(i=>i.id===r.id))});
+        return {schema_version:1,vmid:b.vmid,complete:true,attachments:items.map(i=>({...i,...(b.policies[i.id]??manual())}))};
+      }finally{pulling.delete(a.token_hash);}
     },
-    async submit(header,m){
+    async submit(header,m,signal){
       const a=auth(header),r=status(a),now=clock();
       if(!r?.ids||!exact(m,['schema_version','attachments'])||m.schema_version!==1||!Array.isArray(m.attachments)||m.attachments.length>64)fail('invalid-agent-status');
       if(r.report_at&&now-r.report_at<4000)fail('agent-rate-limited',429);
@@ -148,11 +208,11 @@ export function createGuestAgents({path,endpoint,writer,bundle,clock=()=>Date.no
         if(!exact(x,['id','state'])||!ID.test(x.id??'')||!r.ids.includes(x.id)||seen.has(x.id)||!STATES.has(x.state))fail('invalid-agent-status');
         seen.add(x.id);
       }
-      await boundGuest(a);
+      await queue.run(()=>boundGuest(current(a)),signal);
       const latest=status(current(a));
       if(latest?.report_at&&clock()-latest.report_at<4000)fail('agent-rate-limited',429);
       if(!latest?.ids||m.attachments.some(x=>!latest.ids.includes(x.id)))fail('invalid-agent-status');
-      runtime.set(a.token_hash,{...latest,report_at:now,last_seen:now,attachments:m.attachments});
+      runtime.set(a.token_hash,{...latest,report_at:clock(),last_seen:clock(),attachments:m.attachments});
       return {ok:true};
     }
   };
@@ -166,7 +226,7 @@ export async function boundedBody(req,limit=32768){
   try{return JSON.parse(Buffer.concat(chunks));}catch{fail('invalid-json');}
 }
 export function createAgentServer(agents,enrollment=null){
-  let active=0;
+  let active=0,enrollmentActive=0;
   const server=http.createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     const send=(status,data)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
     // Traefik liveness probe: exact path, no guest identity, broker call or
@@ -181,8 +241,12 @@ export function createAgentServer(agents,enrollment=null){
     const rotationStage=req.url==='/api/v1/nodes/rotation/stage', rotationCommit=req.url==='/api/v1/nodes/rotation/commit';
     if(!((nodeEnroll||addressChallenge||addressAnnounce||rotationStage||rotationCommit)?enrollment:agents&&['/api/v1/agent/config','/api/v1/agent/status','/api/v1/agent/install.tar.gz'].includes(req.url))){send(404,{error:'not-found'});return;}
     if(req.headers.origin||req.headers.cookie){send(403,{error:'agent-request-required'});return;}
-    if(active>=4){send(429,{error:'busy'});return;}
-    active++;
+    const enrolling=nodeEnroll||addressChallenge||addressAnnounce||rotationStage||rotationCommit;
+    if(enrolling?enrollmentActive>=2:active>=12){res.setHeader('Retry-After','3');send(429,{error:'busy'});return;}
+    if(enrolling)enrollmentActive++;else active++;
+    const abort=new AbortController();
+    res.once('close',()=>abort.abort());
+    const started=Date.now();
     try{
       if(rotationStage||rotationCommit){
         if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
@@ -196,16 +260,21 @@ export function createAgentServer(agents,enrollment=null){
         if(req.method!=='POST'){send(405,{error:'method-not-allowed'});return;}
         send(200,await enrollment.redeem(req.headers.authorization,await boundedBody(req,16384)));
       }else if(req.url==='/api/v1/agent/install.tar.gz'&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0){
-        const bundle=await agents.download(req.headers.authorization);
+        const bundle=await agents.download(req.headers.authorization,abort.signal);
         res.writeHead(200,{'Content-Type':'application/gzip','Content-Length':bundle.length,'Content-Disposition':'attachment; filename="pveshare-guest-agent.tar.gz"','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
         res.end(bundle);
       }else if(req.url.endsWith('/config')&&req.method==='GET'&&!req.headers['transfer-encoding']&&Number(req.headers['content-length']||0)===0)
-        send(200,await agents.configuration(req.headers.authorization));
+        send(200,await agents.configuration(req.headers.authorization,abort.signal));
       else if(req.url.endsWith('/status')&&req.method==='POST')
-        send(200,await agents.submit(req.headers.authorization,await boundedBody(req,16384)));
+        send(200,await agents.submit(req.headers.authorization,await boundedBody(req,16384),abort.signal));
       else send(405,{error:'method-not-allowed'});
-    }catch(e){send([400,401,403,409,413,429,503].includes(e.status)?e.status:503,{error:e.status?e.message:'agent-unavailable'});}
-    finally{active--;}
+    }catch(e){
+      const status=[400,401,403,409,413,429,503].includes(e.status)?e.status:503;
+      if(!res.destroyed&&(status===429||status===503))res.setHeader('Retry-After','5');
+      if(status===429||status===503)console.warn(JSON.stringify({event:'machine-request-failed',status,elapsed_ms:Date.now()-started}));
+      send(status,{error:e.status?e.message:'agent-unavailable'});
+    }
+    finally{if(enrolling)enrollmentActive--;else active--;}
   });
   server.maxConnections=16;server.keepAliveTimeout=2000;return server;
 }
