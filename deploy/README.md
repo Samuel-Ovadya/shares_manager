@@ -948,3 +948,22 @@ retrying a blocked startup action. An incomplete inventory for any other
 reason still blocks guarded operations. Cluster operators use the existing
 coordinated node-only upgrade on all participating nodes while ingress and
 native operations are paused; do not run the standalone updater on a cluster.
+
+
+### Guest-agent dialog transient gateway error handling
+
+After the machine health check upgrade, install the browser-only repair:
+
+```bash
+git pull --ff-only
+bash deploy/update-agent-dialog.sh CTID
+```
+
+The updater replaces the browser script and restarts only the WebApp, then
+verifies both local liveness endpoints. Reload the browser. Agent inspection
+may retry once on temporary HTTP 429/502/503/504 or a network failure; policy
+changes, enrollment, rotation, revocation and queued writes are not replayed
+automatically. Save remains unavailable until an inspection verifies the
+current enrollment and attachment identity. A failed write requires inspection
+of current state before retrying. This improves recovery and error reporting,
+but does not fix actual Traefik network or upstream availability failures.

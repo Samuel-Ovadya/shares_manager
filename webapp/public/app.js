@@ -114,11 +114,16 @@ el('refresh').addEventListener('click',()=>{refresh(false);if(writeEnabled)loadG
 el('extended').addEventListener('click',()=>refresh(true));
 for(const id of ['share-node-filter','attachment-node-filter'])el(id).addEventListener('change',()=>{if(last)render(last);});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);timer=null;}else if(configured)refresh(false);});
+async function managementResult(response,fallback){
+  let result;
+  try{result=await response.json();}
+  catch{throw Error(fallback+' (HTTP '+response.status+'). Inspect current state before retrying.');}
+  if(!response.ok||result?.ok!==true)throw Error(typeof result?.error==='string'?result.error:fallback+' (HTTP '+response.status+')');
+  return result;
+}
 async function operation(message){
   const response=await managementFetch('/api/v1/ops',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
-  const result=await response.json();
-  if(!response.ok||result.ok!==true)throw Error(result.error??'Operation unavailable or uncertain');
-  return result;
+  return managementResult(response,'Operation unavailable or uncertain');
 }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function awaitOperation(node,id){
@@ -584,8 +589,23 @@ for(const key of ['manual','fstab','desktop']){
   });
 }
 async function agentAdmin(message){
-  const r=await managementFetch('/api/v1/agent/admin',{method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'});
-  const d=await r.json();if(!r.ok||d.ok!==true)throw Error(d.error??'Guest agent unavailable');return d;
+  const inspect=message.action==='inspect';
+  const options={method:'POST',headers:{'X-PVEShare-UI':'1','Content-Type':'application/json'},body:JSON.stringify(message),cache:'no-store'};
+  for(let attempt=0;;attempt++){
+    let r;
+    try{r=await managementFetch('/api/v1/agent/admin',options);}
+    catch(e){
+      if(inspect&&attempt===0&&e instanceof TypeError){await sleep(1000);continue;}
+      if(e instanceof TypeError)throw Error(inspect?'Guest agent inspection unavailable; refresh to retry.':'Guest agent request outcome uncertain; refresh and verify before retrying.');
+      throw e;
+    }
+    // Inspection is read-only; enrollment, rotation, revocation and policy
+    // writes must never be automatically replayed after an uncertain response.
+    if(inspect&&attempt===0&&[429,502,503,504].includes(r.status)){
+      await r.text().catch(()=>{});await sleep(1000);continue;
+    }
+    return managementResult(r,inspect?'Guest agent inspection unavailable':'Guest agent request unavailable or uncertain');
+  }
 }
 function guestAgentInstallCommand(endpoint,vmid,digest){
   if(!/^[a-f0-9]{64}$/.test(digest??''))throw Error('Agent installer unavailable; update the WebApp.');
@@ -605,33 +625,56 @@ function guestAgentInstallCommand(endpoint,vmid,digest){
   ].join('\n');
   return 'sudo bash -c '+shellQuote(script)+' -- '+shellQuote(endpoint)+' '+shellQuote(vmid);
 }
+function disableAgentActions(){
+  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save','agent-policy','agent-read-only','agent-shortcut'])el(id).disabled=true;
+}
 async function refreshAgentDialog(){
   if(!agentTarget)return;
   const target=agentTarget;
-  const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
-  if(agentTarget!==target)return;
-  const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
-  el('agent-policy').value=settings.policy;
-  el('agent-read-only').checked=settings.read_only;
-  el('agent-shortcut').checked=settings.shortcut;
-  el('agent-enroll').disabled=d.enrolled;
-  el('agent-rotate').disabled=!d.enrolled;
-  el('agent-revoke').disabled=!d.enrolled;
-  el('agent-save').disabled=!d.enrolled||d.requires_rotation===true;
-  const seen=d.status?.last_seen;
-  set('agent-state',d.requires_rotation===true?'Re-enrollment required: guest identity changed or missing':!d.enrolled?'Not enrolled':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
-  const reported=d.status?.attachments?.find(a=>a.id===target.id);
-  set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
-  el('agent-install-command').value=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
+  disableAgentActions();
+  el('agent-refresh').disabled=true;
+  set('agent-state','Verifying guest enrollment and attachment…');
+  set('agent-runtime','');
+  try{
+    const d=await agentAdmin({action:'inspect',node:target.node,vmid:target.vmid});
+    if(agentTarget!==target)return;
+    const attachment=Array.isArray(d.attachments)&&d.attachments.some(a=>a.id===target.id);
+    const settings=d.settings?.[target.id]??{policy:'manual',read_only:false,shortcut:false};
+    const install=guestAgentInstallCommand(d.endpoint,target.vmid,d.bundle_sha256);
+    el('agent-policy').value=settings.policy;
+    el('agent-read-only').checked=settings.read_only;
+    el('agent-shortcut').checked=settings.shortcut;
+    el('agent-enroll').disabled=d.enrolled!==false;
+    el('agent-rotate').disabled=d.enrolled!==true;
+    el('agent-revoke').disabled=d.enrolled!==true;
+    const editable=d.enrolled===true&&d.requires_rotation===false&&attachment;
+    for(const id of ['agent-save','agent-policy','agent-read-only','agent-shortcut'])el(id).disabled=!editable;
+    const seen=d.status?.last_seen;
+    set('agent-state',d.requires_rotation===true?'Re-enrollment required: rotate guest token before saving policy':!d.enrolled?'Not enrolled; enroll VM before saving policy':!attachment?'Attachment identity not verified; policy read-only':seen?'Last contact: '+time(seen)+(Date.now()-seen>180000?' (stale)':''):'Enrolled; waiting for first contact');
+    const reported=d.status?.attachments?.find(a=>a.id===target.id);
+    set('agent-runtime',reported?'Guest self-report: '+reported.state:'No guest runtime report for this attachment');
+    el('agent-install-command').value=install;
+  }catch(e){
+    if(agentTarget===target){disableAgentActions();set('agent-state','Guest enrollment unverified; refresh to retry.');el('agent-install-command').value='';}
+    throw e;
+  }finally{if(agentTarget===target)el('agent-refresh').disabled=false;}
+}
+async function inspectAgentDialog(){
+  if(agentBusy||!agentTarget)return;
+  const target=agentTarget;
+  agentBusy=true;
+  set('agent-note','');
+  try{await refreshAgentDialog();}catch(e){if(agentTarget===target)set('agent-note',e.message);}
+  finally{agentBusy=false;}
 }
 async function openAgentDialog(n,a){
   if(agentBusy)return;
   agentTarget={node:n.node,vmid:String(a.vmid),id:a.id};
   set('agent-target',guestLabel(a.vmid)+' · '+(n.shares?.find(s=>s.id===a.share_id)?.name??a.share_id));
   set('agent-note','');el('agent-install-command').value='';el('agent-token').value='';el('agent-token-row').hidden=true;
-  for(const id of ['agent-enroll','agent-rotate','agent-revoke','agent-save'])el(id).disabled=true;
+  disableAgentActions();
   el('agent-settings-dialog').showModal();
-  try{await refreshAgentDialog();}catch(e){set('agent-note',e.message);}
+  await inspectAgentDialog();
 }
 async function agentChange(action){
   if(agentBusy||!agentTarget)return;
@@ -639,25 +682,27 @@ async function agentChange(action){
   if(action==='rotate'||action==='revoke'){
     if(!window.confirm(action==='rotate'?'Rotate this VM token? The old agent must be re-enrolled.':'Revoke this VM token? Existing guest mounts are preserved.'))return;
   }
-  agentBusy=true;
+  const message={action,node:target.node,vmid:target.vmid};
+  if(action==='set-policy'){
+    if(el('agent-save').disabled)return;
+    message.attachment_id=target.id;
+    message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
+  }
+  agentBusy=true;disableAgentActions();el('agent-refresh').disabled=true;
   try{
-    const message={action,node:target.node,vmid:target.vmid};
-    if(action==='set-policy'){
-      message.attachment_id=target.id;
-      message.settings={policy:el('agent-policy').value,read_only:el('agent-read-only').checked,shortcut:el('agent-shortcut').checked};
-    }
     const d=await agentAdmin(message);
     if(agentTarget!==target)return;
     if(d.token){el('agent-token').value=d.token;el('agent-token-row').hidden=false;}
     else if(action==='revoke'){el('agent-token').value='';el('agent-token-row').hidden=true;}
-    set('agent-note',action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.');
-    await refreshAgentDialog();
-  }catch(e){set('agent-note',e.message);}
-  finally{agentBusy=false;}
+    const note=action==='set-policy'?'Policy saved. Agent applies it on its next successful sync.':action==='revoke'?'Token revoked. Existing mounts are unchanged.':'Copy the token now; it will not be shown again.';
+    set('agent-note',note);
+    try{await refreshAgentDialog();}catch(e){if(agentTarget===target)set('agent-note',note+' Refresh failed: '+e.message);}
+  }catch(e){if(agentTarget===target){set('agent-state','Guest enrollment unverified; refresh before retrying.');set('agent-note',e.message);}}
+  finally{agentBusy=false;if(agentTarget===target)el('agent-refresh').disabled=false;}
 }
 for(const [id,action] of [['agent-enroll','enroll'],['agent-rotate','rotate'],['agent-revoke','revoke'],['agent-save','set-policy']])
   el(id).addEventListener('click',()=>agentChange(action));
-el('agent-refresh').addEventListener('click',()=>refreshAgentDialog().catch(e=>set('agent-note',e.message)));
+el('agent-refresh').addEventListener('click',inspectAgentDialog);
 el('agent-close').addEventListener('click',()=>el('agent-settings-dialog').close());
 el('agent-settings-dialog').addEventListener('close',()=>{agentTarget=null;el('agent-token').value='';el('agent-token-row').hidden=true;});
 for(const [button,field] of [['agent-copy-token','agent-token'],['agent-copy-install','agent-install-command']])
