@@ -13,7 +13,7 @@ LOCKS = (cm.LOCK_FILE, cm.LOCK_DIRECTORY / "registration.lock",
          cm.LOCK_DIRECTORY / "attachments.lock")
 # Only the reviewed CLI with the shared service-policy locking contract.
 # New CLI releases must be explicitly reviewed and added here.
-LOCK_COMPATIBLE_CLI = {"d8fcbf8564f0aadef99398c1d7c300249639f982891cb7a45097884a32170a95"}
+LOCK_COMPATIBLE_CLI = {"a0d66bb0630185e11735f98e4297f3f2343e2157bc98e0334093ace20196c3c3"}
 SHA = re.compile(r"[a-f0-9]{64}")
 STATE_FIELDS = {"node", "share_id", "catalog_fingerprint", "desired_revision",
                 "name", "server", "mount_point", "mount_policy", "mount_state",

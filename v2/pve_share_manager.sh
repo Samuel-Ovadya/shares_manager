@@ -146,7 +146,7 @@ read_record() {
     local -A seen=()
     [[ -f $file && ! -L $file ]] || return 1
     if [[ $kind == share ]]; then
-        unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME
+        unset SHARE_ID SHARE_NAME DSM_IP MOUNT_POINT USERNAME FILE_MODE DIR_MODE
     else
         unset ATTACHMENT_ID TYPE VMID SHARE_NAME SHARE_ID SUBDIR GUEST_PATH HOST_PATH ATTACHED SLOT DIRID TAG GUEST_INSTANCE
     fi
@@ -156,7 +156,7 @@ read_record() {
         key=${line%%=*}
         raw=${line#*=}
         case "$kind:$key" in
-            share:DSM_IP|share:MOUNT_POINT|share:USERNAME|share:SHARE_ID|share:SHARE_NAME|\
+            share:DSM_IP|share:MOUNT_POINT|share:USERNAME|share:SHARE_ID|share:SHARE_NAME|share:FILE_MODE|share:DIR_MODE|\
             attachment:ATTACHMENT_ID|attachment:TYPE|attachment:VMID|attachment:SHARE_NAME|\
             attachment:SHARE_ID|attachment:SUBDIR|attachment:GUEST_PATH|attachment:HOST_PATH|\
             attachment:ATTACHED|attachment:SLOT|attachment:DIRID|attachment:TAG|attachment:GUEST_INSTANCE) ;;
@@ -182,6 +182,12 @@ read_record() {
     if [[ $kind == share ]]; then
         local base=${file##*/}
         SHARE_ID=${SHARE_ID:-${base%.conf}}
+        # Old records may omit both modes. Explicit invalid/empty values fail closed.
+        FILE_MODE=${FILE_MODE-0666}
+        DIR_MODE=${DIR_MODE-0777}
+        [[ $FILE_MODE =~ ^0?[0-7]{3}$ && $DIR_MODE =~ ^0?[0-7]{3}$ ]] || return 1
+        FILE_MODE="0${FILE_MODE: -3}"
+        DIR_MODE="0${DIR_MODE: -3}"
         [[ $base == "$SHARE_ID.conf" && -n $USERNAME && $SHARE_ID != --* ]] &&
             valid_share_name "$SHARE_ID" && valid_share_name "$SHARE_NAME" &&
             validate_host "$DSM_IP" && validate_mount_point "$MOUNT_POINT"
@@ -602,7 +608,7 @@ mount_share_core() (
     # Shared RW presentation for all attached guest UIDs; NAS authorization
     # still uses the provisioned SMB credential. Never chmod NAS contents.
     local mount_diagnostic mount_failure=mount-failed
-    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=0666,dir_mode=0777,iocharset=utf8,vers=3.0" 2>&1)"; then
+    if mount_diagnostic="$(LC_ALL=C mount -t cifs "//$DSM_IP/$SHARE_NAME" "$MOUNT_POINT" -o "credentials=$cred_file,uid=0,gid=0,file_mode=$FILE_MODE,dir_mode=$DIR_MODE,iocharset=utf8,vers=3.0" 2>&1)"; then
         verify_share_mount || {
             err "Mount command succeeded, but the mounted filesystem identity could not be verified."
             return 1
@@ -815,6 +821,7 @@ add_share() (
     flock -w 30 -x "$registration_fd" || { err "Registration busy."; return 1; }
     local dsm_ip="" name="" mount_point="" username="" password="" overwrite=0 password_stdin=0 requested_id=""
     local do_mount=0 do_enable=0 do_unmount=0 do_disable=0
+    local file_mode="" dir_mode=""
     local config_file cred_file tmp_config tmp_cred backup_config="" backup_cred="" old_mount_point="" definition_requested=0 existing=0 share_id="" cfg candidate_name candidate_host candidate_id
 
     while (($#)); do
@@ -823,6 +830,8 @@ add_share() (
             --dsm-ip) (($# >= 2)) || { err "--dsm-ip requires a value."; return 2; }; dsm_ip="$2"; definition_requested=1; shift 2 ;;
             --share|--name) (($# >= 2)) || { err "$1 requires a value."; return 2; }; name="$2"; shift 2 ;;
             --mount-point) (($# >= 2)) || { err "--mount-point requires a value."; return 2; }; mount_point="$2"; definition_requested=1; shift 2 ;;
+            --file-mode) (($# >= 2)) && [[ $2 =~ ^0?[0-7]{3}$ && -z $file_mode ]] || { err "--file-mode requires one octal permission mode (e.g. 0766)."; return 2; }; file_mode="0${2: -3}"; definition_requested=1; shift 2 ;;
+            --dir-mode) (($# >= 2)) && [[ $2 =~ ^0?[0-7]{3}$ && -z $dir_mode ]] || { err "--dir-mode requires one octal permission mode (e.g. 0777)."; return 2; }; dir_mode="0${2: -3}"; definition_requested=1; shift 2 ;;
             --username) (($# >= 2)) || { err "--username requires a value."; return 2; }; username="$2"; definition_requested=1; shift 2 ;;
             --password-stdin) password_stdin=1; definition_requested=1; shift ;;
             --overwrite) overwrite=1; definition_requested=1; shift ;;
@@ -893,6 +902,9 @@ add_share() (
         share_id="${SHARE_ID:-$(basename "$config_file" .conf)}"
         old_mount_point="${MOUNT_POINT:-}"
         name="$SHARE_NAME"
+        # Capture the selected record before other reads overwrite shell globals.
+        file_mode="${file_mode:-$FILE_MODE}"
+        dir_mode="${dir_mode:-$DIR_MODE}"
     elif ((!definition_requested && (do_mount || do_unmount || do_enable || do_disable))); then
         err "Share '$name' is not configured."
         return 1
@@ -932,6 +944,8 @@ add_share() (
             }
         fi
         config_file="$(share_config_path "$share_id")"
+        file_mode="${file_mode:-0666}"
+        dir_mode="${dir_mode:-0777}"
         if [[ -z "$mount_point" ]]; then
             if ((existing)); then
                 # Keep the current mount point unless explicitly changed.
@@ -989,6 +1003,8 @@ add_share() (
             printf 'SHARE_NAME=%q\n' "$name"
             printf 'MOUNT_POINT=%q\n' "$mount_point"
             printf 'USERNAME=%q\n' "$username"
+            printf 'FILE_MODE=%q\n' "$file_mode"
+            printf 'DIR_MODE=%q\n' "$dir_mode"
         } > "$tmp_config" || return 1
         {
             printf 'username=%s\n' "$username"
@@ -1818,6 +1834,8 @@ Shares/add options:
   --name NAME         Share name or UUID (alias: --share)
   --dsm-ip HOST       DSM IP address or hostname
   --mount-point PATH  Local mount point (default: $MOUNT_BASE/NAME-UUID)
+  --file-mode MODE    CIFS file permissions (default: 0666; existing value preserved)
+  --dir-mode MODE     CIFS directory permissions (default: 0777; existing value preserved)
   --username USER     DSM username
   --password-stdin    Read password from stdin (one line; not an argv value)
   --overwrite         Replace an existing share configuration and credential

@@ -918,3 +918,33 @@ use a 30-second interval and a 10-second timeout. Configure the check on port
 8081 only after deploying the new module. No public router exception is required:
 Traefik probes the backend address directly. Keep guest and enrollment routers
 restricted to their existing API paths.
+
+
+### Local CIFS permission compatibility repair
+
+Existing node-local share registrations may contain optional `FILE_MODE`
+and `DIR_MODE` keys. Both accept three octal permission digits or a leading
+zero followed by three octal digits; special permission bits, invalid octal
+values and additional mount options are rejected. Absent keys default to
+`0666` for files and `0777` for directories. Registration with
+`pveshare shares ... --file-mode 0766 --dir-mode 0777` persists the values.
+An explicit registration overwrite preserves existing modes unless replaced
+by those options. Modes are node-local, not NAS ACLs or new cluster catalog
+fields. The WebUI does not yet edit them. Already mounted shares are not
+remounted; the selected modes take effect at the next normal mount.
+
+On an existing standalone node after the guest identity upgrade:
+
+```bash
+git pull --ff-only
+bash deploy/update-share-modes.sh
+```
+
+Pause management and native guest/mount operations. This targeted update
+replaces the CLI and its paired guarded-operation checksum, with a private
+backup, and restarts only node management services. No guest or existing
+mount changes. Verify `pveshare --json status` and refresh the WebUI before
+retrying a blocked startup action. An incomplete inventory for any other
+reason still blocks guarded operations. Cluster operators use the existing
+coordinated node-only upgrade on all participating nodes while ingress and
+native operations are paused; do not run the standalone updater on a cluster.
