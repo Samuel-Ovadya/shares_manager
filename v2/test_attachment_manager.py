@@ -10,15 +10,24 @@ import share_teardown as t
 import watcher
 from test_watcher import NODE, SID, AID, OTHER, desired, attachment, inventory, compare
 
+INSTANCE = "e"*64
+
+class IdentityFixture(unittest.TestCase):
+    def setUp(self):
+        for name in ("lookup", "current"):
+            mock = patch.object(a.gi, name, return_value=INSTANCE)
+            mock.start()
+            self.addCleanup(mock.stop)
+
 
 def definition(**kw):
     d = {"schema_version":1,"revision":1,"id":AID,"share_id":SID,"type":"vm",
-         "vmid":"102","subdir":"","guest_path":"","desired_attached":True,"startup_enabled":False}
+         "vmid":"102","guest_instance":INSTANCE,"subdir":"","guest_path":"","desired_attached":True,"startup_enabled":False}
     d.update(kw)
     return d
 
 
-class AttachmentCatalog(unittest.TestCase):
+class AttachmentCatalog(IdentityFixture):
     def test_strict_non_node_bound_schema(self):
         self.assertEqual(a.validate(definition()), definition())
         for change in ({"owner_node":NODE},{"subdir":"a/../b"},{"subdir":"/root"},
@@ -29,11 +38,11 @@ class AttachmentCatalog(unittest.TestCase):
                 a.validate(definition(**change))
 
     def test_conflicting_guest_paths(self):
-        first = definition(type="lxc",guest_path="/data")
-        second = definition(id=OTHER,type="lxc",guest_path="/data/sub",subdir="other")
+        first = definition(type="lxc",guest_path="/mnt/data")
+        second = definition(id=OTHER,type="lxc",guest_path="/mnt/data/sub",subdir="other")
         with self.assertRaises(cm.ConfigError):
             a.validate_collection([first,second])
-        self.assertEqual(len(a.validate_collection([first,{**second,"guest_path":"/other"}])),2)
+        self.assertEqual(len(a.validate_collection([first,{**second,"guest_path":"/mnt/other"}])),2)
 
     def test_cas_reference_and_immutable_identity(self):
         old=definition()
@@ -71,7 +80,7 @@ class AttachmentCatalog(unittest.TestCase):
     def test_unknown_or_wrong_guest_type_does_not_route(self):
         row=a.compare([definition()],[desired()],compare(),{"102":(NODE,"lxc")},{NODE})["definitions"][0]
         self.assertIsNone(row["required_share_node"])
-        self.assertIn("guest-owner-unknown",row["findings"])
+        self.assertIn("guest-instance-unbound-or-mismatch",row["findings"])
 
     def test_desired_only_attachment_detected_without_claiming_absence(self):
         observed=compare(obs=inventory(attachments=[]))
@@ -91,10 +100,10 @@ class AttachmentCatalog(unittest.TestCase):
         self.assertEqual(result["skipped"],[])
 
     def test_lxc_import_does_not_require_vm_mapping(self):
-        observed=compare(obs=inventory(attachments=[attachment(type="lxc",guest_path="/data",
+        observed=compare(obs=inventory(attachments=[attachment(type="lxc",guest_path="/mnt/data",
                                                                  mapping_matches=None)]))
         result=a.preview_import(observed,[desired()],[])
-        self.assertEqual(result["attachments"],[definition(type="lxc",guest_path="/data")])
+        self.assertEqual(result["attachments"],[definition(type="lxc",guest_path="/mnt/data")])
 
     def test_import_blocks_conflict_or_unknown_startup(self):
         for change in ({"service_enabled":None},{"configured":False},{"mapping_matches":False}):
@@ -121,7 +130,7 @@ class AttachmentCatalog(unittest.TestCase):
                 watcher.observe()
 
 
-class DependencyReadiness(unittest.TestCase):
+class DependencyReadiness(IdentityFixture):
     def report(self, records=None, obs=None, owners=None, eligible=(NODE,), shares=None):
         records = [] if records is None else records
         shares = [desired()] if shares is None else shares

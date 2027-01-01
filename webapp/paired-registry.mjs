@@ -55,7 +55,7 @@ function sameRoster(a,b){
     Object.keys(a.membership.nodes).length===Object.keys(b.membership.nodes).length&&
     Object.entries(a.membership.nodes).every(([n,v])=>Object.hasOwn(b.membership.nodes,n)&&b.membership.nodes[n]===v);
 }
-export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/lib/pveshare-web'){
+export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/lib/pveshare-web',{requestNode=requestPairedNode}={}){
   const setup=protectedRead(resolve(configDir,'node-enrollment.json'),0,0o022,8192);
   if(!exact(setup,'allowed_cidrs,endpoint,schema_version')||setup.schema_version!==1||typeof setup.endpoint!=='string'||
      !Array.isArray(setup.allowed_cidrs)||setup.allowed_cidrs.length>8)fail('invalid-node-enrollment-setup');
@@ -115,7 +115,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
     const snapshot={config,trust,collector:null};
     snapshot.collector=new DemandCollector(config,(e,k)=>{
       if(current!==snapshot)fail('registry-changed',409);
-      return requestPairedNode(e,k,trust.get(e.node));
+      return requestNode(e,k,trust.get(e.node));
     });
     return snapshot;
   }
@@ -142,13 +142,21 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
   const rotationKey=header=>{if(typeof header!=='string'||!/^Bearer [0-9a-f]{64}$/.test(header))fail('invalid-rotation-invitation',401);return digest(header.slice(7));};
   async function anchorEvidence(node){
     let a;
-    try{a=await requestPairedNode(current.config.nodes.find(n=>n.node===fixed.anchor),'base',current.trust.get(fixed.anchor),{timeoutMs:12000});}
+    try{a=await requestNode(current.config.nodes.find(n=>n.node===fixed.anchor),'base',current.trust.get(fixed.anchor),{timeoutMs:12000});}
     catch{fail('anchor-unavailable',503);}
     if(a.mode!=='clustered'||!a.membership.quorate||!Object.hasOwn(a.membership.nodes,node)||a.membership.nodes[node]!==true)fail('node-not-in-current-quorate-roster',409);
     return a;
   }
   return {
     getConfig:()=>({anchor:current.config.anchor,nodes:current.config.nodes.filter(n=>fixedTrust.has(n.node)||(writeEvidence.get(n.node)??0)>Date.now())}),
+    // Guest reads have their own native quorum/owner/identity checks in the
+    // root reader. No dashboard observation or cached desired state is needed.
+    // Return a single registry snapshot (endpoint and pin together).
+    getGuestTarget(node){
+      const endpoint=current.config.nodes.find(n=>n.node===node);
+      const identity=current.trust.get(node);
+      return endpoint&&identity?{endpoint,identity}:null;
+    },
     getIdentity:node=>current.trust.get(node),
     isConfigured:()=>true,
     async collect(kind){
@@ -252,7 +260,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
         const next=[...addresses.filter(a=>a.node!==m.node),{node:m.node,host:m.host}];
         build(rows,next); // validate destination and uniqueness before dialing
         let candidate;
-        try{candidate=await requestPairedNode({...old,host:m.host},'base',id,{timeoutMs:12000});}
+        try{candidate=await requestNode({...old,host:m.host},'base',id,{timeoutMs:12000});}
         catch{fail('node-identity-unverified-at-new-address',409);}
         if(m.node===fixed.anchor){
           // The anchor's existing key is the trust root; permit standalone only
@@ -288,7 +296,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
       checkPending(staged,current);
       busy=true;
       try{
-        try{await requestPairedNode(endpoint,'base',old,{timeoutMs:12000});}catch{fail('old-node-identity-unverified',409);}
+        try{await requestNode(endpoint,'base',old,{timeoutMs:12000});}catch{fail('old-node-identity-unverified',409);}
         replace(rows,addresses,identities,staged);rotationInvite=null;challenges.delete(m.node);
         return {ok:true,node:m.node,staged:true};
       }finally{busy=false;}
@@ -305,7 +313,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
       busy=true;
       try{
         let candidate;
-        try{candidate=await requestPairedNode(endpoint,'base',id,{timeoutMs:12000});}catch{fail('replacement-node-identity-unverified',409);}
+        try{candidate=await requestNode(endpoint,'base',id,{timeoutMs:12000});}catch{fail('replacement-node-identity-unverified',409);}
         if(m.node===fixed.anchor){
           if(!(candidate.mode==='standalone'&&current.config.nodes.length===1)&&
              !(candidate.mode==='clustered'&&candidate.membership.quorate&&candidate.membership.nodes[m.node]===true))fail('anchor-membership-unverified',409);
@@ -332,7 +340,7 @@ export function loadPairedRegistry(configDir='/etc/pveshare-web',stateDir='/var/
         const next=[...rows,row];build(next); // validate uniqueness and limit before any outbound request
         const anchor=await anchorEvidence(t.node);
         let candidate;
-        try{candidate=await requestPairedNode({node:t.node,host:t.host,port:9080},'base',id,{timeoutMs:12000});}
+        try{candidate=await requestNode({node:t.node,host:t.host,port:9080},'base',id,{timeoutMs:12000});}
         catch{fail('node-identity-unverified',409);}
         if(!sameRoster(anchor,candidate)||anchor.catalog_fingerprint!==candidate.catalog_fingerprint||
            anchor.attachment_catalog.fingerprint!==candidate.attachment_catalog.fingerprint)fail('node-cluster-evidence-mismatch',409);

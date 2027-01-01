@@ -1,6 +1,7 @@
 """Regression tests for metadata-only removal while the guest is running."""
 from contextlib import nullcontext
 import unittest
+from test_attachment_manager import IdentityFixture, INSTANCE
 from unittest.mock import Mock, patch
 
 import attachment_apply as aa
@@ -12,10 +13,11 @@ AID="b"*32
 NODE="node-a"
 
 
-class AttachmentRemoveTest(unittest.TestCase):
+class AttachmentRemoveTest(IdentityFixture):
     def setUp(self):
+        super().setUp()
         self.share=w.create_record(dict(share_id=SID,name="docker",server="nas.invalid",policy="on-demand"),NODE)
-        self.item=dict(schema_version=1,revision=1,id=AID,share_id=SID,type="vm",vmid="127",
+        self.item=dict(schema_version=1,revision=1,id=AID,share_id=SID,type="vm",vmid="127",guest_instance=INSTANCE,
                        subdir="",guest_path="/mnt/nas/docker",desired_attached=False,startup_enabled=False,
                        allowed_nodes=[NODE])
         self.row={**self.item,"configured":False,"recorded_attached":False,"mapping_matches":None,

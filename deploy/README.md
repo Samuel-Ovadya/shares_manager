@@ -2,7 +2,7 @@
 
 Run from a complete reviewed repository checkout; do not mix the earlier HTTP pilot bundle with this version.
 
-Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080 (paired HTTPS). Route browser HTTPS through Traefik to CT TCP 8080 and the separate HTTPS machine origin to TCP 8081. Direct CT HTTP remains available but exposes passwords and cookies in plaintext; restrict it to trusted management networks. Fresh write-enabled WebApps require a password; no anonymous HTTP node enrollment is performed.
+Prerequisites: Proxmox root shell, writable standalone pmxcfs, distro-provided Python Uvicorn/h11, CIFS utilities, trusted node and CT networks. Review package security status; the installer offers to install missing CIFS/Python dependencies from the configured distro repositories with explicit consent. Existing firewall rules must permit only the WebApp CT to reach node TCP 9080 (paired HTTPS). Route browser HTTPS through Traefik to CT TCP 8080 and the separate HTTPS machine origin to TCP 8081. Fresh browser origins must use HTTPS; restrict direct CT HTTP to the trusted reverse proxy. Existing explicitly configured legacy HTTP origins expose passwords and cookies in plaintext. Fresh write-enabled WebApps require a password; no anonymous HTTP node enrollment is performed.
 
 For a genuinely new installation, skip cleanup. Clone the repository, then run `bash deploy/install.sh` as root.
 
@@ -13,7 +13,7 @@ For a genuinely new installation, skip cleanup. Clone the repository, then run `
 - **Shared support:** `unit-preflight.sh` is sourced by the installers; `SHA256SUMS` checks the pinned deployment payload. The previous one-off staging script and feature-update wrappers were development helpers and have been removed.
 
 1. Only if replacing an old installation: run `bash deploy/cleanup.sh` for inventory on the old node; review the output. Decommission real registered shares and guest attachments through the CLI first if you intend to remove them. The cleanup refuses active mounts, registered shares, attachment records, pending or uncertain queue records, and cluster mode. `bash deploy/cleanup.sh --apply` requests confirmation and saves a root-only tar backup before removing the listed project paths. It leaves guest deletion, older pilot evidence and unknown paths to explicit administrator review.
-2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 256 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB for package installation; the selected RAM is restored before the service is deployed. Lower RAM options (64/128 MiB) remain available for constrained environments, but may cause reclaim and I/O stalls even without OOM kills. Select 512 MiB if monitoring indicates further headroom is needed. The default is a practical starting point, not a load benchmark. Enter management IPs, exact browser origins, the HTTPS machine origin, permitted private node CIDRs (or explicitly flexible policy), and a 12–256 UTF-8-byte administrator password. The first node is the pinned anchor; its TLS certificate and token are generated before the API starts. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
+2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 256 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB for package installation; the selected RAM is restored before the service is deployed. Lower RAM options (64/128 MiB) remain available for constrained environments, but may cause reclaim and I/O stalls even without OOM kills. Select 512 MiB if monitoring indicates further headroom is needed. The default is a practical starting point, not a load benchmark. Enter management IPs, exact HTTPS browser origins, the HTTPS machine origin, permitted private node CIDRs (or explicitly flexible policy), and a 12–256 UTF-8-byte administrator password. The first node is the pinned anchor; its TLS certificate and token are generated before the API starts. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
 3. The installer does not send automatic smoke or enrollment requests. Verify services and sign in using the normal Traefik HTTPS browser origin; verify the pinned anchor appears in the WebUI. The older HTTP smoke and lifecycle scripts target the legacy deployment protocol and must not be used against this paired/password-protected install. Any live security or lifecycle tests require separate operator review.
 
 Standalone is the default; cluster metadata, preview and effect execution require explicit experimental cluster mode. The revised secure fresh install has not been live-validated; multi-node/HA remains experimental. Installation failures leave identifiable resources for inspection; no automatic destructive rollback.
@@ -97,9 +97,9 @@ bash deploy/update-web-origins.sh CTID https://shares.example.internal https://s
 
 ### Provision credentials in the WebApp
 
-After creating a desired share definition, select **Provision credentials** in the assigned node's share row. Enter the SMB username and password in the dialog and submit. The WebApp forwards a bounded request to that node's private HTTP API and root write broker; the credential guard verifies the current catalog revision and complete local absence before creating protected node-local credentials. The password is not placed in pmxcfs, the operation queue, WebApp persistent configuration, or the response. Existing credentials are never overwritten by this action; CLI adoption/update remains available for local review. Provisioning is not NAS authentication or mounting. The idle worker automatically queues eligible registration after provisioning; refresh and wait for the observed registration, then use the **Mount** switch. Inspect registration if it was blocked or failed.
+After creating a desired share definition, select **Provision credentials** in the assigned node's share row. Enter the SMB username and password in the dialog and submit. The WebApp forwards a bounded request to that node's pinned HTTPS API and root write broker; the credential guard verifies the current catalog revision and complete local absence before creating protected node-local credentials. The password is not placed in pmxcfs, the operation queue, WebApp persistent configuration, or the response. Existing credentials are never overwritten by this action; CLI adoption/update remains available for local review. Provisioning is not NAS authentication or mounting. The idle worker automatically queues eligible registration after provisioning; refresh and wait for the observed registration, then use the **Mount** switch. Inspect registration if it was blocked or failed.
 
-**Transport:** passwords are in plaintext on the private HTTP WebApp-to-node link, as explicitly chosen for this deployment. Use HTTPS via trusted Traefik for browser access. Do not log request bodies at any proxy and restrict direct WebApp and node API access to trusted systems.
+**Transport:** fresh paired deployments protect the WebApp-to-node link with pinned HTTPS; the legacy explicit HTTP compatibility transport is unencrypted. Use HTTPS via trusted Traefik for browser access. Do not log request bodies at any proxy and restrict direct WebApp and node API access to trusted systems.
 
 
 
@@ -115,7 +115,7 @@ After creating a desired share definition, select **Provision credentials** in t
 ### Assigned node checklist
 
 
-Create a share using the Assigned nodes checklist (standalone requires the only node). A single desired definition is written with all selected node names, validated against verified membership. After creation and after adding nodes in Edit, the WebApp opens an SMB credential prompt for the selected currently reachable nodes. One submission sends credentials independently to each named node and reports successful/failed targets. Offline/unavailable assigned nodes remain desired; provision them when reachable. Each node's existing watcher and queue worker automatically register after local credentials are available. No credentials enter cluster config or queue; same private HTTP transport limitation applies.
+Create a share using the Assigned nodes checklist (standalone requires the only node). A single desired definition is written with all selected node names, validated against verified membership. After creation and after adding nodes in Edit, the WebApp opens an SMB credential prompt for the selected currently reachable nodes. One submission sends credentials independently to each named node and reports successful/failed targets. Offline/unavailable assigned nodes remain desired; provision them when reachable. Each node's existing watcher and queue worker automatically register after local credentials are available. No credentials enter cluster config or queue; the same paired transport requirements apply.
 
 Edit reads the authoritative catalog, so offline assignments stay checked rather than disappearing. Existing per-node mount policies are preserved; added nodes inherit the definition's default policy. Deselection is disabled for registered/unavailable nodes and the backend independently requires verified local decommission, no local/unknown-owner dependencies, no credentials, no mount, and no local service registration. Removing the final node is rejected. On clusters, each removal is routed to the node being removed and committed under the native lock with revision checks; an edit involving multiple removals can be partially saved if a later node rejects its removal. Refresh and inspect before retrying. Global/all-eligible-node definitions retain their existing distribution and cannot be converted with this checklist. Multi-node live validation remains outstanding.
 
@@ -133,7 +133,7 @@ Update the existing standalone installation: `bash deploy/update-attachment-plac
 
 Create or edit an attachment using any existing share definition and select its allowed nodes. The WebApp first reads the latest share catalog, extends selected-node assignments with the required nodes using the existing revision-checked share operation, then saves the attachment against the verified guest owner. Existing node assignments and policies are retained; no implied unmount, deassignment, credential rotation, or guest attachment occurs. These are separate guarded publications: if the attachment publication fails, successfully added assignments remain, and the UI reports the partial result rather than attempting a destructive rollback.
 
-After the attachment is saved, the WebApp checks each selected, reachable node's credential readiness at the current share revision. If credentials are missing on multiple nodes, it asks for the SMB username/password once and submits the same input separately to each missing node through the existing guarded provisioning API. Provisioned nodes are skipped, and invalid/unverified credentials require review. Offline nodes keep their desired assignment but need provisioning once reachable; reopen Edit nodes and save to recheck. Cancelling the prompt retains the desired definition; the watcher registers as soon as required local credentials are ready. No credentials are copied from another node or stored in the shared catalog. The existing private HTTP transport limitation remains.
+After the attachment is saved, the WebApp checks each selected, reachable node's credential readiness at the current share revision. If credentials are missing on multiple nodes, it asks for the SMB username/password once and submits the same input separately to each missing node through the existing guarded provisioning API. Provisioned nodes are skipped, and invalid/unverified credentials require review. Offline nodes keep their desired assignment but need provisioning once reachable; reopen Edit nodes and save to recheck. Cancelling the prompt retains the desired definition; the watcher registers as soon as required local credentials are ready. No credentials are copied from another node or stored in the shared catalog. Use the paired transport and restricted proxy ingress.
 
 
 ### Explicit Attach and mount dependencies
@@ -199,7 +199,7 @@ until verified. No live PVE validation has been performed by the developer.
 
 ## Optional Linux VM guest agent
 
-This standalone-only feature adds a guest-only HTTP listener at TCP 8081 in
+This feature adds a guest-only HTTP listener at TCP 8081 in
 the existing unprivileged WebApp process. It does not add node polling processes,
 SSH access, guest power controls or startup hooks. It is disabled by default.
 
@@ -1081,3 +1081,38 @@ native configuration outside this application.
 Rollback before saving new mode fields by restoring the printed code
 backups. Once explicit fields are saved, older code cannot read them;
 do not downgrade without a separately reviewed catalog migration.
+
+
+### Guest synchronization independent of dashboard refresh
+
+After completing the share-permissions update, run the WebApp-only update on
+the host of the existing WebApp CT (standalone or clustered):
+
+```bash
+git pull --ff-only
+bash deploy/update-guest-cluster-sync.sh CTID
+```
+
+Pause browser and enrollment requests during the restart. The updater verifies
+the manifest and installed module hashes, retains a private backup, syntax-checks
+the new modules and verifies both health endpoints. It does not change the node
+runtime, guest agent, guest identity, tokens, preferences, native mounts or
+desired catalog. A failed or interrupted update needs operator inspection of the
+backup and staged files; do not resume mixed modules.
+
+Guest configuration is read from the current owner's native view of
+`/etc/pve/share-manager/shares/` and `/etc/pve/share-manager/attachment-definitions/`.
+In clustered mode the pinned anchor resolves ownership; the current owner checks
+quorum, guest instance and desired-state revisions, including current placement
+and device evidence. The guest read queue uses enrolled TLS identities independent
+of browser dashboard refresh, while the browser write gate retains its freshness
+requirements. No new background poller or cached desired-state replica is added.
+
+Offline regression includes enrollment, rotation, revocation, admin sessions,
+TLS routing and simulated owner migration against shared desired records. For a
+live multi-node acceptance test, use a disposable guest, close the dashboard
+for more than 90 seconds, verify a token-scoped agent pull on a secondary node,
+then verify a reviewed safe migration and subsequent pulls from the new owner.
+Test quorum loss only in a disposable cluster: requests must fail closed and
+the guest must preserve existing mounts. Actual multi-node and HA acceptance
+remain experimental until validated on Proxmox.

@@ -1,3 +1,4 @@
+import sys
 """Local regression checks; does not touch systemd, Proxmox or a NAS."""
 import importlib.util
 from pathlib import Path
@@ -154,6 +155,21 @@ pct() {
             subprocess.run(["bash", "-c", "base=$1\n"+setup+commands, "_", tmp], check=True)
             for rel in ("opt/pveshare-web/dashboard", "opt/pveshare-web/dashboard/public"):
                 self.assertEqual((Path(tmp)/rel).stat().st_mode & 0o777, 0o755)
+
+    def test_fresh_browser_origin_requires_https(self):
+        script=(ROOT/"install.sh").read_text()
+        payload=script.split("<<'PY'\n",1)[1].split("\nPY\n",1)[0]
+        for origin,node_only,expected in [
+                ("https://shares.example.test","0",True),
+                ("http://shares.example.test","0",False),
+                ("https://shares.example.test,https://shares.example.test:444","0",True),
+                ("https://shares.example.test,http://shares.example.test:8080","0",False),
+                ("http://10.77.0.2:8080","1",True)]:
+            with self.subTest(origin=origin,node_only=node_only),tempfile.TemporaryDirectory() as tmp:
+                result=subprocess.run([sys.executable,"-c",payload,"10.77.0.1","10.77.0.2","fixture-node",
+                    origin,tmp,"clustered" if node_only=="1" else "standalone","https://machine.example.test",
+                    "--flexible",node_only],capture_output=True,text=True)
+                self.assertEqual(result.returncode==0,expected,result.stderr)
 
 
 class ClientTests(unittest.TestCase):

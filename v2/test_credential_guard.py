@@ -271,13 +271,15 @@ class OperationTests(unittest.TestCase):
              patch.object(g.sys, "stdin", stdin), patch.object(g.sys, "stdout", stdout), \
              patch.object(g, "perform", return_value={"changed": True}) as perform:
             self.assertEqual(g.main(), 0)
-            perform.assert_called_once_with(SID, "update", DATA, "0"*64)
+            perform.assert_called_once_with(SID, "update", DATA, "0"*64, clustered=False)
             self.assertNotIn("fixture=only", stdout.getvalue())
 
     def test_watcher_propagates_only_readiness(self):
         with patch.object(watcher.os, "geteuid", return_value=0), \
-             patch.object(watcher, "deployment", return_value=(NODE, "standalone", {NODE})), \
+             patch.object(watcher, "deployment", return_value=(NODE, "standalone", {NODE}, None)), \
              patch.object(cm, "list_definitions", return_value=[desired()]), \
+             patch.object(watcher.attachment_manager, "list_definitions", return_value=[]), \
+             patch.object(watcher.attachment_manager, "guest_owners", return_value={}), \
              patch.object(watcher, "registration_manifest", return_value={SID: (1,)}), \
              patch.object(watcher, "trusted_cli", return_value=Path("/fake/pveshare")), \
              patch.object(watcher, "run_inventory", return_value=inventory()), \

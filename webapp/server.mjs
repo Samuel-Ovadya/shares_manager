@@ -347,7 +347,7 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
     }else if(exists('/var/lib/pveshare-web/paired-registered-nodes.json'))throw Error('node-enrollment-config-missing');
     const registry=enrollment?null:loadRegistry();
     const collector=enrollment??registry??loadCollector();
-    const writer=loadWriter(undefined,enrollment?.getConfig??registry?.getConfig,enrollment?.getIdentity);
+    const writer=loadWriter(undefined,enrollment?.getConfig??registry?.getConfig,enrollment?.getIdentity,enrollment?.getGuestTarget);
     if(writer&&!adminAuth)throw Error('write-management-requires-admin-auth');
     const agents=loadGuestAgents(writer);
     const server=createApp({collector,registry,writer,agents,adminAuth,enrollment});

@@ -12,7 +12,7 @@ const GUEST_READ_COMMANDS=new Set(["resolve-guest","guest-agent-config","guest-a
 const COMMANDS=new Set(['catalog','attachment-catalog','resolve-guest','attachment-power-state','guest-catalog','guest-agent-config','set-attachment-nodes','create-attachment','set-attachment-policy','prepare-attachment-action','create-share','edit-share','delete-share','set-share-nodes','set-share-modes','deassign-share-node','provision-credentials','credential-status','update-credentials','set-policy','assign-node','prepare-action','prepare-preview',
   'prepare-startup-apply','enqueue','get-operation','list-operations']);
 function fail(code){return Object.assign(Error(code),{code});}
-export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdentity=null){
+export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdentity=null,getGuestTarget=null){
   let config;
   try{config=JSON.parse(readFileSync(resolve(configDir,'nodes.json'),'utf8'));}
   catch(e){if(e.code==='ENOENT')return null;throw e;}
@@ -20,7 +20,7 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdent
   if(!['http','paired-https'].includes(config.transport))throw fail('explicit-write-transport-required');
   const paired=config.transport==='paired-https';
   if(paired&&(config.registration?.enabled===true||Boolean(getConfig)!==Boolean(getIdentity)))throw fail('invalid-paired-registry');
-  if(!paired&&getIdentity)throw fail('invalid-paired-registry');
+  if((getGuestTarget&&!getIdentity)||(!paired&&getIdentity))throw fail('invalid-paired-registry');
   // A browser origin includes its scheme, host and non-default port.
   // Preserve the original single-origin configuration for existing deployments.
   if(Object.hasOwn(config,'write_origins')&&Object.hasOwn(config,'write_origin'))throw fail('ambiguous-write-origins');
@@ -35,12 +35,22 @@ export function loadWriter(configDir='/etc/pveshare-web',getConfig=null,getIdent
   const fixed=getConfig?[]:validateConfig(config).nodes;
   if(fixed.some(n=>isIP(n.host)!==4))throw fail('invalid-write-endpoint');
   const trust=paired&&!getIdentity?loadPairedTrust(configDir,fixed):null;
-  return {anchor:config.anchor,allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,guestRead(message){
+  return {anchor:config.anchor,allowsOrigin:origin=>allowedOrigins.has(origin),clusterCatalog:config.enable_cluster_catalog===true,clusterEffects:config.enable_cluster_catalog===true&&config.enable_cluster_effects===true,async guestRead(message){
     if(!paired||!message||!GUEST_READ_COMMANDS.has(message.command)||
       Object.keys(message).sort().join(',')!=='command,node,vmid')return Promise.reject(fail('invalid-guest-read'));
-    const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
-    if(!endpoint)return Promise.reject(fail('invalid-target-node'));
-    return requestWrite(endpoint,message,getIdentity?getIdentity(endpoint.node):trust.get(endpoint.node),true,true);
+    const target=()=>{
+      if(getGuestTarget)return getGuestTarget(message.node);
+      const endpoint=(getConfig?getConfig()?.nodes??[]:fixed).find(n=>n.node===message.node);
+      return endpoint?{endpoint,identity:getIdentity?getIdentity(endpoint.node):trust.get(endpoint.node)}:null;
+    };
+    const selected=target();
+    if(!selected?.identity)throw fail('invalid-target-node');
+    const response=await requestWrite(selected.endpoint,message,selected.identity,true,true);
+    // Discard in-flight results if enrollment, address or pin changed.
+    const latest=target();
+    if(!latest||latest.endpoint!==selected.endpoint||latest.identity!==selected.identity)
+      throw fail('guest-read-unavailable');
+    return response;
   },request(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||!COMMANDS.has(message.command))
       return Promise.reject(fail('invalid-command'));

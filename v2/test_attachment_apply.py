@@ -10,7 +10,7 @@ import attachment_manager as am
 import config_manager as cm
 import operation_queue as q
 import queue_worker as worker
-from test_attachment_manager import definition
+from test_attachment_manager import definition, IdentityFixture
 from test_watcher import NODE,SID,AID,NOW,desired,attachment,inventory,compare
 
 
@@ -23,7 +23,7 @@ def observation(state):
     return compare(obs=inventory(attachments=rows))
 
 
-class Executor(unittest.TestCase):
+class Executor(IdentityFixture):
     @contextmanager
     def lock(self,p):
         self.locks.append(p)

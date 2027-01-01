@@ -66,9 +66,49 @@ class GuestAgentConfigTest(unittest.TestCase):
         with self.assertRaises(cm.ConfigError):
             w.production_guest_read({"command":"create-share","node":NODE,"vmid":"102"})
 
+    def test_cluster_shared_desired_catalog_follows_owner_and_reads_latest_revision(self):
+        from test_attachment_manager import definition
+        from test_watcher import desired, AID
+        import attachment_manager as am
+        import cluster_catalog as cc
+        # Both simulated nodes read the same catalog files, not a WebApp copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            shares=root/"shares";shares.mkdir()
+            attachments=root/"attachment-definitions";attachments.mkdir()
+            record=definition(allowed_nodes=["a","b"])
+            share=desired(nodes={"a":{"mount_policy":"always"},"b":{"mount_policy":"always"}})
+            (shares/(share["id"]+".json")).write_text(json.dumps(share))
+            path=attachments/(AID+".json")
+            path.write_text(json.dumps(record))
+            owners={"102":("a","vm")}
+            catalog=am.list_definitions
+            with patch.object(w.am,"list_definitions",side_effect=lambda:catalog(attachments)), \
+                 patch.object(cm,"DEFAULT_DIRECTORY",shares), \
+                 patch.object(w.am,"guest_owners",side_effect=lambda:dict(owners)), \
+                 patch.object(w.gi,"current",return_value="e"*64), \
+                 patch.object(w.gi,"lookup",return_value="e"*64):
+                def read(node,command):
+                    with patch.object(w.cc,"scope",return_value=cc.Scope(node,"clustered",frozenset({"a","b"}))):
+                        return w.production_guest_read({"command":command,"node":node,"vmid":"102"})
+                self.assertEqual(read("a","guest-agent-catalog")["attachments"][0]["revision"],1)
+                owners["102"]=("b","vm")
+                self.assertEqual(read("a","resolve-guest")["guest"]["node"],"b")
+                with self.assertRaisesRegex(cm.ConfigError,"agent-guest-unverified"):
+                    read("a","guest-agent-catalog")
+                path.write_text(json.dumps({**record,"revision":2,"desired_attached":False}))
+                latest=read("b","guest-agent-catalog")["attachments"][0]
+                self.assertEqual((latest["revision"],latest["device_state"]),(2,"detached"))
+                with patch.object(w.cc,"scope",side_effect=cm.ConfigError("cluster-quorum-unavailable")):
+                    with self.assertRaisesRegex(cm.ConfigError,"cluster-quorum-unavailable"):
+                        w.production_guest_read({"command":"guest-agent-catalog","node":"b","vmid":"102"})
+
 
 class BrokerTest(unittest.TestCase):
     def setUp(self):
+        identity = patch.object(w.gi, "lookup", return_value="e"*64)
+        identity.start()
+        self.addCleanup(identity.stop)
         self.create = dict(command="create-share", node=NODE, share_id=SID,
                            name="example", server="nas.example.test", policy="on-demand")
         self.record = w.create_record(self.create, NODE)
@@ -413,7 +453,7 @@ class BrokerTest(unittest.TestCase):
         self.store.attachments.side_effect = lambda: records
         kwargs = dict(attachments=lambda: records, publish_attachment=save, owners=lambda: {"111":(NODE,"lxc")})
         create = dict(command="create-attachment",node=NODE,attachment_id=aid,share_id=SID,
-                      guest_type="lxc",vmid="111",subdir="",guest_path="/mnt/media")
+                      guest_type="lxc",vmid="111",guest_instance="e"*64,subdir="",guest_path="/mnt/media")
         a = self.call(create, **kwargs)["attachment"]
         self.assertFalse(a["desired_attached"])
         self.assertFalse(a["startup_enabled"])
@@ -437,14 +477,14 @@ class BrokerTest(unittest.TestCase):
 
     def test_detect_guest_id_type_and_owner(self):
         msg=dict(command="create-attachment",node=NODE,attachment_id="b"*32,share_id=SID,
-                 vmid="111",subdir="",guest_path="/mnt/media")
+                 vmid="111",guest_instance="e"*64,subdir="",guest_path="/mnt/media")
         publish=Mock(side_effect=lambda r,rev:r)
         for typ in ("vm","lxc"):
             roster=lambda:{ "111":(NODE,typ) }
             result=self.call(msg,publish_attachment=publish,owners=roster)
             self.assertEqual(result["attachment"]["type"],typ)
             self.assertEqual(self.call({"command":"resolve-guest","node":NODE,"vmid":"111"},owners=roster)["guest"],
-                             {"vmid":"111","node":NODE,"type":typ})
+                             {"vmid":"111","node":NODE,"type":typ,"guest_instance":"e"*64})
         for roster in ({},{"111":("other","vm")}):
             with self.assertRaises(cm.ConfigError):
                 self.call(msg,publish_attachment=publish,owners=lambda:roster)
@@ -456,7 +496,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_attachment_creation_rejects_remote_guest_and_invalid_paths(self):
         base=dict(command="create-attachment",node=NODE,attachment_id="b"*32,share_id=SID,
-                  guest_type="lxc",vmid="111",subdir="",guest_path="/mnt/media")
+                  guest_type="lxc",vmid="111",guest_instance="e"*64,subdir="",guest_path="/mnt/media")
         publish=Mock()
         for patch,owner in [({},("other","lxc")),({},(NODE,"vm")),
                             ({"subdir":"../escape"},(NODE,"lxc")),({"guest_path":"relative"},(NODE,"lxc")),

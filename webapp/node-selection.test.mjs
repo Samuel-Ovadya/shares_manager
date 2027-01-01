@@ -40,7 +40,7 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
     if(m.command==='create-share')return {ok:true,json:async()=>({ok:true,share:rec})};
     if(m.command==='catalog')return {ok:true,json:async()=>({ok:true,shares:[rec]})};
     if(m.command==='guest-catalog')return {ok:true,json:async()=>({ok:true,guests:[{vmid:'111',node:'b',type:'vm',name:'test-vm'}]})};
-    if(m.command==='resolve-guest')return {ok:true,json:async()=>({ok:true,guest:{vmid:m.vmid,node:'b',type:'vm'}})};
+    if(m.command==='resolve-guest')return {ok:true,json:async()=>({ok:true,guest:{vmid:m.vmid,node:'b',type:'vm',guest_instance:'e'.repeat(64)}})};
     if(m.command==='create-attachment')return attachmentFailure?{ok:false,status:409,json:async()=>({error:'request-rejected-or-conflict'})}:{ok:true,json:async()=>({ok:true,attachment:{id:m.attachment_id,type:'vm'}})};
     if(m.command==='credential-status')return {ok:true,json:async()=>({ok:true,credential:{readiness:questionable.has(m.node)?'unverified':ready.has(m.node)?'provisioned':'missing'}})};
     if(m.command==='provision-credentials'){ready.add(m.node);return {ok:true,json:async()=>({ok:true,credential:{readiness:'provisioned'}})};}
@@ -128,7 +128,7 @@ test('checklist creation provisions only reachable selected nodes; edit preserve
   assert.deepEqual(calls.map(m=>m.command),['resolve-guest','catalog','set-share-nodes','create-attachment','credential-status','credential-status','credential-status','credential-status']);
   assert.deepEqual(calls[2],{command:'set-share-nodes',node:'b',share_id:sid,expected_revision:2,nodes:['a','b','offline','c','d','e']});
   assert.deepEqual(calls[3],{command:'create-attachment',node:'b',share_id:sid,attachment_id:sid,
-    vmid:'111',nodes:['b','a','d','e','offline'],subdir:'',guest_path:'/mnt/media'});
+    vmid:'111',guest_instance:'e'.repeat(64),nodes:['b','a','d','e','offline'],subdir:'',guest_path:'/mnt/media'});
   assert.deepEqual(calls.slice(4).map(m=>[m.node,m.expected_revision]),[['b',3],['a',3],['d',3],['e',3]]);
   assert.equal(el('credential-dialog').open,true);
   assert.match(el('credential-target').textContent,/· d, e$/);

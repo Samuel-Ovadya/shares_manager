@@ -59,7 +59,7 @@ fi
 read -rp 'Proxmox management IPv4: ' host
 read -rp 'WebApp CT IPv4: ' client
 if [[ $node_only == 0 ]]; then
-read -rp 'Browser origins (comma-separated exact URLs, e.g. https://shares.example.internal,https://shares.example.internal:444): ' origins
+read -rp 'Browser HTTPS origins (comma-separated exact URLs, e.g. https://shares.example.internal,https://shares.example.internal:444): ' origins
 else
 origins="http://$client:8080"
 fi
@@ -84,7 +84,7 @@ origins=[x.strip() for x in origins.split(',')]
 assert 1<=len(origins)<=8 and len(set(origins))==len(origins)
 for origin in origins:
     o=urllib.parse.urlsplit(origin)
-    assert o.scheme in ('http','https') and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
+    assert (o.scheme == 'https' or (node_only == '1' and o.scheme == 'http')) and o.hostname and not o.username and not o.password and not o.path and not o.query and not o.fragment
     assert o.port is None or (1<=o.port<=65535 and o.port!=(443 if o.scheme=='https' else 80))
     assert origin==o.scheme+'://'+o.netloc and o.netloc==o.netloc.lower() and not any(c.isspace() for c in origin) and '*' not in origin
 
@@ -112,7 +112,7 @@ if [[ $mode == clustered ]]; then
   echo 'Experimental cluster runtime: every participating node must use this release and native queue. No concurrent manual guest/mount/migration changes. Review the documented validation limits first.'
 fi
 echo 'Confirm firewall access: only the WebApp CT may reach node TCP 9080. Management uses pinned HTTPS; route browser HTTPS to CT 8080 and machine HTTPS to CT 8081.'
-echo 'Direct CT HTTP remains available; passwords and cookies on it are plaintext. Prefer Traefik HTTPS.' 
+echo 'Direct CT HTTP must be restricted to the trusted proxy; use the configured HTTPS browser origins.' 
 read -rp 'Type INSTALL to install fresh services with writes enabled: ' answer
 [[ $answer == INSTALL ]] || die 'Cancelled'
 if [[ $node_only == 0 ]]; then

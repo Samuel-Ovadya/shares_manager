@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from test_attachment_manager import IdentityFixture, INSTANCE
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,8 +12,9 @@ import operation_queue as q
 import web_write_broker as w
 from test_config_manager import example, NODE
 
-class NativeTransactionTests(unittest.TestCase):
+class NativeTransactionTests(IdentityFixture):
     def setUp(self):
+        super().setUp()
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.directory=Path(self.tmp.name)/"share-manager"/"shares"
@@ -23,7 +25,7 @@ class NativeTransactionTests(unittest.TestCase):
         self.owners={"112":(NODE,"lxc")}
         self.legacy="a"*64
         self.attachment={"schema_version":1,"id":"b"*32,"revision":1,"share_id":self.record["id"],
-                         "type":"lxc","vmid":"112","subdir":"","guest_path":"/mnt/share",
+                         "type":"lxc","vmid":"112","guest_instance":INSTANCE,"subdir":"","guest_path":"/mnt/share",
                          "desired_attached":False,"startup_enabled":False}
     def transaction(self,message):
         return {"ok":True,**ct.dispatch(message,100,
@@ -142,7 +144,7 @@ class NativeTransactionTests(unittest.TestCase):
     def test_cluster_attachment_publication_conflict_and_owner_change(self):
         self.call("publish-share",candidate=self.record,expected_revision=0)
         msg={"command":"create-attachment","node":NODE,"attachment_id":self.attachment["id"],
-             "share_id":self.record["id"],"vmid":"112","guest_type":"lxc","subdir":"","guest_path":"/mnt/share"}
+             "share_id":self.record["id"],"vmid":"112","guest_instance":INSTANCE,"guest_type":"lxc","subdir":"","guest_path":"/mnt/share"}
         kwargs=dict(read_scope=lambda:self.scope,catalog=lambda:[self.record],transaction=self.transaction,
                     attachments=lambda:am.list_definitions(self.attachment_dir),owners=lambda:self.owners,
                     observe=lambda:{"ok":True,"read_only":True,"mode":"clustered","node":NODE,
