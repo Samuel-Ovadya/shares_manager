@@ -45,7 +45,59 @@ absent_unit "$unit"
                 self.assertEqual(result.returncode == 0, scenario == "absent" or (scenario.startswith("instance_") and "@." not in unit), (unit, scenario))
 
 
+class PermissionUpgradeTests(unittest.TestCase):
+    def test_legacy_share_apply_is_not_a_general_checksum_bypass(self):
+        script = (ROOT / "update-share-permissions.sh").read_text()
+        function = next(line for line in script.splitlines()
+                        if line.startswith("recognized(){"))
+        start = script.index("    if [[ $f == share_apply.py ]]; then")
+        end = script.index("\n  done", start)
+        block = script[start:end]
+        setup = r'''set -eu
+f=$1
+actual=$2
+host=/installed
+host_old=(old)
+i=0
+sha() {
+    if [[ $1 == /installed/* ]]; then echo "$actual"; else echo new; fi
+}
+'''
+        legacy = "66724cc34b21e53274121105da9dd18a53aed8754d2ab2943254e1285ed33cd1"
+        for filename in ("share_apply.py", "attachment_apply.py"):
+            for installed in ("old", "new", legacy, "unknown"):
+                result = subprocess.run(
+                    ["bash", "-c", setup + function + "\n" + block, "_",
+                     filename, installed], capture_output=True, text=True)
+                expected = installed in ("old", "new") or (
+                    filename == "share_apply.py" and installed == legacy)
+                self.assertEqual(result.returncode == 0, expected,
+                                 (filename, installed, result.stderr))
+
+
 class BootstrapTests(unittest.TestCase):
+    def test_runtime_ram_default_and_supported_overrides(self):
+        script = (ROOT.parent / "webapp/install-webapp-lxc.sh").read_text()
+        start = script.index('read -rp "Runtime RAM in MiB')
+        end = script.index('read -rp "Root filesystem GiB', start)
+        block = script[start:end]
+        self.assertIn("[256]", block)
+        setup = r'''set -eu
+die() { echo "$*"; exit 1; }
+selection=$1
+read() { printf -v ram '%s' "$selection"; }
+'''
+        for selection, expected in (("", "256"), ("64", "64"), ("128", "128"),
+                                    ("256", "256"), ("512", "512"), ("32", None)):
+            result = subprocess.run(
+                ["bash", "-c", setup + block + '\nprintf "%s" "$ram"', "_", selection],
+                capture_output=True, text=True)
+            if expected is None:
+                self.assertNotEqual(result.returncode, 0)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     def test_native_create_has_scoped_umask(self):
         # Execute the actual creation block with a fake pct, never a real guest.
         script = (ROOT.parent / "webapp/install-webapp-lxc.sh").read_text()

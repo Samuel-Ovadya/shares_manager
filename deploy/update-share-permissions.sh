@@ -20,7 +20,7 @@ host_old=(4f4887602b9a54dfac5ac8e31bd6a506c6fddd5cb26cb3655417485cabe07c04 0634e
 web_old=(3a8e5ce9b526f5fe8951cb3170d71defebb6b49c547eefd5ffd02b758a60e37b 34655fd87108b5173c378826d759bf8c6e69eb9c2e597609516703a92e2e723f b53f248b269fb70ccc2f0c9f652a5565fd28cacd0fa2b2fea9832ef90abaaae9)
 sha(){ sha256sum "$1" | cut -d ' ' -f1; }
 check(){ timeout 30s pct "$@"; }
-recognized(){ [[ $1 == "$2" || $1 == "$3" ]] || { echo "Unrecognized installed file: $4; review local changes first." >&2; exit 1; }; }
+recognized(){ [[ $1 == "$2" || $1 == "$3" || ( $# == 5 && $1 == "$5" ) ]] || { echo "Unrecognized installed file: $4; review local changes first." >&2; exit 1; }; }
 if [[ $mode != web ]]; then
   [[ -d $host && ! -L $host && $(stat -c '%u:%a' "$host") == 0:755 ]]
   [[ $(systemctl show pveshare-api.service -p ExecStart --value) == *"--identity-dir"* ]]
@@ -31,7 +31,12 @@ if [[ $mode != web ]]; then
     f=${host_files[i]}
     perm=644; [[ $f != pve_share_manager.sh ]] || perm=755
     [[ -f $host/$f && ! -L $host/$f && $(stat -c '%u:%a' "$host/$f") == 0:$perm ]]
-    recognized "$(sha "$host/$f")" "${host_old[i]}" "$(sha "v2/$f")" "$host/$f"
+    if [[ $f == share_apply.py ]]; then
+      # Known earlier local three-mode mount override; superseded by catalog modes.
+      recognized "$(sha "$host/$f")" "${host_old[i]}" "$(sha "v2/$f")" "$host/$f" 66724cc34b21e53274121105da9dd18a53aed8754d2ab2943254e1285ed33cd1
+    else
+      recognized "$(sha "$host/$f")" "${host_old[i]}" "$(sha "v2/$f")" "$host/$f"
+    fi
   done
   for u in pveshare-api.service pveshare-guest-reader.socket pveshare-queue-worker.service; do
     systemctl is-active --quiet "$u"

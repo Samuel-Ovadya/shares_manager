@@ -13,7 +13,7 @@ For a genuinely new installation, skip cleanup. Clone the repository, then run `
 - **Shared support:** `unit-preflight.sh` is sourced by the installers; `SHA256SUMS` checks the pinned deployment payload. The previous one-off staging script and feature-update wrappers were development helpers and have been removed.
 
 1. Only if replacing an old installation: run `bash deploy/cleanup.sh` for inventory on the old node; review the output. Decommission real registered shares and guest attachments through the CLI first if you intend to remove them. The cleanup refuses active mounts, registered shares, attachment records, pending or uncertain queue records, and cluster mode. `bash deploy/cleanup.sh --apply` requests confirmation and saves a root-only tar backup before removing the listed project paths. It leaves guest deletion, older pilot evidence and unknown paths to explicit administrator review.
-2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 64 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB temporarily for package installation; the selected RAM is restored before the service is deployed. Select 128/256 MiB if the node inventory or concurrent requests outgrow 64 MiB. The operator used 64 MiB on the validated standalone deployment; this is not a load benchmark. Enter management IPs, exact browser origins, the HTTPS machine origin, permitted private node CIDRs (or explicitly flexible policy), and a 12–256 UTF-8-byte administrator password. The first node is the pinned anchor; its TLS certificate and token are generated before the API starts. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
+2. Run `bash deploy/install.sh` from the reviewed checkout on the clean node. It can bootstrap a new Alpine CT (1 core, 256 MiB RAM, 2 GiB disk, zero swap by default) or use a verified empty bootstrap CT. Bootstrap uses at least 256 MiB for package installation; the selected RAM is restored before the service is deployed. Lower RAM options (64/128 MiB) remain available for constrained environments, but may cause reclaim and I/O stalls even without OOM kills. Select 512 MiB if monitoring indicates further headroom is needed. The default is a practical starting point, not a load benchmark. Enter management IPs, exact browser origins, the HTTPS machine origin, permitted private node CIDRs (or explicitly flexible policy), and a 12–256 UTF-8-byte administrator password. The first node is the pinned anchor; its TLS certificate and token are generated before the API starts. The installer starts the on-demand API/socket brokers and queue worker, not the legacy periodic observer. It initializes empty shared catalogs and refuses preexisting project paths.
 3. The installer does not send automatic smoke or enrollment requests. Verify services and sign in using the normal Traefik HTTPS browser origin; verify the pinned anchor appears in the WebUI. The older HTTP smoke and lifecycle scripts target the legacy deployment protocol and must not be used against this paired/password-protected install. Any live security or lifecycle tests require separate operator review.
 
 Standalone is the default; cluster metadata, preview and effect execution require explicit experimental cluster mode. The revised secure fresh install has not been live-validated; multi-node/HA remains experimental. Installation failures leave identifiable resources for inspection; no automatic destructive rollback.
@@ -66,7 +66,7 @@ The WebApp bootstrap waits for IPv4, a default route and repository DNS before i
 If creation succeeded but package bootstrap failed before application identity/directories were created, retry only that tagged CT:
 
 ```bash
-bash webapp/install-webapp-lxc.sh --resume CTID 64
+bash webapp/install-webapp-lxc.sh --resume CTID 256
 bash deploy/install.sh
 ```
 
@@ -720,7 +720,7 @@ concurrent administrative changes are allowed. During apply the existing
 native cluster lock and queue checks must pass. Before starting the queue
 worker, the script validates the current certificate and token (including
 effective rotation overrides) and a pinned read-only node catalog request,
-with the WebApp stopped to avoid a second Node runtime on the 64 MB CT.
+with the WebApp stopped to avoid a second Node runtime on a memory-constrained CT.
 It then starts the WebApp and checks readiness and the enabled password gate;
 it does not request an administrator password or transmit one via direct HTTP.
 After successful apply, manually sign in through the existing HTTPS URL,
@@ -919,6 +919,18 @@ use a 30-second interval and a 10-second timeout. Configure the check on port
 Traefik probes the backend address directly. Keep guest and enrollment routers
 restricted to their existing API paths.
 
+If both health endpoints intermittently time out, test the same paths
+directly on the CT and through the proxy. A fast TCP handshake but slow
+HTTP response can indicate application or resource contention. Inspect
+the CT's cgroup CPU, memory and I/O pressure (including ancestor limits);
+zero OOM kills does not rule out memory reclaim stalls. A running
+64 MiB CT showed severe memory and I/O pressure that dropped after
+raising its RAM to 256 MiB. On an existing CT with sufficient host
+headroom, increase memory using `pct set CTID --memory 256` and verify
+the effective limit and both health endpoints. The installer default
+only affects new CTs. Keep TLS validation, authentication, rate limits
+and the machine/browser route separation intact.
+
 
 ### Local CIFS permission compatibility repair
 
@@ -1040,6 +1052,9 @@ reject definitions containing the new fields. The updater backs up only code,
 requires an idle operation queue and restarts management services; it does not
 change share definitions, permissions of existing files, native guest devices
 or current mounts.
+The exact earlier local three-mode `share_apply.py` variant is accepted and
+backed up; other unrecognized local changes still stop the upgrade. The
+per-mount override is superseded by persisted catalog modes.
 
 In the WebApp, create a share with file and directory modes, or open Edit
 share and Save permissions. Values must be four-digit octal (0000–0777);

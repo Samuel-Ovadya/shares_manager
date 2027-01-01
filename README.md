@@ -17,7 +17,7 @@ cd shares_manager
 bash deploy/install.sh
 ```
 
-Accept the WebApp defaults of **64 MiB RAM / 2 GiB disk / 1 core** or select more RAM if needed.
+Accept the WebApp defaults of **256 MiB RAM / 2 GiB disk / 1 core**. Lower RAM options remain available for constrained environments, but are not recommended without monitoring resource pressure.
 The installer bootstraps an unprivileged Alpine CT, installs host services, optionally enrolls the node,
 and runs an HTTP smoke test. For write and real SMB/guest lifecycle tests, follow the deployment guide.
 The node API and WebApp use private HTTP with no built-in authentication; restrict direct network access
