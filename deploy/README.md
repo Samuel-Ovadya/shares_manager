@@ -886,3 +886,35 @@ operations. No guest startup veto is introduced.
 Use the new coordinated updater, not the historical
 `update-attachment-placement.sh` or `update-guest-agent.sh` payload
 wrappers for this release. No live tests were executed for this update.
+
+
+### Machine listener health check (Traefik)
+
+The browser listener (8080) and machine listener (8081) expose
+`GET /api/v1/health` directly to trusted proxy health checks. The machine
+listener returns only `{"ok":true}` with HTTP 200; it performs no guest
+authentication, enrollment, node access or synchronization, and does not
+consume an agent request slot. All other machine endpoints retain their
+existing authentication and limits. This is liveness, not proof that the
+Proxmox nodes or NAS are reachable.
+
+After the guest lifetime identity upgrade, pause administration and enrollment,
+then update the WebApp from the reviewed checkout:
+
+```bash
+git pull --ff-only
+bash deploy/update-agent-health.sh CTID
+```
+
+The updater verifies the previous module, backs it up, replaces only that
+module and restarts the WebApp service. It checks the two local HTTP endpoints
+before reporting success. No guest, mount, token or policy is modified.
+If interrupted, inspect the reported backup and service before resuming;
+restore the backed-up module with the WebApp stopped if rollback is required.
+
+In Traefik Manager, configure each existing HTTP service's native health check
+with path `/api/v1/health`, method GET and expected status 200. For example,
+use a 30-second interval and a 10-second timeout. Configure the check on port
+8081 only after deploying the new module. No public router exception is required:
+Traefik probes the backend address directly. Keep guest and enrollment routers
+restricted to their existing API paths.

@@ -13,7 +13,13 @@ const item=id=>({id,name:'work',tag:'sm'+id.slice(0,12),guest_path:'/mnt/work',d
 test('enroll, scoped configuration, policies, revocation and separate listener',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'pveshare-agent-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
   let now=10000;const calls=[];
-  const path=join(dir,'agents.json'),writer={request:async m=>{calls.push(m);return {status:200,data:{ok:true,vmid:m.vmid,attachments:[item(m.vmid==='102'?A:B)]}};}};
+  const path=join(dir,'agents.json'),writer={request:async m=>{
+    calls.push(m);
+    const guest_instance=createHash('sha256').update(m.vmid).digest('hex');
+    if(m.command==='resolve-guest')return {status:200,data:{ok:true,guest:{node:m.node,vmid:m.vmid,type:'vm',guest_instance}}};
+    assert.equal(m.command,'guest-agent-config');
+    return {status:200,data:{ok:true,vmid:m.vmid,guest_instance,attachments:[item(m.vmid==='102'?A:B)]}};
+  }};
   const archive=join(dir,'agent.tar.gz');
   execFileSync('bash',[fileURLToPath(new URL('../deploy/build-guest-agent-bundle.sh',import.meta.url)),archive]);
   const bundle=readFileSync(archive);
@@ -32,8 +38,8 @@ test('enroll, scoped configuration, policies, revocation and separate listener',
   const cfg=await agents.configuration('Bearer '+token);
   assert.equal(cfg.vmid,'102');assert.equal(cfg.attachments[0].id,A);assert.equal(cfg.attachments[0].policy,'automatic');
   assert.equal((await agents.configuration('Bearer '+other.token)).attachments[0].id,B);
-  assert.throws(()=>agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:B,state:'mounted'}]}));
-  agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:A,state:'mounted'}]});
+  await assert.rejects(agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:B,state:'mounted'}]}));
+  await agents.submit('Bearer '+token,{schema_version:1,attachments:[{id:A,state:'mounted'}]});
   const server=createAgentServer(agents);await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
   const url='http://127.0.0.1:'+server.address().port;
   assert.equal((await fetch(url+'/api/v1/ops',{method:'POST'})).status,404);
@@ -51,7 +57,7 @@ test('enroll, scoped configuration, policies, revocation and separate listener',
   await agents.admin({...base,action:'revoke'});now+=6000;
   assert.equal((await fetch(url+'/api/v1/agent/config',{headers:{Authorization:'Bearer '+token}})).status,401);
   assert.equal((await fetch(url+'/api/v1/agent/install.tar.gz',{headers:{Authorization:'Bearer '+token}})).status,401);
-  assert.ok(calls.every(c=>c.command==='guest-agent-config'));
+  assert.ok(calls.every(c=>['resolve-guest','guest-agent-config'].includes(c.command)));
 });
 
 test('generated enrollment command downloads, verifies and installs without a checkout', t=>{
@@ -84,4 +90,28 @@ test('generated enrollment command downloads, verifies and installs without a ch
   assert.notEqual(bad.status,0);
   assert.equal(existsSync(marker),false);
   assert.throws(()=>command(endpoint,'102','invalid'));
+});
+
+
+test('machine health is unauthenticated, exact and independent of agent concurrency',async t=>{
+  let release;const pending=new Promise(r=>{release=r;});
+  let started=0;
+  const server=createAgentServer({configuration:async()=>{started++;await pending;return {ok:true};}});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>{release();server.closeAllConnections();server.close();});
+  const url='http://127.0.0.1:'+server.address().port;
+  const requests=Array.from({length:4},()=>fetch(url+'/api/v1/agent/config'));
+  try{
+    for(let i=0;i<100&&started<4;i++)await new Promise(r=>setTimeout(r,10));
+    assert.equal(started,4);
+    assert.equal((await fetch(url+'/api/v1/agent/config')).status,429);
+    const health=await fetch(url+'/api/v1/health');
+    assert.equal(health.status,200);
+    assert.equal(health.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await health.json(),{ok:true});
+    assert.equal(started,4);
+    assert.equal((await fetch(url+'/api/v1/health?extra=1')).status,404);
+    assert.equal((await fetch(url+'/api/v1/health',{method:'POST'})).status,405);
+    assert.equal((await fetch(url+'/api/v1/ops',{method:'POST'})).status,404);
+  }finally{release();await Promise.all(requests);}
 });

@@ -169,6 +169,13 @@ export function createAgentServer(agents,enrollment=null){
   let active=0;
   const server=http.createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     const send=(status,data)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
+    // Traefik liveness probe: exact path, no guest identity, broker call or
+    // synchronization concurrency slot; never expose machine state.
+    if(req.url==='/api/v1/health'){
+      if(req.method!=='GET'){res.setHeader('Allow','GET');send(405,{error:'method-not-allowed'});return;}
+      if(req.headers['transfer-encoding']||Number(req.headers['content-length']||0)!==0){send(400,{error:'invalid-request-body'});return;}
+      send(200,{ok:true});return;
+    }
     const nodeEnroll=req.url==='/api/v1/nodes/enrollment/redeem';
     const addressChallenge=req.url==='/api/v1/nodes/address/challenge', addressAnnounce=req.url==='/api/v1/nodes/address/announce';
     const rotationStage=req.url==='/api/v1/nodes/rotation/stage', rotationCommit=req.url==='/api/v1/nodes/rotation/commit';
